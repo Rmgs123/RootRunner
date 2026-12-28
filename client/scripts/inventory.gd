@@ -1,0 +1,201 @@
+extends "res://scripts/sheet.gd"
+## Инвентарь: планшет, справочник, флешка, настройки. Стрелки или мышь выбирают, Enter берёт, I или Esc закрывает.
+
+## Предмет взяли: tablet, handbook, flash. Настройки открываются здесь же.
+signal opened(item: String)
+signal graphics(level: String)
+signal hints(on: bool)
+
+const Graphics := preload("res://scripts/graphics.gd")
+const Roster := preload("res://scripts/avatar/roster.gd")
+## Предмет, название, пояснение, работает ли уже.
+const THINGS := [["tablet", "Планшет", "Терминал этого сервера в руках. В личной серверной — список серверов. Клавиша T", true], ["handbook", "Справочник", "Команды Linux с пояснениями. Рядом с открытым терминалом — клавиша F1", true],
+	["flash", "Флешка", "Перенос файлов. В учебном режиме не работает: настоящих серверов нет", false], ["settings", "Настройки", "Графика, подсказки, персонаж, версии", true]]
+const TILE := Vector2(210, 190)
+
+var core: RefCounted
+var hints_on := true
+
+var _title: Label
+var _grid := HBoxContainer.new()
+var _tiles: Array[Button] = []
+var _note: Label
+var _settings := VBoxContainer.new()
+var _levels := {}
+var _hint_switch: Button
+var _folder: Label
+var _foot: Label
+
+
+## Рисунок предмета. Линии остаются чёткими при любом размере окна.
+class Icon extends Control:
+	const FILL := Color(0.05, 0.065, 0.085)
+	var thing := ""
+	var on := true
+
+	func _init(name: String, ready: bool) -> void:
+		thing = name
+		on = ready
+		custom_minimum_size = Vector2(96, 84)
+		size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	func _draw() -> void:
+		var ink := GO if on else DIM
+		var warm := AMBER if on else DIM
+		var c := size * 0.5
+		match thing:
+			"tablet":
+				draw_style_box(_plate(ink), Rect2(c - Vector2(42, 29), Vector2(84, 58)))
+				for k in 3:
+					draw_line(c + Vector2(-30, -14 + k * 11), c + Vector2([6.0, 22.0, -12.0][k], -14 + k * 11), ink if k else warm, 3.0, true)
+				draw_rect(Rect2(c + Vector2(-7, 4), Vector2(7, 9)), warm)
+			"handbook":
+				for s: float in [-1.0, 1.0]:
+					var page := PackedVector2Array([c + Vector2(0, -24), c + Vector2(s * 40, -31), c + Vector2(s * 40, 23), c + Vector2(0, 30)])
+					draw_colored_polygon(page, FILL)
+					page.append(page[0])
+					draw_polyline(page, ink, 2.5, true)
+					for k in 3:
+						draw_line(c + Vector2(s * 9, -12 + k * 12), c + Vector2(s * 31, -16 + k * 12), warm if k == 0 else ink, 2.0, true)
+			"flash":
+				draw_style_box(_plate(ink), Rect2(c - Vector2(38, 17), Vector2(54, 34)))
+				draw_style_box(_plate(ink), Rect2(c + Vector2(13, -11), Vector2(25, 22)))
+				for y: float in [-5.0, 2.0]:
+					draw_rect(Rect2(c + Vector2(25, y), Vector2(6, 4)), ink)
+				draw_circle(c + Vector2(-24, 0), 4.0, warm, true, -1.0, true)
+			"settings":
+				for k in 3:
+					var at := c + Vector2([-14.0, 18.0, -2.0][k], -22.0 + k * 22.0)
+					draw_line(Vector2(c.x - 38, at.y), Vector2(c.x + 38, at.y), ink, 3.0, true)
+					draw_circle(at, 8.0, FILL, true, -1.0, true)
+					draw_circle(at, 7.0, warm, false, 3.0, true)
+
+	static func _plate(edge: Color) -> StyleBoxFlat:
+		var box := StyleBoxFlat.new()
+		box.bg_color = FILL
+		box.border_color = edge
+		box.set_border_width_all(3)
+		box.set_corner_radius_all(6)
+		return box
+
+
+func setup(who: Node, source: RefCounted) -> void:
+	core = source
+	_frame(who, TILE.x * THINGS.size() + 36)
+	_title = _text("", 26, INK)
+	column.add_child(_title)
+	_grid.add_theme_constant_override("separation", 12)
+	column.add_child(_grid)
+	for thing: Array in THINGS.duplicate(true):
+		if thing[0] == "flash" and core.live:
+			thing[2] = "Файлы этого компьютера и серверов рядом, перенос между ними. Клавиша F"
+			thing[3] = true
+		var tile := button(_grid, "", _take.bind(thing))
+		tile.custom_minimum_size = TILE
+		var inner := VBoxContainer.new()
+		inner.set_anchors_and_offsets_preset(PRESET_FULL_RECT, PRESET_MODE_MINSIZE, 14)
+		inner.alignment = BoxContainer.ALIGNMENT_CENTER
+		inner.mouse_filter = MOUSE_FILTER_IGNORE
+		inner.add_theme_constant_override("separation", 12)
+		tile.add_child(inner)
+		inner.add_child(Icon.new(thing[0], thing[3]))
+		var title := _text(thing[1], 20, INK if thing[3] else DIM)
+		title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		inner.add_child(title)
+		if not thing[3]:
+			var soon := _text("пока не работает", 14, AMBER)
+			soon.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+			inner.add_child(soon)
+		tile.focus_entered.connect(_tell.bind(thing))
+		tile.mouse_entered.connect(_tell.bind(thing))
+		_tiles.append(tile)
+	_note = line(column, 17, SOFT)
+	_build_settings()
+	_foot = _text("", 15, SOFT)
+	column.add_child(_foot)
+
+
+func _build_settings() -> void:
+	_settings.add_theme_constant_override("separation", 16)
+	column.add_child(_settings)
+	var strip := _setting("Графика")
+	var group := ButtonGroup.new()
+	for level: String in Graphics.ORDER:
+		var one := button(strip, (Graphics.LEVELS[level].title as String).capitalize(), func() -> void: graphics.emit(level))
+		one.toggle_mode = true
+		one.button_group = group
+		_levels[level] = one
+	strip.add_child(_text("F2", 15, DIM))
+	strip = _setting("Подсказки")
+	_hint_switch = button(strip, "", func() -> void:
+		hints_on = not hints_on
+		hints.emit(hints_on)
+		_refresh())
+	strip.add_child(_text("F1", 15, DIM))
+	_folder = line(_setting("Персонаж"), 16, SOFT)
+	_folder.size_flags_horizontal = SIZE_EXPAND_FILL
+	_folder.get_parent().get_child(0).size_flags_vertical = SIZE_SHRINK_BEGIN
+	strip = _setting("О программе")
+	strip.get_child(0).size_flags_vertical = SIZE_SHRINK_BEGIN
+	line(strip, 16, SOFT, "RootRunner %s · Godot %s\n%s" % [plain(core.api.release()), Engine.get_version_info().string,
+		"Подключения настоящие." if core.live else "Подключения учебные" + (": %s." % plain(core.problem) if core.problem else ", серверы вымышлены.")]).size_flags_horizontal = SIZE_EXPAND_FILL
+
+
+func _setting(title: String) -> HBoxContainer:
+	var strip := row(_settings, 12)
+	var label := _text(title, 18, INK)
+	label.custom_minimum_size.x = 160
+	strip.add_child(label)
+	return strip
+
+
+func _opened() -> void:
+	_page(false)
+
+
+func _page(settings: bool) -> void:
+	_title.text = "Настройки" if settings else "Инвентарь"
+	_grid.visible = not settings
+	_note.visible = not settings
+	_settings.visible = settings
+	_foot.text = "Tab и стрелки  выбрать      Enter  изменить      Esc  назад" if settings else "← →  выбрать      Enter  взять      Esc  закрыть"
+	_refresh()
+	((_levels[Graphics.level] if settings else _tiles[0]) as Button).grab_focus()
+
+
+func _refresh() -> void:
+	(_levels[Graphics.level] as Button).set_pressed_no_signal(true)
+	_hint_switch.text = "Показаны" if hints_on else "Скрыты"
+	_folder.text = "Выбирают в гардеробе личной серверной. Папка с моделями:\n%s" % plain(Roster.folder())
+
+
+func _tell(thing: Array) -> void:
+	_note.text = thing[2]
+	_note.add_theme_color_override("font_color", SOFT if thing[3] else AMBER)
+
+
+func _take(thing: Array) -> void:
+	if not thing[3]:
+		_tell(thing)
+	elif thing[0] == "settings":
+		_page(true)
+	else:
+		open(false)
+		opened.emit(thing[0])
+
+
+func _back() -> void:
+	if _settings.visible:
+		_page(false)
+		_tiles[-1].grab_focus()
+	else:
+		open(false)
+
+
+func _input(event: InputEvent) -> void:
+	if visible and event is InputEventKey and event.is_action_pressed("inventory"):
+		get_viewport().set_input_as_handled()
+		open(false)
+		return
+	super(event)

@@ -1,0 +1,32 @@
+[
+  {
+    "id": "system.boot-time",
+    "title": "Когда именно сервер запускался в последний раз?",
+    "command": "uptime -s",
+    "explanation": "Выводит точную календарную дату и время последней загрузки операционной системы (-s, --since) без счётчика дней и средней нагрузки.",
+    "expect": "Одна строка формата ГГГГ-ММ-ДД ЧЧ:ММ:СС, например 2026-12-14 11:05:00.",
+    "requires": "Пакет procps предустановлен в Ubuntu. Дополнительные права не нужны.",
+    "keywords": ["время последней загрузки", "когда включился сервер", "дата перезагрузки", "время старта ос", "uptime -s"],
+    "source": "https://man7.org/linux/man-pages/man1/uptime.1.html"
+  },
+  {
+    "id": "system.date-and-timezone",
+    "title": "Какая дата, часовой пояс и статус синхронизации времени на сервере?",
+    "command": "timedatectl status",
+    "explanation": "Показывает локальное и всемирное (UTC) время сервера, установленный часовой пояс и состояние сетевой синхронизации времени (NTP).",
+    "expect": "Блок строк с полями Local time, Universal time, Time zone (например Etc/UTC (UTC, +0000)) и System clock synchronized: yes.",
+    "requires": "Ubuntu с systemd (systemd-timesyncd или совместимая служба времени). Дополнительные права не нужны; в контейнерах без systemd вместо этого используют date.",
+    "keywords": ["часовой пояс", "дата и время сервера", "таймзона", "синхронизация времени", "ntp статус", "timedatectl"],
+    "source": "https://manpages.ubuntu.com/manpages/noble/man1/timedatectl.1.html"
+  },
+  {
+    "id": "system.userland-bits",
+    "title": "Какая разрядность у пользовательской среды Linux?",
+    "command": "getconf LONG_BIT",
+    "explanation": "Запрашивает у системной библиотеки разрядность типа long (LONG_BIT), показывая, 64-битная или 32-битная пользовательская среда установлена в системе, отдельно от разрядности ядра.",
+    "expect": "Одно число: 64 для 64-битной пользовательской среды или 32 для 32-битной.",
+    "requires": "Пакет libc-bin предустановлен в Ubuntu. Дополнительные права не нужны.",
+    "keywords": ["разрядность системы", "32 или 64 бита", "пользовательская среда", "long_bit", "getconf"],
+    "source": "https://manpages.ubuntu.com/manpages/noble/man1/getconf.1.html"
+  }
+]

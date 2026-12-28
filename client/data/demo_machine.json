@@ -1,0 +1,8 @@
+{
+  "schema": "rootrunner.machine-demo.v0",
+  "demo": true,
+  "cpu": { "used": 2.7, "total": 8 },
+  "memory": { "used": 11.8, "total": 32 },
+  "disk": { "used": 412, "total": 960 },
+  "uptime_days": 43
+}

@@ -1,0 +1,5 @@
+/dist/
+/client/bin/
+/client/.godot/
+/*/target/
+__pycache__/

@@ -1,0 +1,38 @@
+[
+  {
+    "id": "processes.list-all",
+    "output": "UID          PID    PPID  C STIME TTY          TIME CMD\nroot           1       0  0 Dec14 ?        00:01:42 /sbin/init\nroot         842       1  0 Dec14 ?        00:00:08 sshd: /usr/sbin/sshd -D\ndemo        1234       1 18 Dec24 ?        18:35:10 /usr/local/bin/demo-worker --workers 4\npostgres    1450       1  4 Dec14 ?        04:12:05 /usr/lib/postgresql/16/bin/postgres\nwww-data    1512    1510  0 Dec14 ?        00:09:30 nginx: worker process",
+    "read": "Показан характерный фрагмент вывода: у каждой строки видны владелец (UID), номер процесса (PID), родитель (PPID) и команда. Например, demo-worker с PID 1234 запущен от пользователя demo и подчинён PID 1.",
+    "caution": "Колонка C — усреднённая загрузка процессора с момента старта, а не текущий всплеск; если на сервере включён hidepid, обычный пользователь не увидит чужие строки вроде root и postgres."
+  },
+  {
+    "id": "processes.single-pid",
+    "output": "UID          PID    PPID  C STIME TTY          TIME CMD\ndemo        1234       1 18 Dec24 ?        18:35:10 /usr/local/bin/demo-worker --workers 4",
+    "read": "По PID 1234 найден процесс demo-worker, запущенный от demo 24 декабря без привязки к терминалу (TTY ?), с накопленным процессорным временем 18 часов 35 минут.",
+    "caution": "Знак ? в столбце TTY — норма для фоновых служб, а не признак сбоя; при этом после перезапуска службы тот же сервис получит уже новый PID."
+  },
+  {
+    "id": "processes.cpu-usage",
+    "output": "    PID USER     %CPU COMMAND\n   1234 demo     18.4 demo-worker\n   1450 postgres  4.1 postgres\n   1512 www-data  0.8 nginx\n    842 root      0.0 sshd",
+    "read": "Показаны первые строки отсортированного списка: наверху находится demo-worker (PID 1234) с показателем %CPU 18.4, далее postgres (4.1%).",
+    "caution": "У ps столбец %CPU — это среднее отношение времени CPU ко всему времени жизни процесса, а не мгновенная загрузка; на многоядерной машине значение у многопоточного процесса может превышать 100%."
+  },
+  {
+    "id": "processes.memory-usage",
+    "output": "    PID USER     %MEM     RSS COMMAND\n   1450 postgres 12.5 1012800 postgres\n   1234 demo      6.2  502400 demo-worker\n   1512 www-data  1.1   89200 nginx\n    842 root      0.1    9420 sshd",
+    "read": "Показана верхняя часть таблицы: больше всего физической памяти занимает postgres (RSS 1012800 KiB, примерно 989 МиБ, 12.5% ОЗУ), на втором месте demo-worker (502400 KiB, около 491 МиБ).",
+    "caution": "Столбец RSS задаётся в кибибайтах (KiB), а не в мегабайтах, и включает разделяемые библиотеки — простая сумма RSS всех процессов часто превышает реальный объём занятой ОЗУ."
+  },
+  {
+    "id": "processes.process-tree",
+    "output": "systemd(1)-+-demo-worker(1234)-+-{demo-worker}(1235)\n           |                   |-{demo-worker}(1236)\n           |                   `-{demo-worker}(1237)\n           |-nginx(1510)---nginx(1512)\n           |-postgres(1450)\n           `-sshd(842)---sshd(1205)---bash(1206)",
+    "read": "Показан сокращённый фрагмент дерева от systemd(1): видно, что сессия bash(1206) запущена через sshd(1205) от главного sshd(842), а nginx(1510) породил рабочий процесс nginx(1512).",
+    "caution": "Записи в фигурных скобках вроде {demo-worker}(1235) — это потоки внутри одного процесса, а не отдельные независимые программы."
+  },
+  {
+    "id": "processes.elapsed-time",
+    "output": "    PID                  STARTED     ELAPSED COMMAND\n   1234 Thu Dec 24 09:10:00 2026  4-05:10:00 demo-worker",
+    "read": "Процесс demo-worker (PID 1234) стартовал 24 декабря 2026 года в 09:10:00 и работает непрерывно 4 дня, 5 часов и 10 минут (4-05:10:00).",
+    "caution": "Не путайте ELAPSED (календарное время с момента запуска) со столбцом TIME из ps -ef, который показывает только чистое время работы на процессоре."
+  }
+]

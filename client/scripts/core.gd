@@ -1,0 +1,71 @@
+extends RefCounted
+## Единственный вход клиента в библиотеку Rust. Методы и события описаны в bridge/README.md.
+## Библиотека загружается вместе с клиентом. Без неё и с ключом --demo работает учебная замена с теми же методами.
+
+## Список серверов изменился.
+signal profiles_changed
+## Сервер показал ключ: {id, hop, node, algorithm, fingerprint, saved, error}.
+signal host_key(data: Dictionary)
+## Ход входа: {id, serial, event, …}.
+signal link_event(data: Dictionary)
+## Открытое соединение оборвалось.
+signal lost(id: String)
+signal terminal_changed(term: String)
+signal terminal_ended(term: String, reason: String)
+## Ход установки пакета: {id, step, done, error, facts}.
+signal install_changed(data: Dictionary)
+## Агент сообщил новые сведения о машине или проектах.
+signal world_changed(id: String)
+## Итог правки проекта: {id, name, error}.
+signal project_changed(data: Dictionary)
+signal files_changed(data: Dictionary)
+
+const NATIVE := "RootRunnerCore"
+## Библиотека и её описание появляются вместе, их кладёт bridge/build.py.
+const LIBRARY := "res://bin/rootrunner.gdextension"
+const Demo := preload("res://scripts/core_demo.gd")
+
+## Объект библиотеки или его учебная замена.
+var api: RefCounted
+## Настоящие соединения. Ложь — всё вымышлено.
+var live := false
+## Почему библиотека не работает. Пусто, если всё в порядке.
+var problem := ""
+
+
+func open(demo := false, dir := "user://") -> void:
+	if not demo and not ClassDB.class_exists(NATIVE) and FileAccess.file_exists(LIBRARY):
+		GDExtensionManager.load_extension(LIBRARY)
+	live = not demo and ClassDB.class_exists(NATIVE)
+	api = ClassDB.instantiate(NATIVE) if live else Demo.new()
+	if not demo and not live:
+		problem = "библиотека RootRunner не собрана или не загрузилась"
+	var reason: String = api.open(ProjectSettings.globalize_path(dir))
+	if reason:
+		problem = reason
+
+
+## Раздаёт события. Вызывается раз в кадр.
+func tick() -> void:
+	for event: Dictionary in api.poll():
+		match event.kind:
+			"profiles":
+				profiles_changed.emit()
+			"host_key":
+				host_key.emit(event)
+			"link":
+				link_event.emit(event)
+			"lost":
+				lost.emit(event.id)
+			"terminal":
+				terminal_changed.emit(event.term)
+			"terminal_end":
+				terminal_ended.emit(event.term, event.reason)
+			"install":
+				install_changed.emit(event)
+			"world":
+				world_changed.emit(event.id)
+			"project":
+				project_changed.emit(event)
+			"files":
+				files_changed.emit(event)

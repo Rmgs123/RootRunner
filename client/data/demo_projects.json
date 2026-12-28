@@ -1,0 +1,23 @@
+{
+  "schema": "rootrunner.deploy-demo.v1",
+  "demo": true,
+  "cursor": 8,
+  "projects": [
+    {
+      "project": "demo/api",
+      "floor": 1,
+      "room": "A05",
+      "object": "rack-left",
+      "active": "1.1.0",
+      "last": { "request": "run-api", "release": "1.1.0", "stage": "healthy" }
+    },
+    {
+      "project": "demo/web",
+      "floor": 2,
+      "room": "B05",
+      "object": "rack-right",
+      "active": "1.0.0",
+      "last": { "request": "run-web", "release": "1.2.0-rc.1", "stage": "failed" }
+    }
+  ]
+}

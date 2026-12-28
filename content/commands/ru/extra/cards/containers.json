@@ -1,0 +1,32 @@
+[
+  {
+    "id": "containers.compose-version",
+    "title": "Какая версия плагина Docker Compose установлена?",
+    "command": "docker compose version",
+    "explanation": "Показывает точную версию установленного CLI-плагина Docker Compose v2 без запуска контейнеров и без обращения к сети.",
+    "expect": "Одна строка вида Docker Compose version v2.29.7.",
+    "requires": "Установленный Docker CLI и плагин Compose v2 (docker-compose-plugin). Доступ к сокету демона для вывода версии плагина не обязателен.",
+    "keywords": ["версия compose", "версия docker compose", "какой compose стоит", "compose v2", "docker compose version"],
+    "source": "https://docs.docker.com/reference/cli/docker/compose/version/"
+  },
+  {
+    "id": "containers.disk-usage",
+    "title": "Сколько места на диске занимают образы, контейнеры и тома Docker?",
+    "command": "docker system df",
+    "explanation": "Выводит сводку дискового пространства, занятого объектами Docker: образами (Images), контейнерами (Containers), локальными томами (Local Volumes) и кешем сборок (Build Cache), включая долю, которую можно освободить (RECLAIMABLE).",
+    "expect": "Таблица из четырёх строк со столбцами TYPE, TOTAL, ACTIVE, SIZE и RECLAIMABLE.",
+    "requires": "Установленный Docker Engine и доступ к сокету Docker (группа docker или rootless Docker).",
+    "keywords": ["место docker", "сколько занимает docker", "диск docker", "размер кеша и томов", "docker system df"],
+    "source": "https://docs.docker.com/reference/cli/docker/system/df/"
+  },
+  {
+    "id": "containers.paused",
+    "title": "Какие контейнеры Docker сейчас поставлены на паузу?",
+    "command": "docker container ls --filter status=paused",
+    "explanation": "Отбирает среди контейнеров только замороженные в состоянии паузы (--filter status=paused), процессы которых временно приостановлены через cgroups.",
+    "expect": "Таблица контейнеров со статусом вида Up 3 days (Paused) или только строка заголовков, если приостановленных контейнеров нет.",
+    "requires": "Установленный Docker Engine и доступ к сокету Docker (группа docker или rootless Docker).",
+    "keywords": ["контейнеры на паузе", "приостановленные контейнеры", "замороженные контейнеры", "status=paused", "docker paused"],
+    "source": "https://docs.docker.com/reference/cli/docker/container/ls/"
+  }
+]

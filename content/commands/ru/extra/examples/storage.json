@@ -1,0 +1,20 @@
+[
+  {
+    "id": "storage.real-filesystems-space",
+    "output": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/vda2        78G   28G   46G  38% /\n/dev/vda1       511M   12M  500M   3% /boot/efi\n/dev/vdb1       200G  164G   36G  82% /srv/data",
+    "read": "Показаны только основные дисковые разделы сервера без виртуальных tmpfs, devtmpfs и squashfs: сразу видно, что /srv/data занят на 82%, а корень / — на 38%.",
+    "caution": "Если переполнится временная файловая система в памяти вроде /run или /dev/shm (tmpfs), этот отфильтрованный вывод её скроет — при ошибках временных файлов проверяйте полный df -h."
+  },
+  {
+    "id": "storage.single-file-usage",
+    "output": "4.0K\t./example.txt",
+    "read": "Файл ./example.txt занимает на диске один блок объёмом 4.0K, хотя его логический размер по stat и wc -c составляет 1280 байт.",
+    "caution": "Занятое место в du -h округляется вверх до размера блока файловой системы, а для разреженных файлов (sparse) может оказаться, наоборот, меньше логического размера из ls -lh."
+  },
+  {
+    "id": "storage.mounted-filesystems-list",
+    "output": "TARGET        SOURCE    FSTYPE\n/             /dev/vda2 ext4\n├─/boot/efi   /dev/vda1 vfat\n├─/srv/data   /dev/vdb1 xfs\n└─/run        tmpfs     tmpfs",
+    "read": "Показан сокращённый фрагмент дерева смонтированных файловых систем: под корнем / (ext4) подключены /boot/efi (vfat), /srv/data (xfs) и /run (tmpfs); служебные псевдо-ФС ядра вроде /proc и /sys в примере опущены.",
+    "caution": "В полном выводе findmnt на реальной Ubuntu десятки служебных строк (proc, sysfs, cgroup2, snap) — дерево показывает все текущие точки монтирования, а не только физические диски."
+  }
+]

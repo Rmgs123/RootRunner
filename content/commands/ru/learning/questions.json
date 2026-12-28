@@ -1,0 +1,258 @@
+[
+  {
+    "id": "q-files-hidden",
+    "card": "files.hidden-files",
+    "question": "Сколько скрытых объектов с точкой в начале имени показано в этом выводе?",
+    "choices": ["Два: .editorconfig и .gitignore", "Четыре, включая служебные . и ..", "Ни одного, здесь только обычные файлы"],
+    "answer": 0,
+    "why": "В выводе перечислены два имени, начинающихся с точки — .editorconfig и .gitignore, а записи . и .. флаг -A не выводит."
+  },
+  {
+    "id": "q-files-permissions",
+    "card": "files.permissions-and-owner",
+    "question": "Кому разрешена запись в файл ./example.txt по этому выводу stat?",
+    "choices": ["Всем пользователям сервера", "Только владельцу demo", "Владельцу demo и всей группе demo"],
+    "answer": 1,
+    "why": "В строке Access: (0644/-rw-r--r--) флаг записи w стоит только в первой тройке (rw-) для владельца Uid 1000 (demo), а у группы и остальных указано r--."
+  },
+  {
+    "id": "q-files-file-type",
+    "card": "files.file-type",
+    "question": "Что сообщает этот вывод о файле ./example.txt?",
+    "choices": ["Файл пуст и не содержит текста", "Это двоичный исполняемый файл", "Это текстовый файл в кодировке UTF-8"],
+    "answer": 2,
+    "why": "В строке ./example.txt: Unicode text, UTF-8 text утилита прямо определяет содержимое как текст UTF-8."
+  },
+  {
+    "id": "q-files-symlink",
+    "card": "files.symlink-target",
+    "question": "Какой путь записан внутри символьной ссылки ./demo-link?",
+    "choices": ["Относительный путь ../shared/app.conf", "Абсолютный путь от корня /shared/app.conf", "Канонический путь с подтверждением существования цели"],
+    "answer": 0,
+    "why": "Вывод ../shared/app.conf начинается с .., а не с /, то есть внутри ссылки хранится относительный путь без проверки существования целевого файла."
+  },
+  {
+    "id": "q-text-line-count",
+    "card": "text.line-count",
+    "question": "Что означает число 42 в выводе команды?",
+    "choices": ["Размер файла в байтах", "Количество символов перевода строки в файле", "Номер последней непустой строки"],
+    "answer": 1,
+    "why": "Строка 42 ./example.txt для wc -l показывает именно число символов перевода строки в ./example.txt."
+  },
+  {
+    "id": "q-text-search-phrase",
+    "card": "text.search-phrase",
+    "question": "Почему в вывод попала строка со словом TIMEOUT заглавными буквами?",
+    "choices": ["Поиск вёлся только по заглавным буквам", "В выводе показан весь файл без фильтрации", "Команда выполнена без учёта регистра (-i)"],
+    "answer": 2,
+    "why": "В выводе три строки с timeout в разном регистре, включая 2026-12-28 14:19:10 ERROR Request TIMEOUT on /health, что соответствует флагу -i."
+  },
+  {
+    "id": "q-text-line-numbers",
+    "card": "text.line-numbers",
+    "question": "Какой номер получила пустая строка между listen_host и listen_port?",
+    "choices": ["Номер 3", "Она пропущена без номера", "Номер 4"],
+    "answer": 0,
+    "why": "Между строкой 2 (listen_host = 127.0.0.1) и строкой 4 (listen_port = 8080) стоит пронумерованная пустая строка 3."
+  },
+  {
+    "id": "q-text-compare",
+    "card": "text.compare-files",
+    "question": "Как изменилось значение параметра workers в ./new.txt по сравнению с ./old.txt?",
+    "choices": ["Уменьшилось с 4 до 2", "Увеличилось с 2 до 4", "Параметр остался без изменений"],
+    "answer": 1,
+    "why": "Строка -workers = 2 помечена минусом как прежняя из ./old.txt, а строка +workers = 4 помечена плюсом как новая из ./new.txt."
+  },
+  {
+    "id": "q-storage-free-space",
+    "card": "storage.free-space",
+    "question": "Какой раздел из таблицы заполнен сильнее по проценту использования?",
+    "choices": ["Корневой раздел / (38%)", "Загрузочный раздел /boot/efi (3%)", "Раздел /srv/data (82%)"],
+    "answer": 2,
+    "why": "В столбце Use% у строки /dev/vdb1 (/srv/data) указано 82%, что выше остальных разделов (38%, 3% и 1%)."
+  },
+  {
+    "id": "q-storage-inodes",
+    "card": "storage.free-inodes",
+    "question": "Сколько свободных inode осталось на корневом разделе /?",
+    "choices": ["4.6M", "410K", "99M"],
+    "answer": 0,
+    "why": "В строке /dev/vda2 с точкой монтирования / в столбце IFree указано 4.6M (занято 410K из 5.0M)."
+  },
+  {
+    "id": "q-storage-disk-sizes",
+    "card": "storage.disk-sizes",
+    "question": "Какой раздел смонтирован в каталог /srv/data?",
+    "choices": ["vda2 объёмом 79.5G", "vdb1 объёмом 200G", "vda1 объёмом 512M"],
+    "answer": 1,
+    "why": "В ветке диска vdb у строки vdb1 указаны SIZE 200G, TYPE part и MOUNTPOINT /srv/data."
+  },
+  {
+    "id": "q-storage-fs-type",
+    "card": "storage.filesystem-type",
+    "question": "Какой тип файловой системы используется на разделе /srv/data?",
+    "choices": ["ext4", "tmpfs", "xfs"],
+    "answer": 2,
+    "why": "В строке /dev/vdb1 с точкой монтирования /srv/data в столбце Type указано xfs."
+  },
+  {
+    "id": "q-processes-single-pid",
+    "card": "processes.single-pid",
+    "question": "От имени какого пользователя запущен процесс с PID 1234?",
+    "choices": ["demo", "root", "postgres"],
+    "answer": 0,
+    "why": "В столбце UID строки для PID 1234 указан пользователь demo."
+  },
+  {
+    "id": "q-processes-cpu",
+    "card": "processes.cpu-usage",
+    "question": "У какого процесса в таблице самый высокий показатель %CPU?",
+    "choices": ["postgres (4.1%)", "demo-worker (18.4%)", "nginx (0.8%)"],
+    "answer": 1,
+    "why": "Первая строка отсортированной таблицы — 1234 demo 18.4 demo-worker с наибольшим значением %CPU 18.4."
+  },
+  {
+    "id": "q-processes-memory",
+    "card": "processes.memory-usage",
+    "question": "В каких единицах указано значение 1012800 в столбце RSS для postgres?",
+    "choices": ["В байтах", "В мегабайтах", "В кибибайтах (KiB)"],
+    "answer": 2,
+    "why": "В строке 1450 postgres 12.5 1012800 postgres столбец RSS выводится в кибибайтах (KiB), что соответствует примерно 989 МиБ."
+  },
+  {
+    "id": "q-processes-elapsed",
+    "card": "processes.elapsed-time",
+    "question": "Сколько времени процесс demo-worker работает непрерывно по столбцу ELAPSED?",
+    "choices": ["4 дня 5 часов 10 минут", "4 часа 5 минут 10 секунд", "18 часов 35 минут"],
+    "answer": 0,
+    "why": "Значение 4-05:10:00 в столбце ELAPSED читается как 4 дня, 5 часов и 10 минут с момента старта Thu Dec 24 09:10:00 2026."
+  },
+  {
+    "id": "q-system-ubuntu-version",
+    "card": "system.ubuntu-version",
+    "question": "Какое кодовое имя выпуска Ubuntu указано в файле /etc/os-release?",
+    "choices": ["jammy", "noble", "resolute"],
+    "answer": 1,
+    "why": "В выводе прямо указана строка VERSION_CODENAME=noble рядом с PRETTY_NAME=\"Ubuntu 24.04.2 LTS\"."
+  },
+  {
+    "id": "q-system-architecture",
+    "card": "system.architecture",
+    "question": "Какому названию архитектуры в пакетах Ubuntu и образах Docker обычно соответствует вывод x86_64?",
+    "choices": ["arm64", "i386", "amd64"],
+    "answer": 2,
+    "why": "Вывод x86_64 обозначает 64-битную архитектуру x86, которая в пакетах Ubuntu и образах Docker называется amd64."
+  },
+  {
+    "id": "q-system-memory",
+    "card": "system.memory-and-swap",
+    "question": "Сколько оперативной памяти реально доступно новым программам по столбцу available?",
+    "choices": ["5.3Gi", "3.4Gi", "2.1Gi"],
+    "answer": 0,
+    "why": "В строке Mem в крайнем правом столбце available указано 5.3Gi (в отличие от free 3.4Gi и used 2.1Gi)."
+  },
+  {
+    "id": "q-system-uptime",
+    "card": "system.uptime",
+    "question": "Какова средняя нагрузка (load average) сервера за последние 5 минут?",
+    "choices": ["0.18", "0.24", "0.20"],
+    "answer": 1,
+    "why": "В списке load average: 0.18, 0.24, 0.20 числа идут за 1, 5 и 15 минут соответственно, поэтому за 5 минут значение равно 0.24."
+  },
+  {
+    "id": "q-services-status",
+    "card": "services.service-status",
+    "question": "Какой Main PID и какое текущее состояние указаны для demo.service?",
+    "choices": ["PID 1890, состояние failed", "PID 1234, состояние inactive", "PID 1234, состояние active (running)"],
+    "answer": 2,
+    "why": "В блоке статуса указаны строки Active: active (running) и Main PID: 1234 (demo-worker)."
+  },
+  {
+    "id": "q-services-enabled",
+    "card": "services.is-enabled",
+    "question": "Что именно подтверждает один этот вывод enabled?",
+    "choices": ["Для службы настроен автозапуск при старте системы", "Служба гарантированно работает прямо сейчас", "У службы не было ошибок при последнем запуске"],
+    "answer": 0,
+    "why": "Ответ enabled у systemctl is-enabled говорит только о включении автозапуска, а не о текущей активности процесса."
+  },
+  {
+    "id": "q-services-failed",
+    "card": "services.failed-units",
+    "question": "Какой юнит находится в состоянии сбоя по этому выводу?",
+    "choices": ["demo.service", "demo-sync.service", "Ни одного, сбоев нет"],
+    "answer": 1,
+    "why": "Единственная строка списка — demo-sync.service со значениями failed в столбцах ACTIVE и SUB."
+  },
+  {
+    "id": "q-services-timers",
+    "card": "services.list-timers",
+    "question": "Какую службу запускает таймер demo-backup.timer и через сколько запланирован следующий старт?",
+    "choices": ["apt-daily.service через 40 минут", "demo-backup.service через 12 часов", "demo-backup.service через 11 часов"],
+    "answer": 2,
+    "why": "В строке demo-backup.timer столбец LEFT показывает 11h left, а столбец ACTIVATES — demo-backup.service."
+  },
+  {
+    "id": "q-journal-recent",
+    "card": "journal.recent-entries",
+    "question": "С каким кодом завершился главный процесс demo-sync.service в 14:19:30?",
+    "choices": ["С кодом 1 (FAILURE)", "С кодом 0 (успешно)", "Код выхода в журнале не указан"],
+    "answer": 0,
+    "why": "В записи от Dec 28 14:19:30 указано Main process exited, code=exited, status=1/FAILURE."
+  },
+  {
+    "id": "q-journal-single-service",
+    "card": "journal.single-service",
+    "question": "Каким сообщением завершилась показанная последовательность событий demo-worker?",
+    "choices": ["WARN upstream timeout after 30s", "INFO health check ok", "ERROR cannot connect to /srv/data/queue"],
+    "answer": 1,
+    "why": "Последняя строка вывода — Dec 28 14:19:55 demo-srv demo-worker[1234]: INFO health check ok."
+  },
+  {
+    "id": "q-journal-errors",
+    "card": "journal.errors-only",
+    "question": "О какой проблеме сообщает запись процесса demo-sync[1890] в выводе?",
+    "choices": ["О таймауте upstream через 30 секунд", "О нехватке места в /var/log/journal", "О невозможности подключиться к /srv/data/queue"],
+    "answer": 2,
+    "why": "В первой строке указано demo-sync[1890]: ERROR cannot connect to /srv/data/queue."
+  },
+  {
+    "id": "q-journal-disk-usage",
+    "card": "journal.disk-usage",
+    "question": "Сколько места на диске занимают активные и архивные журналы systemd?",
+    "choices": ["312.0M", "128M", "312.0G"],
+    "answer": 0,
+    "why": "Строка вывода прямо сообщает: Archived and active journals take up 312.0M in the file system."
+  },
+  {
+    "id": "q-containers-running",
+    "card": "containers.running",
+    "question": "На какой адрес хоста привязан порт 3000 контейнера demo-api?",
+    "choices": ["На все интерфейсы 0.0.0.0", "Только на локальный адрес 127.0.0.1", "Порт вообще не опубликован"],
+    "answer": 1,
+    "why": "В строке контейнера demo-api в столбце PORTS указано 127.0.0.1:3000->3000/tcp."
+  },
+  {
+    "id": "q-containers-stopped",
+    "card": "containers.stopped",
+    "question": "Что показывает статус Exited (1) у контейнера demo-migrate?",
+    "choices": ["Контейнер работает уже 1 час", "Контейнер остановился штатно с кодом 0", "Контейнер завершился с ненулевым кодом выхода 1"],
+    "answer": 2,
+    "why": "В столбце STATUS указано Exited (1) 2 hours ago: число 1 в скобках — ненулевой код выхода главного процесса."
+  },
+  {
+    "id": "q-containers-stats",
+    "card": "containers.resource-snapshot",
+    "question": "Какой из двух контейнеров потребляет больше оперативной памяти в этом снимке?",
+    "choices": ["demo-api (184.2MiB)", "demo-web (24.5MiB)", "Оба занимают одинаково по 7.7GiB"],
+    "answer": 0,
+    "why": "В столбце MEM USAGE / LIMIT у demo-api указано 184.2MiB / 7.7GiB, тогда как у demo-web — 24.5MiB / 7.7GiB (7.7GiB — общий лимит хоста)."
+  },
+  {
+    "id": "q-containers-compose",
+    "card": "containers.compose-projects",
+    "question": "Какой проект Compose в этом списке сейчас остановлен?",
+    "choices": ["demo-stack (running(2))", "demo-tools (exited(1))", "Оба проекта сейчас работают"],
+    "answer": 1,
+    "why": "У строки demo-tools в столбце STATUS указано exited(1), тогда как у demo-stack — running(2)."
+  }
+]

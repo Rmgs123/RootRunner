@@ -1,0 +1,20 @@
+[
+  {
+    "id": "containers.compose-version",
+    "output": "Docker Compose version v2.29.7",
+    "read": "На сервере установлен плагин Docker Compose v2 версии v2.29.7 (вызывается как docker compose через пробел).",
+    "caution": "Вывод версии показывает только наличие CLI-плагина Compose и не подтверждает, что демон Docker сейчас запущен или что у пользователя есть доступ к сокету Docker."
+  },
+  {
+    "id": "containers.disk-usage",
+    "output": "TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE\nImages          3         2         504.2MB   242MB (48%)\nContainers      4         2         12.4MB    4.1MB (33%)\nLocal Volumes   2         2         1.84GB    0B (0%)\nBuild Cache     14        0         620MB     620MB (100%)",
+    "read": "Docker занимает 504.2MB образами, 12.4MB слоями контейнеров, 1.84GB локальными томами и 620MB кешем сборок. В столбце RECLAIMABLE видно, что 242MB образов и все 620MB кеша сейчас не используются активными контейнерами.",
+    "caution": "Столбец RECLAIMABLE оценивает неиспользуемые объекты с точки зрения Docker, но среди них могут быть нужные образы для отката или остановленные контейнеры с важными данными."
+  },
+  {
+    "id": "containers.paused",
+    "output": "CONTAINER ID   IMAGE                    COMMAND         CREATED      STATUS               PORTS     NAMES\nd4e5f6a7b8c9   ghcr.io/demo/batch:1.2   \"./batch-run\"   3 days ago   Up 3 days (Paused)             demo-batch",
+    "read": "Найден один приостановленный контейнер demo-batch: в столбце STATUS прямо указано Up 3 days (Paused).",
+    "caution": "Контейнер на паузе остаётся в обычном выводе docker container ls среди запущенных (Up) и продолжает удерживать выделенную память, хотя его процессы временно заморожены."
+  }
+]

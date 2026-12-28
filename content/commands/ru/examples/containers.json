@@ -1,0 +1,38 @@
+[
+  {
+    "id": "containers.running",
+    "output": "CONTAINER ID   IMAGE                  COMMAND                  CREATED      STATUS      PORTS                      NAMES\na1b2c3d4e5f6   nginx:1.27-alpine      \"/docker-entrypoint.…\"   4 days ago   Up 4 days   0.0.0.0:8080->80/tcp       demo-web\nb2c3d4e5f6a7   ghcr.io/demo/api:1.4   \"./api-server\"           4 days ago   Up 4 days   127.0.0.1:3000->3000/tcp   demo-api",
+    "read": "Сейчас работают два контейнера: demo-web на образе nginx:1.27-alpine (порт 8080 открыт на всех интерфейсах) и demo-api (порт 3000 привязан только к 127.0.0.1). Оба работают 4 дня.",
+    "caution": "Пустой список или отсутствие нужного контейнера здесь не означает, что он удалён: остановленные и упавшие контейнеры скрыты без флага -a."
+  },
+  {
+    "id": "containers.stopped",
+    "output": "CONTAINER ID   IMAGE                  COMMAND            CREATED       STATUS                     PORTS     NAMES\nc3d4e5f6a7b8   ghcr.io/demo/api:1.4   \"./migrate --up\"   2 hours ago   Exited (1) 2 hours ago               demo-migrate",
+    "read": "Контейнер demo-migrate завершился 2 часа назад с кодом 1 (Exited (1)), что указывает на завершение с ошибкой, а не на штатный выход с кодом 0.",
+    "caution": "Фильтр status=exited не показывает контейнеры в статусах created (ни разу не запускались) или restarting (постоянно падают в цикле перезапуска)."
+  },
+  {
+    "id": "containers.images",
+    "output": "REPOSITORY         TAG           IMAGE ID       CREATED       SIZE\nnginx              1.27-alpine   11aa22bb33cc   2 weeks ago   47.2MB\nghcr.io/demo/api   1.4           44dd55ee66ff   5 days ago    215MB\npostgres           16-alpine     778899aabbcc   3 weeks ago   242MB",
+    "read": "На сервере локально хранятся три образа: nginx:1.27-alpine (47.2MB), ghcr.io/demo/api:1.4 (215MB) и postgres:16-alpine (242MB). Столбец CREATED показывает дату сборки образа, а не время скачивания.",
+    "caution": "Суммарный размер образов на диске обычно меньше простой суммы столбца SIZE, потому что образы разделяют общие базовые слои; к тому же docker image ls по умолчанию скрывает промежуточные слои."
+  },
+  {
+    "id": "containers.resource-snapshot",
+    "output": "CONTAINER ID   NAME       CPU %     MEM USAGE / LIMIT   MEM %     NET I/O           BLOCK I/O        PIDS\na1b2c3d4e5f6   demo-web   0.45%     24.5MiB / 7.7GiB    0.31%     14.2MB / 38.6MB   4.1MB / 0B       5\nb2c3d4e5f6a7   demo-api   6.20%     184.2MiB / 7.7GiB   2.34%     52.8MB / 61.4MB   18.4MB / 2.6MB   14",
+    "read": "В разовом замере demo-api потребляет 6.20% CPU и 184.2MiB памяти при лимите 7.7GiB (весь объём ОЗУ хоста), а demo-web — 0.45% CPU и 24.5MiB.",
+    "caution": "Если для контейнера не задан явный лимит памяти, в колонке LIMIT показывается вся ОЗУ сервера (7.7GiB), а --no-stream даёт лишь один моментный снимок без коротких всплесков."
+  },
+  {
+    "id": "containers.published-ports",
+    "output": "80/tcp -> 0.0.0.0:8080\n80/tcp -> [::]:8080",
+    "read": "Внутренний порт 80/tcp контейнера demo-web опубликован на порту 8080 хоста по IPv4 (0.0.0.0) и IPv6 ([::]).",
+    "caution": "Наличие проброшенного порта показывает только настройку Docker: оно не гарантирует, что приложение внутри контейнера действительно слушает порт 80 или что трафик пропускает файрвол хоста."
+  },
+  {
+    "id": "containers.compose-projects",
+    "output": "NAME         STATUS       CONFIG FILES\ndemo-stack   running(2)   /srv/demo-stack/compose.yaml\ndemo-tools   exited(1)    /srv/demo-tools/compose.yaml",
+    "read": "На сервере обнаружены два проекта Compose: demo-stack с двумя работающими контейнерами и остановленный demo-tools с одним завершённым контейнером, а также пути к их файлам compose.yaml.",
+    "caution": "В список попадают только проекты, запущенные через Docker Compose с его метками; контейнеры, созданные вручную через docker run или удалённые через docker compose down, здесь не отобразятся."
+  }
+]

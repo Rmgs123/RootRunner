@@ -1,0 +1,62 @@
+[
+  {
+    "id": "services.service-status",
+    "title": "Почему служба не запускается или в каком она состоянии?",
+    "command": "systemctl --no-pager status demo.service",
+    "explanation": "Показывает сводку по юниту systemd: загружен ли файл службы, её текущее состояние, PID главного процесса, потребление памяти и последние строки журнала. Флаг --no-pager выводит текст сразу без интерактивного просмотрщика.",
+    "expect": "Строки Loaded и Active (например active (running) или failed), PID процесса и при наличии прав — последние сообщения службы.",
+    "requires": "Ubuntu с systemd. Замените demo.service на имя нужной службы; просмотр статуса доступен без root, но последние строки журнала видны только участникам групп systemd-journal или adm.",
+    "keywords": ["состояние службы", "почему служба не запускается", "статус сервиса", "статус демона", "упала служба", "диагностика службы", "systemd", "systemctl status"],
+    "source": "https://manpages.ubuntu.com/manpages/noble/man1/systemctl.1.html"
+  },
+  {
+    "id": "services.is-active",
+    "title": "Работает ли служба прямо сейчас?",
+    "command": "systemctl is-active demo.service",
+    "explanation": "Коротко проверяет текущее состояние активности указанного юнита и возвращает код 0, только если служба активна. Удобно для быстрой проверки без лишнего текста.",
+    "expect": "Одно слово в выводе: active, inactive, failed, activating или deactivating.",
+    "requires": "Ubuntu с systemd. Замените demo.service на имя службы; дополнительные права не нужны.",
+    "keywords": ["работает ли служба", "активна ли служба", "запущен ли сервис", "жива ли служба", "проверка службы", "активность юнита", "is-active", "systemctl"],
+    "source": "https://manpages.ubuntu.com/manpages/noble/man1/systemctl.1.html"
+  },
+  {
+    "id": "services.is-enabled",
+    "title": "Включён ли автозапуск службы после перезагрузки?",
+    "command": "systemctl is-enabled demo.service",
+    "explanation": "Проверяет конфигурацию юнита и показывает, запускается ли служба автоматически при старте системы или по зависимостям других юнитов.",
+    "expect": "Одно слово: enabled (включена), disabled (отключена), static (запускается только как зависимость) или masked (заблокирована).",
+    "requires": "Ubuntu с systemd. Замените demo.service на имя нужной службы; дополнительные права не нужны.",
+    "keywords": ["автозапуск службы", "автостарт сервиса", "запуск при загрузке", "запуск после перезагрузки", "включена ли служба", "autostart", "is-enabled", "systemctl"],
+    "source": "https://manpages.ubuntu.com/manpages/noble/man1/systemctl.1.html"
+  },
+  {
+    "id": "services.running-services",
+    "title": "Какие службы сейчас запущены на сервере?",
+    "command": "systemctl --no-pager list-units --type=service --state=running",
+    "explanation": "Выводит список только активных работающих служб systemd (--type=service --state=running). Флаг --no-pager отключает постраничный просмотр и сразу завершает команду.",
+    "expect": "Таблица со столбцами UNIT, LOAD, ACTIVE, SUB (running) и DESCRIPTION, а в конце — общее число найденных служб.",
+    "requires": "Ubuntu с systemd. Дополнительные права не нужны.",
+    "keywords": ["запущенные службы", "список служб", "работающие сервисы", "активные сервисы", "активные службы", "работающие демоны", "list-units", "systemctl"],
+    "source": "https://manpages.ubuntu.com/manpages/noble/man1/systemctl.1.html"
+  },
+  {
+    "id": "services.failed-units",
+    "title": "Какие службы завершились со сбоем?",
+    "command": "systemctl --no-pager list-units --failed",
+    "explanation": "Показывает все юниты systemd, которые перешли в состояние ошибки (--failed). Помогает быстро обнаружить упавшие службы после перезагрузки или обновления.",
+    "expect": "Список проблемных юнитов со статусом failed или строка 0 loaded units listed, если сбоев нет.",
+    "requires": "Ubuntu с systemd. Дополнительные права не нужны.",
+    "keywords": ["сбои служб", "упавшие службы", "сломанные сервисы", "ошибки сервисов", "аварийные юниты", "failed units", "что сломалось", "systemctl --failed"],
+    "source": "https://manpages.ubuntu.com/manpages/noble/man1/systemctl.1.html"
+  },
+  {
+    "id": "services.list-timers",
+    "title": "Какие регулярные таймеры systemd запланированы?",
+    "command": "systemctl --no-pager list-timers --all",
+    "explanation": "Показывает таймеры systemd, упорядоченные по времени следующего запуска. Флаг --all включает не только активные, но и неактивные таймеры, а --no-pager выводит таблицу целиком.",
+    "expect": "Таблица со столбцами NEXT (следующий запуск), LEFT, LAST, PASSED, UNIT (таймер) и ACTIVATES (какую службу он запускает).",
+    "requires": "Ubuntu с systemd. Дополнительные права не нужны.",
+    "keywords": ["таймеры systemd", "планировщик systemd", "аналог cron", "расписание задач", "периодические задачи", "когда запустится задача", "list-timers", "systemctl"],
+    "source": "https://manpages.ubuntu.com/manpages/noble/man1/systemctl.1.html"
+  }
+]

@@ -1,0 +1,242 @@
+[
+  {
+    "id": "working-directory",
+    "term": "Рабочий каталог",
+    "definition": "Текущая папка открытой сессии терминала, которую выводит pwd. От неё отсчитываются все относительные пути вроде ./example.txt и ../shared.",
+    "cards": ["files.current-directory", "files.full-path"]
+  },
+  {
+    "id": "hidden-file",
+    "term": "Скрытый файл",
+    "definition": "Файл или каталог в Linux, имя которого начинается с точки (например .gitignore или .bashrc). Обычный ls его не показывает, но флаг -A выводит такие имена без записей . и ..",
+    "cards": ["files.hidden-files"]
+  },
+  {
+    "id": "uid-gid",
+    "term": "UID и GID",
+    "definition": "Числовые идентификаторы владельца файла (User ID) и группы-владельца (Group ID), которые stat показывает рядом с текстовыми именами вроде (1000/demo).",
+    "cards": ["files.permissions-and-owner"]
+  },
+  {
+    "id": "file-mode",
+    "term": "Права доступа (mode)",
+    "definition": "Запись вида 0644/-rw-r--r-- в строке Access у stat, задающая чтение (r), запись (w) и выполнение (x) отдельно для владельца, группы и остальных пользователей.",
+    "cards": ["files.permissions-and-owner"]
+  },
+  {
+    "id": "symlink",
+    "term": "Символьная ссылка",
+    "definition": "Специальный файл-указатель, хранящий путь к другому файлу или каталогу. Команда readlink печатает сохранённую внутри ссылки цель, а realpath проходит всю цепочку до конечного пути.",
+    "cards": ["files.symlink-target", "files.full-path", "files.file-type"]
+  },
+  {
+    "id": "newline-char",
+    "term": "Символ перевода строки",
+    "definition": "Невидимый разделитель строк в текстовом файле, по которому wc -l считает число строк. Если последняя строка не заканчивается переводом строки, счётчик окажется меньше на единицу.",
+    "cards": ["text.line-count", "text.line-numbers"]
+  },
+  {
+    "id": "fixed-string",
+    "term": "Буквальная подстрока",
+    "definition": "Режим поиска grep -F, в котором символы вроде точки, звёздочки или скобок ищутся как обычный текст, а не как элементы регулярного выражения.",
+    "cards": ["text.search-phrase"]
+  },
+  {
+    "id": "exit-code",
+    "term": "Код возврата",
+    "definition": "Число, с которым завершается программа: 0 обычно означает успех или наличие совпадений, а ненулевое значение — ошибку, отсутствие совпадений в grep или неактивную службу в systemctl is-active.",
+    "cards": ["text.search-phrase", "files.symlink-target", "services.is-active"]
+  },
+  {
+    "id": "unified-diff",
+    "term": "Единый формат отличий (unified diff)",
+    "definition": "Способ вывода diff -u, где удалённые из первого файла строки помечены знаком -, добавленные во второй — знаком +, а неизменённые строки вокруг показаны для контекста.",
+    "cards": ["text.compare-files"]
+  },
+  {
+    "id": "diff-hunk",
+    "term": "Блок изменений (@@)",
+    "definition": "Заголовок вида @@ -2,4 +2,4 @@ в выводе diff -u, показывающий начальную строку и число строк фрагмента в первом (-) и втором (+) файлах.",
+    "cards": ["text.compare-files"]
+  },
+  {
+    "id": "inode",
+    "term": "inode (индексный дескриптор)",
+    "definition": "Служебная запись файловой системы, хранящая метаданные одного файла или папки (права, владельца, размер и ссылки на блоки). В df -ih столбцы IUsed и IFree показывают, не исчерпан ли лимит таких записей.",
+    "cards": ["storage.free-inodes", "files.permissions-and-owner"]
+  },
+  {
+    "id": "mount-point",
+    "term": "Точка монтирования",
+    "definition": "Каталог в общем дереве файловой системы (например / или /srv/data), к которому подключён раздел диска. На экране видна в столбцах Mounted on у df, MOUNTPOINT у lsblk и TARGET у findmnt.",
+    "cards": ["storage.mount-point", "storage.free-space", "storage.disk-sizes"]
+  },
+  {
+    "id": "block-device",
+    "term": "Блочное устройство",
+    "definition": "Физический или виртуальный диск, раздел или логический том (например vda, vda2, nvme0n1), отображаемый деревом в lsblk вместе с размером и типом.",
+    "cards": ["storage.disk-sizes", "storage.mount-point"]
+  },
+  {
+    "id": "filesystem",
+    "term": "Файловая система",
+    "definition": "Способ организации файлов и метаданных на разделе диска — например ext4, xfs или vfat. В выводе df -T и findmnt указывается в столбцах Type и FSTYPE.",
+    "cards": ["storage.filesystem-type", "storage.free-space", "storage.mount-point"]
+  },
+  {
+    "id": "tmpfs",
+    "term": "tmpfs",
+    "definition": "Временная файловая система, размещённая в оперативной памяти и подкачке (обычно смонтирована в /run). Появляется в строках df, но не является физическим диском.",
+    "cards": ["storage.filesystem-type", "storage.free-space"]
+  },
+  {
+    "id": "pid",
+    "term": "PID",
+    "definition": "Уникальный числовой идентификатор запущенного процесса в системе. Выводится в столбце PID у ps, в скобках у pstree -p и в строке Main PID у systemctl status.",
+    "cards": ["processes.single-pid", "processes.list-all", "services.service-status"]
+  },
+  {
+    "id": "ppid",
+    "term": "PPID",
+    "definition": "Идентификатор родительского процесса, который породил текущий процесс. По столбцу PPID в ps -ef и веткам в pstree -p видно, кем запущена программа.",
+    "cards": ["processes.list-all", "processes.single-pid", "processes.process-tree"]
+  },
+  {
+    "id": "rss",
+    "term": "RSS",
+    "definition": "Объём физической оперативной памяти в кибибайтах (KiB), который процесс удерживает прямо сейчас без учёта свопа. Включает разделяемые библиотеки, поэтому сумма RSS процессов часто превышает реальный расход ОЗУ.",
+    "cards": ["processes.memory-usage"]
+  },
+  {
+    "id": "process-thread",
+    "term": "Поток процесса",
+    "definition": "Отдельная нить выполнения внутри одного процесса с общим адресным пространством. В pstree -p потоки отображаются в фигурных скобках вроде {demo-worker}(1235), а в systemctl status учитываются в Tasks.",
+    "cards": ["processes.process-tree", "services.service-status"]
+  },
+  {
+    "id": "elapsed-time",
+    "term": "ELAPSED (время жизни процесса)",
+    "definition": "Календарная длительность работы процесса с момента старта в формате [[ДНИ-]ЧЧ:]ММ:СС. Отличается от столбца TIME в ps -ef, где показано только суммарное время работы на CPU.",
+    "cards": ["processes.elapsed-time", "processes.list-all"]
+  },
+  {
+    "id": "kernel-release",
+    "term": "Выпуск ядра (kernel release)",
+    "definition": "Строка вида 6.8.0-51-generic из вывода uname -r, обозначающая точную версию и сборку активного ядра Linux. Меняется только после перезагрузки на новое ядро.",
+    "cards": ["system.kernel-version"]
+  },
+  {
+    "id": "cpu-architecture",
+    "term": "Архитектура (x86_64 / aarch64)",
+    "definition": "Тип набора инструкций процессора, который выводит uname -m. В пакетах Ubuntu и образах Docker x86_64 обычно обозначают как amd64, а aarch64 — как arm64.",
+    "cards": ["system.architecture"]
+  },
+  {
+    "id": "available-memory",
+    "term": "Доступная память (available)",
+    "definition": "Столбец в строке Mem вывода free -h, показывающий, сколько ОЗУ система может отдать новым программам без ухода в своп с учётом освобождаемого дискового кеша.",
+    "cards": ["system.memory-and-swap"]
+  },
+  {
+    "id": "swap",
+    "term": "Подкачка (Swap)",
+    "definition": "Резервная область на диске, куда Linux выгружает редко используемые страницы памяти при нехватке ОЗУ. Показывается второй строкой Swap в выводе free -h.",
+    "cards": ["system.memory-and-swap"]
+  },
+  {
+    "id": "load-average",
+    "term": "Load average",
+    "definition": "Три числа в конце строки uptime — среднее число задач, готовых к выполнению или ждущих диск, за последние 1, 5 и 15 минут. Их всегда сопоставляют с количеством потоков из nproc.",
+    "cards": ["system.uptime", "system.cpu-count"]
+  },
+  {
+    "id": "systemd-unit",
+    "term": "Юнит systemd",
+    "definition": "Управляемый объект systemd — служба (.service), таймер (.timer), сокет или точка монтирования. Имя юнита отображается в столбце UNIT и передаётся командам systemctl и journalctl -u.",
+    "cards": ["services.service-status", "services.running-services", "services.failed-units"]
+  },
+  {
+    "id": "active-state",
+    "term": "Состояние active",
+    "definition": "Текущий статус работы юнита прямо сейчас (active, inactive, failed, activating). Его возвращает systemctl is-active и показывает строка Active в systemctl status.",
+    "cards": ["services.is-active", "services.service-status"]
+  },
+  {
+    "id": "enabled-state",
+    "term": "Статус автозапуска (enabled)",
+    "definition": "Настройка автоматического запуска юнита при загрузке системы (enabled, disabled, static, masked). Видна в systemctl is-enabled и не доказывает, что служба работает в данный момент.",
+    "cards": ["services.is-enabled", "services.service-status"]
+  },
+  {
+    "id": "failed-state",
+    "term": "Состояние failed",
+    "definition": "Пометка юнита systemd, который завершился с ошибкой или не смог запуститься. Такие службы собирает команда systemctl --no-pager list-units --failed.",
+    "cards": ["services.failed-units", "services.service-status"]
+  },
+  {
+    "id": "systemd-timer",
+    "term": "Таймер systemd",
+    "definition": "Юнит с расширением .timer, запускающий связанную службу по расписанию или после загрузки. В systemctl list-timers столбцы NEXT и ACTIVATES показывают время следующего старта и целевую службу.",
+    "cards": ["services.list-timers"]
+  },
+  {
+    "id": "systemd-journal",
+    "term": "Журнал systemd (journald)",
+    "definition": "Централизованное бинарное хранилище сообщений ядра и служб systemd, которое читает journalctl. Его общий объём на диске показывает journalctl --disk-usage.",
+    "cards": ["journal.recent-entries", "journal.disk-usage"]
+  },
+  {
+    "id": "pager",
+    "term": "Пейджер (--no-pager)",
+    "definition": "Интерактивный просмотрщик вроде less, который systemctl и journalctl запускают для длинного вывода. Флаг --no-pager отключает его и печатает текст сразу целиком.",
+    "cards": ["journal.recent-entries", "services.service-status", "services.running-services"]
+  },
+  {
+    "id": "boot-session",
+    "term": "Загрузка системы (boot)",
+    "definition": "Один сеанс работы сервера от включения до перезагрузки или выключения. Параметр -b 0 в journalctl ограничивает вывод только текущей загрузкой.",
+    "cards": ["journal.current-boot"]
+  },
+  {
+    "id": "syslog-priority",
+    "term": "Приоритет записи (priority)",
+    "definition": "Уровень важности сообщения журнала от 0 (emerg) до 7 (debug). Флаг -p err в journalctl отбирает только уровни err, crit, alert и emerg.",
+    "cards": ["journal.errors-only"]
+  },
+  {
+    "id": "journal-groups",
+    "term": "Группы adm и systemd-journal",
+    "definition": "Системные группы Ubuntu, дающие обычному пользователю право читать общий журнал journald без root. Без них journalctl и хвост лога в systemctl status не покажут системные события.",
+    "cards": ["journal.recent-entries", "journal.single-service", "services.service-status"]
+  },
+  {
+    "id": "docker-container",
+    "term": "Контейнер",
+    "definition": "Изолированный запущенный или остановленный экземпляр приложения, созданный из образа Docker. Его идентификатор, статус и имя выводят docker container ls и docker container stats.",
+    "cards": ["containers.running", "containers.stopped"]
+  },
+  {
+    "id": "docker-image",
+    "term": "Образ",
+    "definition": "Неизменяемый шаблон с файловой системой и настройками запуска, из которого создаются контейнеры. В docker image ls отображается в столбцах REPOSITORY, TAG, IMAGE ID и SIZE.",
+    "cards": ["containers.images", "containers.running"]
+  },
+  {
+    "id": "exited-status",
+    "term": "Статус Exited",
+    "definition": "Пометка остановившегося контейнера в столбце STATUS вида Exited (0) или Exited (1). Число в скобках — код выхода главного процесса: 0 означает штатную остановку, ненулевой код — ошибку.",
+    "cards": ["containers.stopped"]
+  },
+  {
+    "id": "published-port",
+    "term": "Опубликованный порт",
+    "definition": "Сопоставление внутреннего порта контейнера с адресом и портом хоста (например 80/tcp -> 0.0.0.0:8080). Показывается в docker container port и в столбце PORTS у docker container ls.",
+    "cards": ["containers.published-ports", "containers.running"]
+  },
+  {
+    "id": "compose-project",
+    "term": "Проект Docker Compose",
+    "definition": "Группа связанных контейнеров, сетей и томов, описанных в файле compose.yaml и управляемых плагином docker compose. Команда docker compose ls -a показывает имя проекта, число контейнеров и путь к конфигу.",
+    "cards": ["containers.compose-projects"]
+  }
+]

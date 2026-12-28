@@ -1,0 +1,38 @@
+[
+  {
+    "id": "storage.free-space",
+    "output": "Filesystem      Size  Used Avail Use% Mounted on\ntmpfs           790M  2.4M  788M   1% /run\n/dev/vda2        78G   28G   46G  38% /\n/dev/vda1       511M   12M  500M   3% /boot/efi\n/dev/vdb1       200G  164G   36G  82% /srv/data",
+    "read": "Показан характерный фрагмент вывода: корневой раздел / (/dev/vda2) занят на 38% (свободно 46G), а диск данных /srv/data (/dev/vdb1) заполнен уже на 82% (осталось 36G).",
+    "caution": "Сумма Used (28G) и Avail (46G) на ext4 меньше Size (78G) примерно на 5% из-за системного резерва для root — это норма, а не пропавшие гигабайты."
+  },
+  {
+    "id": "storage.directory-size",
+    "output": "128M\t./demo",
+    "read": "Каталог ./demo вместе со всеми вложенными подпапками и файлами занимает на диске 128 МиБ.",
+    "caution": "Если внутри каталога есть недоступные для чтения подпапки, du пропустит их с сообщением об отказе и выведет заниженный итог; также du не учитывает удалённые файлы, которые ещё открыты процессами."
+  },
+  {
+    "id": "storage.free-inodes",
+    "output": "Filesystem     Inodes IUsed IFree IUse% Mounted on\ntmpfs            985K   712  985K    1% /run\n/dev/vda2        5.0M  410K  4.6M    9% /\n/dev/vdb1        100M  1.2M   99M    2% /srv/data",
+    "read": "Показан фрагмент таблицы: на корневом разделе / использовано 410K из 5.0M индексных дескрипторов (IUse% 9%), а на /srv/data — 2%, то есть запас по числу файлов большой.",
+    "caution": "Файловые системы вроде FAT (/boot/efi) могут показывать нули или прочерки в столбцах inode, а на заполненном множеством мелких файлов ext4 IUse% доходит до 100% при свободных гигабайтах."
+  },
+  {
+    "id": "storage.disk-sizes",
+    "output": "NAME    SIZE TYPE MOUNTPOINT\nvda      80G disk \n├─vda1  512M part /boot/efi\n└─vda2 79.5G part /\nvdb     200G disk \n└─vdb1  200G part /srv/data",
+    "read": "Показаны два диска: vda объёмом 80G (разделы vda1 под /boot/efi и vda2 под корень /) и vdb объёмом 200G (раздел vdb1 смонтирован в /srv/data). Виртуальные loop-устройства в фрагменте опущены.",
+    "caution": "Столбец SIZE показывает полный размер диска или раздела, а не свободное место; если у раздела пустой MOUNTPOINT, он не смонтирован либо смонтирован в другом пространстве имён."
+  },
+  {
+    "id": "storage.mount-point",
+    "output": "TARGET SOURCE    FSTYPE OPTIONS\n/      /dev/vda2 ext4   rw,relatime",
+    "read": "Файл ./example.txt находится на файловой системе ext4 с устройства /dev/vda2, смонтированной в точку / с правами чтения и записи (rw).",
+    "caution": "Если путь лежит внутри вложенной точки монтирования (например /srv/data), TARGET покажет именно ближайший раздел, а не корень /; при опечатке в пути вывод будет пустым."
+  },
+  {
+    "id": "storage.filesystem-type",
+    "output": "Filesystem     Type  Size  Used Avail Use% Mounted on\ntmpfs          tmpfs 790M  2.4M  788M   1% /run\n/dev/vda2      ext4   78G   28G   46G  38% /\n/dev/vda1      vfat  511M   12M  500M   3% /boot/efi\n/dev/vdb1      xfs   200G  164G   36G  82% /srv/data",
+    "read": "Показан фрагмент таблицы: в столбце Type видно, что корень / использует ext4, загрузочный раздел /boot/efi — vfat, каталог данных /srv/data — xfs, а /run размещён в оперативной памяти (tmpfs).",
+    "caution": "Строки tmpfs, devtmpfs и overlay — это временные или контейнерные файловые системы, а не отдельные физические диски, поэтому не стоит путать их с реальным накопителем."
+  }
+]

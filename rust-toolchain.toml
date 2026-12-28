@@ -1,0 +1,5 @@
+# Одна версия компилятора для всех библиотек. Обновляется только вместе с проверкой клиента.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

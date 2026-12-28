@@ -1,0 +1,31 @@
+{
+  "schema": "rootrunner.hub-demo.v1",
+  "demo": true,
+  "as_of": "2026-03-16T10:00:00Z",
+  "profiles": [
+    {
+      "id": "profile-api",
+      "name": "Стенд API",
+      "address": "demo@api.example.invalid:22",
+      "route": "Напрямую",
+      "state": "fresh",
+      "checked_at": "2026-03-16T09:59:54Z"
+    },
+    {
+      "id": "profile-build",
+      "name": "Сборка и тестирование",
+      "address": "builder@build.example.invalid:2222",
+      "route": "Через jump.example.invalid",
+      "state": "stale",
+      "checked_at": "2026-03-16T08:25:00Z"
+    },
+    {
+      "id": "profile-archive",
+      "name": "Архив",
+      "address": "demo@archive.example.invalid:22",
+      "route": "Напрямую",
+      "state": "unknown",
+      "checked_at": null
+    }
+  ]
+}

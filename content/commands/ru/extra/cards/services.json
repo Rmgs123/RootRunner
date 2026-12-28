@@ -1,0 +1,32 @@
+[
+  {
+    "id": "services.timer-unit-files",
+    "title": "Какие файлы таймеров systemd установлены и какие из них включены?",
+    "command": "systemctl --no-pager list-unit-files --type=timer",
+    "explanation": "Показывает все установленные на диске файлы юнитов с типом timer (--type=timer) и их настройку автозапуска (enabled, disabled, static), включая неактивные таймеры.",
+    "expect": "Таблица со столбцами UNIT FILE, STATE и PRESET, а в конце — общее число файлов таймеров.",
+    "requires": "Ubuntu с systemd. Дополнительные права не нужны.",
+    "keywords": ["файлы таймеров", "установленные таймеры", "автозапуск таймеров", "list-unit-files", "timer units"],
+    "source": "https://manpages.ubuntu.com/manpages/noble/man1/systemctl.1.html"
+  },
+  {
+    "id": "services.dependencies",
+    "title": "От каких юнитов зависит выбранная служба systemd?",
+    "command": "systemctl --no-pager list-dependencies demo.service",
+    "explanation": "Строит дерево зависимостей указанного юнита (Requires, Wants и других связей systemd) без перехода в пейджер (--no-pager). Помогает понять, что должно подняться вместе со службой.",
+    "expect": "Древовидный список подчинённых и требуемых юнитов под именем demo.service (например system.slice, network.target и сопутствующие цели).",
+    "requires": "Ubuntu с systemd. Замените demo.service на имя нужной службы; дополнительные права не нужны.",
+    "keywords": ["зависимости службы", "от чего зависит сервис", "дерево юнитов", "list-dependencies", "systemctl"],
+    "source": "https://manpages.ubuntu.com/manpages/noble/man1/systemctl.1.html"
+  },
+  {
+    "id": "services.unit-file-path",
+    "title": "Где на диске лежит файл конфигурации службы systemd?",
+    "command": "systemctl show -p FragmentPath demo.service",
+    "explanation": "Выводит только одно свойство FragmentPath (-p) выбранного юнита — полный путь к его файлу .service на диске, без чтения остальных параметров и переменных окружения.",
+    "expect": "Одна строка вида FragmentPath=/etc/systemd/system/demo.service (или пустое значение после знака =, если юнит не найден либо создан динамически без файла).",
+    "requires": "Ubuntu с systemd. Замените demo.service на имя нужной службы; дополнительные права не нужны.",
+    "keywords": ["путь к файлу службы", "где лежит unit файл", "файл конфигурации systemd", "fragmentpath", "systemctl show"],
+    "source": "https://manpages.ubuntu.com/manpages/noble/man1/systemctl.1.html"
+  }
+]

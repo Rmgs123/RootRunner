@@ -1,0 +1,826 @@
+//! Класс Godot поверх движка. Здесь только перевод значений, правила живут в engine и store.
+//! Методы и события описаны в README.md рядом.
+
+mod desk;
+mod engine;
+mod lines;
+mod screen;
+mod store;
+mod world;
+
+use std::path::Path;
+
+use godot::prelude::*;
+use rootrunner_core::{agent::ProjectEdit, ssh::Secrets};
+use rootrunner_guide::{Catalog, Handbook, TRAINING_EXAMPLE_LABEL};
+use rootrunner_terminal::{CellPos, Key, Modifiers, ScreenUpdate, SessionState, Size, Snapshot};
+
+use engine::{Engine, Event};
+use serde_json::Value;
+use store::{Auth, Node, Refusal, Server};
+
+struct RootRunner;
+
+// SAFETY: точка входа расширения, требования описаны в godot-rust. Другого unsafe в библиотеке нет.
+#[gdextension]
+unsafe impl ExtensionLibrary for RootRunner {}
+
+/// Событий за кадр. Остальные придут в следующем.
+const EVENTS: usize = 256;
+const TOPICS: [(&str, &str); 8] = [
+    ("system", "Система"),
+    ("processes", "Процессы"),
+    ("services", "Службы"),
+    ("journal", "Журналы"),
+    ("storage", "Диски и место"),
+    ("files", "Файлы"),
+    ("text", "Поиск и текст"),
+    ("containers", "Контейнеры"),
+];
+
+#[derive(GodotClass)]
+#[class(init, base=RefCounted)]
+struct RootRunnerCore {
+    engine: Option<Engine>,
+    guide: Option<(Catalog, Handbook)>,
+    base: Base<RefCounted>,
+}
+
+fn number(id: &GString) -> u64 {
+    id.to_string().parse().unwrap_or(0)
+}
+
+fn name(id: u64) -> GString {
+    GString::from(&id.to_string())
+}
+
+fn text(data: &VarDictionary, key: &str) -> String {
+    data.get(key)
+        .and_then(|v| v.try_to::<GString>().ok())
+        .map(|s| s.to_string().trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Число из формы приходит целым, дробным или строкой.
+fn integer(data: &VarDictionary, key: &str) -> Option<i64> {
+    let value = data.get(key)?;
+    value
+        .try_to::<i64>()
+        .ok()
+        .or_else(|| value.try_to::<f64>().ok().map(|v| v as i64))
+        .or_else(|| {
+            value
+                .try_to::<GString>()
+                .ok()?
+                .to_string()
+                .trim()
+                .parse()
+                .ok()
+        })
+}
+
+fn node(data: &VarDictionary) -> Node {
+    let auth = match text(data, "auth").as_str() {
+        "password" => Auth::Password,
+        "key_on_jump" => Auth::KeyOnJump,
+        _ => Auth::Key,
+    };
+    let key_file = if auth == Auth::Password {
+        String::new()
+    } else {
+        text(data, "key_file")
+    };
+    let port = integer(data, "port").unwrap_or(22);
+    Node {
+        host: text(data, "host"),
+        port: u16::try_from(port).unwrap_or(0),
+        user: text(data, "user"),
+        auth,
+        key_file,
+        fingerprint: String::new(),
+    }
+}
+
+fn node_out(node: &Node) -> VarDictionary {
+    let auth = match node.auth {
+        Auth::Key => "key",
+        Auth::Password => "password",
+        Auth::KeyOnJump => "key_on_jump",
+    };
+    vdict! { "host" => node.host.as_str(), "port" => i64::from(node.port), "user" => node.user.as_str(), "auth" => auth, "key_file" => node.key_file.as_str(), "fingerprint" => node.fingerprint.as_str() }
+}
+
+fn secrets_in(data: &VarDictionary) -> Secrets {
+    let mut out = Secrets::new();
+    for (hop, value) in data.iter_shared() {
+        if let (Ok(hop), Ok(value)) = (hop.try_to::<i64>(), value.try_to::<GString>()) {
+            out.insert(hop.clamp(0, 4) as usize, value.to_string());
+        }
+    }
+    out
+}
+
+fn event_out(event: Event) -> VarDictionary {
+    match event {
+        Event::Profiles => vdict! { "kind" => "profiles" },
+        Event::HostKey {
+            id,
+            hop,
+            node,
+            algorithm,
+            fingerprint,
+            saved,
+            error,
+            what,
+        } => vdict! {
+            "kind" => "host_key", "id" => &name(id), "hop" => hop as i64, "node" => node.as_str(), "algorithm" => algorithm.as_str(),
+            "fingerprint" => fingerprint.as_str(), "saved" => saved.as_str(), "error" => error, "what" => what
+        },
+        Event::Link { id, serial, event } => {
+            vdict! { "kind" => "link", "id" => &name(id), "serial" => serial, "event" => event }
+        }
+        Event::SecretRequired {
+            id,
+            serial,
+            hop,
+            node,
+            what,
+        } => vdict! {
+            "kind" => "link", "id" => &name(id), "serial" => serial, "event" => "secret_required", "hop" => hop as i64, "node" => node.as_str(), "what" => what
+        },
+        Event::Files { side } => vdict! { "kind" => "files", "side" => side },
+        Event::Install {
+            id,
+            step,
+            done,
+            error,
+            facts,
+        } => {
+            let mut out = vdict! { "kind" => "install", "id" => &name(id), "step" => step, "done" => done, "error" => error };
+            let facts = if facts.is_null() {
+                Value::Object(Default::default())
+            } else {
+                facts
+            };
+            out.set("facts", &variant(facts));
+            out
+        }
+        Event::World { id } => vdict! { "kind" => "world", "id" => &name(id) },
+        Event::Project {
+            id,
+            name: project,
+            error,
+        } => {
+            vdict! { "kind" => "project", "id" => &name(id), "name" => project.as_str(), "error" => error }
+        }
+        Event::Lost { id } => vdict! { "kind" => "lost", "id" => &name(id) },
+        Event::Terminal { term } => vdict! { "kind" => "terminal", "term" => term.as_str() },
+        Event::TerminalEnd { term, reason } => {
+            vdict! { "kind" => "terminal_end", "term" => term.as_str(), "reason" => reason }
+        }
+    }
+}
+
+/// Готовый ответ движка в значениях Godot. Все целые помещаются в i64.
+fn variant(value: Value) -> Variant {
+    match value {
+        Value::Null => Variant::nil(),
+        Value::Bool(v) => v.to_variant(),
+        Value::Number(v) => match v.as_i64() {
+            Some(v) => v.to_variant(),
+            None => v.as_f64().unwrap_or(0.0).to_variant(),
+        },
+        Value::String(v) => GString::from(&v).to_variant(),
+        Value::Array(v) => v
+            .into_iter()
+            .map(variant)
+            .collect::<VarArray>()
+            .to_variant(),
+        Value::Object(v) => {
+            let mut out = VarDictionary::new();
+            for (key, value) in v {
+                out.set(key.as_str(), &variant(value));
+            }
+            out.to_variant()
+        }
+    }
+}
+
+fn pane(side: i64) -> usize {
+    usize::from(side == 1)
+}
+
+fn key(code: &str) -> Option<Key> {
+    Some(match code {
+        "enter" => Key::Enter,
+        "backspace" => Key::Backspace,
+        "tab" => Key::Tab,
+        "escape" => Key::Escape,
+        "up" => Key::Up,
+        "down" => Key::Down,
+        "left" => Key::Left,
+        "right" => Key::Right,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "insert" => Key::Insert,
+        "delete" => Key::Delete,
+        "page_up" => Key::PageUp,
+        "page_down" => Key::PageDown,
+        _ => match code.strip_prefix('f').and_then(|n| n.parse().ok()) {
+            Some(n @ 1..=12) => Key::F(n),
+            _ => {
+                let mut chars = code.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Key::Char(c),
+                    _ => return None,
+                }
+            }
+        },
+    })
+}
+
+fn row_out(row: &rootrunner_terminal::Row) -> VarArray {
+    let mut out = VarArray::new();
+    for run in screen::runs(row) {
+        let item: VarArray = varray![
+            run.column,
+            run.width,
+            run.text.as_str(),
+            Color::from_rgba8_int(run.ink),
+            Color::from_rgba8_int(run.back),
+            run.marks
+        ];
+        out.push(&item.to_variant());
+    }
+    out
+}
+
+trait FromInt {
+    fn from_rgba8_int(value: u32) -> Self;
+}
+
+impl FromInt for Color {
+    fn from_rgba8_int(value: u32) -> Self {
+        let [r, g, b, a] = value.to_be_bytes();
+        Color::from_rgba8(r, g, b, a)
+    }
+}
+
+#[godot_api]
+impl RootRunnerCore {
+    #[func]
+    fn open(&mut self, dir: GString) -> GString {
+        let opened = Engine::new(env!("CARGO_PKG_VERSION")).and_then(|engine| {
+            let answer = engine.open(Path::new(&dir.to_string()));
+            // С повреждённым списком клиент всё равно запускается и показывает причину.
+            self.engine = Some(engine);
+            answer
+        });
+        GString::from(&opened.err().unwrap_or_default())
+    }
+
+    #[func]
+    fn release(&self) -> GString {
+        GString::from(env!("CARGO_PKG_VERSION"))
+    }
+
+    #[func]
+    fn poll(&mut self) -> VarArray {
+        let events = self
+            .engine
+            .as_ref()
+            .map(|e| e.poll(EVENTS))
+            .unwrap_or_default();
+        events
+            .into_iter()
+            .map(|e| event_out(e).to_variant())
+            .collect()
+    }
+
+    // --- Серверы
+
+    #[func]
+    fn profiles(&self) -> VarArray {
+        let servers = self
+            .engine
+            .as_ref()
+            .map(Engine::servers)
+            .unwrap_or_default();
+        servers
+            .iter()
+            .map(|s| {
+                let mut out = node_out(&s.node);
+                let via: VarArray = s.via.iter().map(|n| node_out(n).to_variant()).collect();
+                out.set("id", &name(s.id));
+                out.set("name", s.name.as_str());
+                out.set("via", &via);
+                out.set("checked_at", s.checked_at);
+                out.set("address", s.node.label().as_str());
+                out.set("route", s.route().as_str());
+                out.to_variant()
+            })
+            .collect()
+    }
+
+    #[func]
+    fn save_profile(&mut self, data: VarDictionary) -> VarDictionary {
+        let via = data
+            .get("via")
+            .and_then(|v| v.try_to::<VarArray>().ok())
+            .unwrap_or_default();
+        let via = via
+            .iter_shared()
+            .filter_map(|v| v.try_to::<VarDictionary>().ok())
+            .map(|d| node(&d))
+            .collect();
+        let server = Server {
+            id: text(&data, "id").parse().unwrap_or(0),
+            name: text(&data, "name"),
+            node: node(&data),
+            via,
+            checked_at: 0,
+        };
+        let Some(engine) = &self.engine else {
+            return vdict! { "field" => "id", "hop" => 0, "error" => "Библиотека не запущена" };
+        };
+        match engine.save(server) {
+            Ok(id) => vdict! { "id" => &name(id) },
+            Err(Refusal { field, hop, text }) => {
+                vdict! { "field" => field, "hop" => hop as i64, "error" => text }
+            }
+        }
+    }
+
+    #[func]
+    fn refresh_profiles(&self) {
+        if let Some(engine) = &self.engine {
+            engine.refresh_servers();
+        }
+    }
+
+    #[func]
+    fn remove_profile(&mut self, id: GString) -> bool {
+        self.engine.as_mut().is_some_and(|e| e.remove(number(&id)))
+    }
+
+    #[func]
+    fn ask_host_key(&mut self, id: GString, secrets: VarDictionary) {
+        if let Some(engine) = &self.engine {
+            engine.ask_host_key(number(&id), secrets_in(&secrets));
+        }
+    }
+
+    #[func]
+    fn trust_host_key(&mut self, id: GString, hop: i64, fingerprint: GString) -> bool {
+        self.engine.as_ref().is_some_and(|e| {
+            e.trust_host_key(
+                number(&id),
+                hop.clamp(0, 4) as usize,
+                &fingerprint.to_string(),
+            )
+        })
+    }
+
+    // --- Соединение
+
+    #[func]
+    fn connect_to(&mut self, id: GString, serial: i64, secrets: VarDictionary) {
+        if let Some(engine) = &mut self.engine {
+            engine.disconnect(number(&id));
+            engine.connect(number(&id), serial, secrets_in(&secrets));
+        }
+    }
+
+    /// Новый вход с паролями открытого соединения.
+    #[func]
+    fn renew(&mut self, id: GString, serial: i64) {
+        if let Some(engine) = &mut self.engine {
+            engine.renew(number(&id), serial);
+        }
+    }
+
+    #[func]
+    fn cancel(&mut self, id: GString) {
+        if let Some(engine) = &self.engine {
+            engine.cancel(number(&id));
+        }
+    }
+
+    #[func]
+    fn disconnect_from(&mut self, id: GString) {
+        if let Some(engine) = &mut self.engine {
+            engine.disconnect(number(&id));
+        }
+    }
+
+    // --- Терминалы
+
+    #[func]
+    fn terminal_open(&mut self, id: GString, columns: i64, rows: i64) -> GString {
+        let term = self
+            .engine
+            .as_mut()
+            .and_then(|e| e.open_terminal(number(&id), size(columns, rows)));
+        GString::from(&term.unwrap_or_default())
+    }
+
+    #[func]
+    fn terminal_close(&mut self, term: GString) {
+        if let Some(engine) = &mut self.engine {
+            engine.close_terminal(&term.to_string());
+        }
+    }
+
+    /// Изменившиеся строки и всё состояние экрана одним ответом.
+    #[func]
+    fn terminal_rows(&self, term: GString, since: i64) -> VarDictionary {
+        let Some(engine) = &self.engine else {
+            return VarDictionary::new();
+        };
+        let term = term.to_string();
+        let Some(update) = engine.changes(&term, u64::try_from(since).ok()) else {
+            return VarDictionary::new();
+        };
+        let mut rows = VarDictionary::new();
+        let mut out = VarDictionary::new();
+        out.set("revision", update.revision() as i64);
+        out.set("full", matches!(update, ScreenUpdate::Full(_)));
+        match &update {
+            ScreenUpdate::Unchanged { .. } => {}
+            ScreenUpdate::Full(Snapshot { rows: all, .. }) => {
+                for (k, row) in all.iter().enumerate() {
+                    rows.set(k as i64, &row_out(row));
+                }
+            }
+            ScreenUpdate::Patch(patch) => {
+                for item in patch.rows.iter().flatten() {
+                    rows.set(i64::from(item.row), &row_out(&item.content));
+                }
+            }
+        }
+        out.set("rows", &rows);
+        out
+    }
+
+    #[func]
+    fn terminal_state(&self, term: GString) -> VarDictionary {
+        let Some(term) = self.engine.as_ref().and_then(|e| e.term(&term.to_string())) else {
+            return VarDictionary::new();
+        };
+        let reason = term.reason();
+        let screen = term.screen();
+        let (size, cursor, scroll) = (screen.size(), screen.cursor(), screen.scroll());
+        vdict! {
+            "title" => screen.title(), "columns" => i64::from(size.columns), "rows" => i64::from(size.rows),
+            "alive" => screen.state() == SessionState::Active, "reason" => reason,
+            "cursor" => Vector2i::new(cursor.column.into(), cursor.row.into()), "cursor_on" => cursor.visible,
+            "offset" => scroll.offset as i64, "history" => scroll.len as i64, "alternate" => screen.modes().alternate_screen, "revision" => screen.revision() as i64
+        }
+    }
+
+    #[func]
+    fn terminal_text(&self, term: GString, text: GString) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|e| e.text(&term.to_string(), &text.to_string()))
+    }
+
+    /// mods: 1 — Shift, 2 — Alt, 4 — Ctrl.
+    #[func]
+    fn terminal_key(&self, term: GString, code: GString, mods: i64) -> bool {
+        let Some(key) = key(&code.to_string()) else {
+            return false;
+        };
+        let modifiers = Modifiers {
+            shift: mods & 1 != 0,
+            alt: mods & 2 != 0,
+            ctrl: mods & 4 != 0,
+        };
+        self.engine
+            .as_ref()
+            .is_some_and(|e| e.key(&term.to_string(), key, modifiers))
+    }
+
+    #[func]
+    fn terminal_paste(&self, term: GString, text: GString) -> VarDictionary {
+        match self
+            .engine
+            .as_ref()
+            .and_then(|e| e.paste(&term.to_string(), &text.to_string()))
+        {
+            Some(plan) => {
+                vdict! { "ok" => true, "confirm" => plan.needs_confirmation, "lines" => plan.line_count as i64 }
+            }
+            None => vdict! { "ok" => false, "confirm" => false, "lines" => 0 },
+        }
+    }
+
+    #[func]
+    fn terminal_paste_confirm(&self, term: GString, yes: bool) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|e| e.confirm_paste(&term.to_string(), yes))
+    }
+
+    #[func]
+    fn terminal_resize(&self, term: GString, columns: i64, rows: i64) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|e| e.resize(&term.to_string(), size(columns, rows)))
+    }
+
+    /// Больше нуля — назад по истории.
+    #[func]
+    fn terminal_scroll(&self, term: GString, lines: i64) {
+        if let Some(engine) = &self.engine {
+            engine.scroll(&term.to_string(), lines);
+        }
+    }
+
+    #[func]
+    fn terminal_select(&self, term: GString, from: Vector2i, to: Vector2i) -> GString {
+        let cell = |v: Vector2i| CellPos::new(v.x.clamp(0, 511) as u16, v.y.clamp(0, 255) as u16);
+        let term = self.engine.as_ref().and_then(|e| e.term(&term.to_string()));
+        let text = term.map(|t| t.screen().select_text(cell(from), cell(to)));
+        GString::from(&text.unwrap_or_default())
+    }
+
+    // --- Пакет на сервере и общий мир
+
+    #[func]
+    fn install_check(&self, id: GString) {
+        if let Some(engine) = &self.engine {
+            engine.install_check(number(&id));
+        }
+    }
+
+    #[func]
+    fn install_agent(&self, id: GString) {
+        if let Some(engine) = &self.engine {
+            engine.install_agent(number(&id));
+        }
+    }
+
+    #[func]
+    fn remove_agent(&self, id: GString) {
+        if let Some(engine) = &self.engine {
+            engine.remove_agent(number(&id));
+        }
+    }
+
+    #[func]
+    fn world(&self, id: GString) -> Variant {
+        self.ask(|e| e.world(number(&id)))
+    }
+
+    #[func]
+    fn save_project(&self, id: GString, data: VarDictionary) {
+        if let Some(engine) = &self.engine {
+            let edit = ProjectEdit {
+                name: text(&data, "name"),
+                room: text(&data, "room"),
+                floor: integer(&data, "floor").unwrap_or(1).clamp(-99, 999) as i16,
+                path: text(&data, "path"),
+            };
+            engine.edit_project(number(&id), edit.name.clone(), Some(edit));
+        }
+    }
+
+    #[func]
+    fn remove_project(&self, id: GString, project: GString) {
+        if let Some(engine) = &self.engine {
+            engine.edit_project(number(&id), project.to_string(), None);
+        }
+    }
+
+    // --- Файлы
+
+    #[func]
+    fn files_open(&self, side: i64, id: GString, path: GString) {
+        if let Some(engine) = &self.engine {
+            engine.files_open(pane(side), number(&id), path.to_string());
+        }
+    }
+
+    #[func]
+    fn files_view(&self, side: i64, offset: i64, limit: i64) -> Variant {
+        self.ask(|e| e.files_view(pane(side), offset.max(0) as usize, limit.max(0) as usize))
+    }
+
+    #[func]
+    fn files_enter(&self, side: i64, key: GString) -> bool {
+        self.go(side, "enter", &key.to_string())
+    }
+
+    #[func]
+    fn files_up(&self, side: i64) -> bool {
+        self.go(side, "up", "")
+    }
+
+    #[func]
+    fn files_back(&self, side: i64) -> bool {
+        self.go(side, "back", "")
+    }
+
+    #[func]
+    fn files_refresh(&self, side: i64) -> bool {
+        self.go(side, "refresh", "")
+    }
+
+    #[func]
+    fn files_cursor(&self, side: i64, index: i64) {
+        if let Some(engine) = &self.engine {
+            engine.files_cursor(pane(side), index.max(0) as usize);
+        }
+    }
+
+    #[func]
+    fn files_pick(&self, side: i64, index: i64, mode: GString) {
+        if let Some(engine) = &self.engine {
+            engine.files_pick(pane(side), index.max(0) as usize, &mode.to_string());
+        }
+    }
+
+    #[func]
+    fn files_set(&self, side: i64, what: GString, value: Variant) {
+        let Some(engine) = &self.engine else { return };
+        let (what, value) = (what.to_string(), value.stringify().to_string());
+        if what == "filter" {
+            engine.files_filter(pane(side), &value);
+        } else {
+            engine.files_set(pane(side), &what, &value);
+        }
+    }
+
+    #[func]
+    fn files_preview(&self, side: i64, key: GString) {
+        if let Some(engine) = &self.engine {
+            engine.files_preview(pane(side), &key.to_string());
+        }
+    }
+
+    #[func]
+    fn files_text(&self, side: i64) -> Variant {
+        self.ask(|e| e.files_text(pane(side)))
+    }
+
+    #[func]
+    fn carrier_take(&self, side: i64) -> Variant {
+        self.ask(|e| e.carrier_take(pane(side)))
+    }
+
+    #[func]
+    fn carrier(&self) -> Variant {
+        self.ask(Engine::carrier)
+    }
+
+    #[func]
+    fn carrier_clear(&self) {
+        if let Some(engine) = &self.engine {
+            engine.carrier_clear();
+        }
+    }
+
+    #[func]
+    fn plan(&self, side: i64) {
+        if let Some(engine) = &self.engine {
+            engine.plan(pane(side));
+        }
+    }
+
+    #[func]
+    fn plan_state(&self) -> Variant {
+        self.ask(Engine::plan_state)
+    }
+
+    #[func]
+    fn plan_choose(&self, index: i64, choice: GString) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|e| e.plan_choose(index.max(0) as usize, &choice.to_string()))
+    }
+
+    #[func]
+    fn plan_start(&self) -> bool {
+        self.engine.as_ref().is_some_and(Engine::plan_start)
+    }
+
+    #[func]
+    fn plan_drop(&self) {
+        if let Some(engine) = &self.engine {
+            engine.plan_drop();
+        }
+    }
+
+    #[func]
+    fn transfers(&self) -> Variant {
+        self.ask(Engine::transfers)
+    }
+
+    #[func]
+    fn transfer_do(&self, id: i64, action: GString) {
+        if let Some(engine) = &self.engine {
+            engine.transfer_do(id.max(0) as u64, &action.to_string());
+        }
+    }
+
+    // --- Справочник
+
+    #[func]
+    fn guide_topics(&mut self) -> VarArray {
+        let Some((catalog, _)) = self.handbook() else {
+            return VarArray::new();
+        };
+        TOPICS
+            .iter()
+            .map(|(id, title)| {
+                let cards = catalog
+                    .cards()
+                    .iter()
+                    .filter(|c| c.id.split('.').next() == Some(id));
+                let cards: VarArray = cards
+                    .map(|c| hit(&c.id, &c.title, &c.command).to_variant())
+                    .collect();
+                vdict! { "id" => *id, "title" => *title, "cards" => &cards }.to_variant()
+            })
+            .collect()
+    }
+
+    #[func]
+    fn guide_search(&mut self, query: GString, place: GString, limit: i64) -> VarArray {
+        let Some((catalog, handbook)) = self.handbook() else {
+            return VarArray::new();
+        };
+        let (query, place, limit) = (
+            query.to_string(),
+            place.to_string(),
+            limit.clamp(1, 72) as usize,
+        );
+        let found = if place.is_empty() {
+            catalog.search(&query, limit)
+        } else {
+            handbook
+                .search_at(catalog, &place, &query, limit)
+                .iter()
+                .map(|c| c.card)
+                .collect()
+        };
+        found
+            .iter()
+            .map(|c| hit(&c.id, &c.title, &c.command).to_variant())
+            .collect()
+    }
+
+    #[func]
+    fn guide_card(&mut self, id: GString) -> VarDictionary {
+        let Some((catalog, handbook)) = self.handbook() else {
+            return VarDictionary::new();
+        };
+        let id = id.to_string();
+        let Some(card) = catalog.get(&id) else {
+            return VarDictionary::new();
+        };
+        let mut out = hit(&card.id, &card.title, &card.command);
+        out.set("explanation", card.explanation.as_str());
+        out.set("expect", card.expect.as_str());
+        out.set("requires", card.requires.as_str());
+        out.set("source", card.source.as_str());
+        if let Some(example) = handbook.example(&id) {
+            out.set("label", TRAINING_EXAMPLE_LABEL);
+            out.set("example", example.output.as_str());
+            out.set("read", example.read.as_str());
+            out.set("caution", example.caution.as_str());
+        }
+        out
+    }
+
+    fn ask(&self, question: impl FnOnce(&Engine) -> Value) -> Variant {
+        self.engine
+            .as_ref()
+            .map_or_else(Variant::nil, |engine| variant(question(engine)))
+    }
+
+    fn go(&self, side: i64, what: &str, key: &str) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|e| e.files_go(pane(side), what, key))
+    }
+
+    /// Справочник загружается при первом обращении, это около шести миллисекунд.
+    fn handbook(&mut self) -> Option<&(Catalog, Handbook)> {
+        if self.guide.is_none() {
+            let catalog = Catalog::bundled().ok()?;
+            let handbook = Handbook::bundled(&catalog).ok()?;
+            self.guide = Some((catalog, handbook));
+        }
+        self.guide.as_ref()
+    }
+}
+
+fn hit(id: &str, title: &str, command: &str) -> VarDictionary {
+    vdict! { "id" => id, "title" => title, "command" => command }
+}
+
+fn size(columns: i64, rows: i64) -> Size {
+    Size::new(columns.clamp(20, 300) as u16, rows.clamp(5, 120) as u16)
+}

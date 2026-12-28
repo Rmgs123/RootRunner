@@ -1,0 +1,20 @@
+[
+  {
+    "id": "journal.list-boots",
+    "output": "IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY\n -1 9f4c2a1b8e7d4031a6b5c4d3e2f10987 Mon 2026-12-01 08:00:12 UTC Mon 2026-12-14 11:04:41 UTC\n  0 3a8e1c4d7b2f490591e6d2c8a4b73012 Mon 2026-12-14 11:05:02 UTC Mon 2026-12-28 14:19:55 UTC",
+    "read": "В журнале сохранены две загрузки: текущая (IDX 0, с 14 декабря) и предыдущая (IDX -1, с 1 по 14 декабря до перезагрузки в 11:04:41 UTC).",
+    "caution": "Если в списке только строка 0, это чаще означает, что постоянное хранение журнала в /var/log/journal не включено или старые файлы уже очищены по лимиту размера, а не то, что сервер никогда не перезагружался."
+  },
+  {
+    "id": "journal.previous-boot",
+    "output": "Dec 14 11:04:22 demo-srv systemd[1]: Stopping demo.service - Demo Worker Service...\nDec 14 11:04:24 demo-srv demo-worker[918]: INFO graceful shutdown complete\nDec 14 11:04:24 demo-srv systemd[1]: demo.service: Deactivated successfully.\nDec 14 11:04:41 demo-srv systemd-journald[412]: Journal stopped",
+    "read": "Показаны 4 заключительные строки из 50 запрошенных перед перезагрузкой 14 декабря: служба demo.service завершилась штатно (graceful shutdown complete), затем журнал корректно остановился.",
+    "caution": "При внезапном пропадании питания или панике ядра последние секунды могли не успеть записаться на диск, поэтому отсутствие строки об ошибке в конце -b -1 не всегда доказывает штатную перезагрузку."
+  },
+  {
+    "id": "journal.today-entries",
+    "output": "Dec 28 02:00:01 demo-srv systemd[1]: Started demo-backup.service - Demo Nightly Backup.\nDec 28 02:01:14 demo-srv systemd[1]: demo-backup.service: Deactivated successfully.\nDec 28 14:18:41 demo-srv demo-worker[1234]: WARN upstream timeout after 30s\nDec 28 14:19:30 demo-srv demo-sync[1890]: ERROR cannot connect to /srv/data/queue",
+    "read": "Показан фрагмент из 100 последних записей с 00:00:00 28 декабря: видны ночной запуск demo-backup.service в 02:00 и дневные события demo-worker и demo-sync.",
+    "caution": "Начало дня today считается от полуночи в часовом поясе сервера, а флаг -n 100 при интенсивном логировании обрежет ранние утренние записи и покажет только конец сегодняшнего журнала."
+  }
+]

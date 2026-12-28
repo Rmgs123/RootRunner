@@ -1,0 +1,38 @@
+[
+  {
+    "id": "journal.recent-entries",
+    "output": "Dec 28 14:18:41 demo-srv demo-worker[1234]: WARN upstream timeout after 30s\nDec 28 14:19:02 demo-srv demo-worker[1234]: INFO retry succeeded attempt=2\nDec 28 14:19:30 demo-srv demo-sync[1890]: ERROR cannot connect to /srv/data/queue\nDec 28 14:19:30 demo-srv systemd[1]: demo-sync.service: Main process exited, code=exited, status=1/FAILURE\nDec 28 14:19:55 demo-srv demo-worker[1234]: INFO health check ok",
+    "read": "Показаны 5 последних строк из 50 запрошенных: каждая строка содержит время, хост demo-srv, процесс с PID и текст события. Виден сбой demo-sync.service в 14:19:30.",
+    "caution": "Если пользователь не состоит в группах adm или systemd-journal, journalctl без предупреждения о полном системном охвате покажет только события собственной пользовательской сессии."
+  },
+  {
+    "id": "journal.single-service",
+    "output": "Dec 28 14:18:04 demo-srv demo-worker[1234]: INFO worker ready pid=1234\nDec 28 14:18:41 demo-srv demo-worker[1234]: WARN upstream timeout after 30s\nDec 28 14:19:02 demo-srv demo-worker[1234]: INFO retry succeeded attempt=2\nDec 28 14:19:55 demo-srv demo-worker[1234]: INFO health check ok",
+    "read": "Показан фрагмент из 50 последних строк журнала только для demo.service: виден порядок событий от предупреждения о таймауте до восстановления проверки здоровья.",
+    "caution": "Если приложение пишет свои логи напрямую в отдельный файл в /var/log вместо stdout/stderr или syslog, journalctl -u покажет только сообщения systemd о старте и остановке службы."
+  },
+  {
+    "id": "journal.current-boot",
+    "output": "Dec 28 14:18:41 demo-srv demo-worker[1234]: WARN upstream timeout after 30s\nDec 28 14:19:30 demo-srv demo-sync[1890]: ERROR cannot connect to /srv/data/queue\nDec 28 14:19:30 demo-srv systemd[1]: demo-sync.service: Failed with result 'exit-code'.\nDec 28 14:19:55 demo-srv demo-worker[1234]: INFO health check ok",
+    "read": "Показан конец выборки из последних 100 записей текущей загрузки (-b 0): сюда попали только события после старта системы 14 декабря, старые перезагрузки исключены.",
+    "caution": "Флаг -n 100 показывает самые свежие записи текущей загрузки, а не самое начало старта ядра — чтобы увидеть ранние сообщения загрузки, нужно убрать -n или использовать фильтр по времени."
+  },
+  {
+    "id": "journal.last-hour",
+    "output": "Dec 28 13:25:10 demo-srv systemd[1]: Starting apt-daily.service - Daily apt download activities...\nDec 28 13:25:18 demo-srv systemd[1]: Finished apt-daily.service.\nDec 28 14:18:41 demo-srv demo-worker[1234]: WARN upstream timeout after 30s\nDec 28 14:19:30 demo-srv demo-sync[1890]: ERROR cannot connect to /srv/data/queue",
+    "read": "Показан характерный фрагмент событий между 13:20 и 14:20: видны плановый запуск apt-daily.service и последующие сообщения demo-worker и demo-sync.",
+    "caution": "Отсчёт '1 hour ago' ведётся по системным часам и часовому поясу сервера, которые могут отличаться от локального времени на компьютере администратора."
+  },
+  {
+    "id": "journal.errors-only",
+    "output": "Dec 28 14:19:30 demo-srv demo-sync[1890]: ERROR cannot connect to /srv/data/queue\nDec 28 14:19:30 demo-srv systemd[1]: demo-sync.service: Failed with result 'exit-code'.",
+    "read": "Остались только записи приоритета err и выше: сразу видно причину падения demo-sync.service без десятков информационных строк.",
+    "caution": "Обычные приложения часто пишут слово ERROR в stdout с уровнем info, а не через приоритет syslog — такие сообщения фильтр -p err пропустит."
+  },
+  {
+    "id": "journal.disk-usage",
+    "output": "Archived and active journals take up 312.0M in the file system.",
+    "read": "Все активные и архивные бинарные файлы журнала systemd суммарно занимают 312.0 МиБ на диске.",
+    "caution": "Это число отражает только журналы journald и не включает текстовые логи сторонних служб вроде /var/log/nginx или логов контейнеров Docker."
+  }
+]

@@ -1,0 +1,20 @@
+[
+  {
+    "id": "services.timer-unit-files",
+    "output": "UNIT FILE          STATE    PRESET\napt-daily.timer    enabled  enabled\ndemo-backup.timer  enabled  enabled\ndemo-report.timer  disabled enabled\n\n3 unit files listed.",
+    "read": "Показан фрагмент списка файлов таймеров: apt-daily.timer и demo-backup.timer включены (enabled), а demo-report.timer установлен на диске, но выключен (disabled).",
+    "caution": "Статус enabled здесь означает, что таймер настроен на запуск при старте системы, но не показывает, активен ли он прямо сейчас и когда следующее срабатывание — это смотрят в list-timers."
+  },
+  {
+    "id": "services.dependencies",
+    "output": "demo.service\n● ├─system.slice\n● └─sysinit.target\n●   ├─systemd-journald.socket\n●   └─systemd-udevd.service",
+    "read": "Показан сокращённый фрагмент дерева зависимостей demo.service: перед работой службы участвуют system.slice и sysinit.target вместе с базовыми юнитами systemd.",
+    "caution": "По умолчанию list-dependencies показывает только прямые зависимости (Requires/Wants), но не обратные юниты, которым нужна сама служба, и не строгий порядок запуска (--after/--before)."
+  },
+  {
+    "id": "services.unit-file-path",
+    "output": "FragmentPath=/etc/systemd/system/demo.service",
+    "read": "Основной файл описания службы demo.service находится по пути /etc/systemd/system/demo.service (локальное переопределение администратора, а не пакетный файл в /usr/lib/systemd/system).",
+    "caution": "Поле FragmentPath показывает только основной файл юнита, но не перечисляет дополнительные переопределения в каталоге demo.service.d/*.conf (DropInPaths)."
+  }
+]

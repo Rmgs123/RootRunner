@@ -1,0 +1,194 @@
+[
+  {
+    "id": "files-symlink-not-a-link",
+    "card": "files.symlink-target",
+    "kind": "empty",
+    "observation": "Команда readlink ./demo-link ничего не вывела и завершилась с ненулевым кодом.",
+    "meaning": "Само по себе это не объясняет, пропал ли объект или это обычный файл либо папка: readlink печатает цель только для символьной ссылки.",
+    "next": "Проверьте тип и существование объекта с помощью stat ./demo-link или file ./demo-link."
+  },
+  {
+    "id": "files-missing-utility-file",
+    "card": "files.file-type",
+    "kind": "error",
+    "observation": "Оболочка вернула сообщение file: command not found вместо описания формата файла.",
+    "meaning": "Ошибка относится к отсутствию пакета file в минимальном образе Ubuntu, а не к самому проверяемому файлу.",
+    "next": "Посмотрите базовые метаданные через stat ./example.txt, а если ожидается текстовый файл — загляните в первые строки через head."
+  },
+  {
+    "id": "files-stat-mode-vs-parent",
+    "card": "files.permissions-and-owner",
+    "kind": "ambiguous",
+    "observation": "Вывод stat ./example.txt показывает права 0644 (чтение открыто всем), но другой процесс или пользователь всё равно не может открыть файл.",
+    "meaning": "Права самого файла не отражают ограничения родительских каталогов: без права входа (x) на любой вышестоящий каталог до файла не добраться.",
+    "next": "Проверьте права и владельца родительского каталога, вызвав stat для папки, в которой лежит файл."
+  },
+  {
+    "id": "text-grep-no-matches",
+    "card": "text.search-phrase",
+    "kind": "empty",
+    "observation": "Команда grep -F -i 'timeout' ./example.txt ничего не вывела.",
+    "meaning": "Пустой вывод означает отсутствие буквальных совпадений по заданной фразе, но не доказывает, что файл пуст или что в нём нет ошибок с другой формулировкой.",
+    "next": "Проверьте число строк в файле через wc -l ./example.txt и посмотрите последние строки с помощью tail -n 20 ./example.txt."
+  },
+  {
+    "id": "text-missing-file",
+    "card": "text.first-lines",
+    "kind": "error",
+    "observation": "Вывелось сообщение head: cannot open './example.txt' for reading: No such file or directory.",
+    "meaning": "Файл может находиться в другом каталоге, иметь слегка иное имя или быть скрытым — ошибка говорит лишь о том, что по текущему относительному пути объекта нет.",
+    "next": "Проверьте текущую рабочую папку командой pwd и список файлов вместе со скрытыми через ls -A."
+  },
+  {
+    "id": "text-diff-empty-output",
+    "card": "text.compare-files",
+    "kind": "ambiguous",
+    "observation": "Команда diff -u ./old.txt ./new.txt завершилась без единой строки вывода.",
+    "meaning": "Обычно это означает полное совпадение текстов, однако пустой вывод получается и тогда, когда оба пути или символьные ссылки случайно указывают на один и тот же файл.",
+    "next": "Сравните канонические абсолютные пути обоих файлов с помощью realpath ./old.txt и realpath ./new.txt."
+  },
+  {
+    "id": "storage-findmnt-empty",
+    "card": "storage.mount-point",
+    "kind": "empty",
+    "observation": "Команда findmnt -T ./example.txt завершилась пустым выводом.",
+    "meaning": "Утилита не смогла сопоставить путь со смонтированной файловой системой — чаще всего потому, что указанного пути не существует в текущей папке.",
+    "next": "Убедитесь в существовании пути с помощью pwd и ls -A, а затем проверьте смонтированные разделы через df -h."
+  },
+  {
+    "id": "storage-du-permission-denied",
+    "card": "storage.directory-size",
+    "kind": "error",
+    "observation": "Команда du -sh ./demo вывела строки Permission denied для части подпапок и показала итоговое число.",
+    "meaning": "Итоговый размер неполный: недоступные для чтения подкаталоги не вошли в подсчёт, поэтому реальный объём папки может быть заметно больше.",
+    "next": "Посмотрите владельца и права закрытого подкаталога через stat и оцените общую занятость раздела командой df -h."
+  },
+  {
+    "id": "storage-df-reserved-space",
+    "card": "storage.free-space",
+    "kind": "ambiguous",
+    "observation": "В таблице df -h столбец Use% показывает почти 100%, хотя разница между Size и Used выглядит ненулевой, а крупные файлы вроде бы удалены.",
+    "meaning": "На ext4 около 5% объёма зарезервировано для системных нужд, кроме того место могут удерживать открытые процессами файлы или закончившиеся inode.",
+    "next": "Проверьте свободные индексные дескрипторы на том же разделе командой df -ih."
+  },
+  {
+    "id": "processes-single-pid-gone",
+    "card": "processes.single-pid",
+    "kind": "empty",
+    "observation": "Команда ps -fp 1234 вывела только строку заголовка без данных о процессе.",
+    "meaning": "Процесса с таким PID сейчас нет или он скрыт настройкой hidepid — программа могла завершиться, перезапуститься под новым PID либо принадлежать другому пользователю.",
+    "next": "Посмотрите актуальный список процессов через ps -ef или проверьте состояние службы через systemctl --no-pager status."
+  },
+  {
+    "id": "processes-pstree-missing",
+    "card": "processes.process-tree",
+    "kind": "error",
+    "observation": "Терминал сообщил pstree: command not found.",
+    "meaning": "В минимальном образе Ubuntu может отсутствовать пакет psmisc; это не указывает на неполадки с процессами.",
+    "next": "Посмотрите связи PID и родительских PPID штатной командой ps -ef из пакета procps."
+  },
+  {
+    "id": "processes-rss-shared-sum",
+    "card": "processes.memory-usage",
+    "kind": "ambiguous",
+    "observation": "Несколько одинаковых рабочих процессов показывают большие значения RSS, сумма которых визуально превышает объём ОЗУ.",
+    "meaning": "В RSS каждого процесса попадают разделяемые библиотеки и общие страницы памяти, поэтому прямое сложение столбца завышает реальный расход.",
+    "next": "Оцените фактический запас оперативной памяти в системе по столбцу available в выводе free -h."
+  },
+  {
+    "id": "system-swap-zero",
+    "card": "system.memory-and-swap",
+    "kind": "empty",
+    "observation": "В строке Swap вывода free -h все значения равны 0B.",
+    "meaning": "Нули в строке Swap означают, что раздел или файл подкачки на сервере не подключён (типично для облачных ВМ и контейнеров), а не ошибку чтения памяти.",
+    "next": "Оцените доступный запас оперативной памяти по столбцу available в строке Mem того же вывода free -h."
+  },
+  {
+    "id": "system-os-release-missing",
+    "card": "system.ubuntu-version",
+    "kind": "error",
+    "observation": "Команда cat /etc/os-release вернула ошибку No such file or directory.",
+    "meaning": "Среда нестандартная или сильно урезана (например, минимальный chroot), поэтому стандартный файл идентификации дистрибутива отсутствует.",
+    "next": "Проверьте версию работающего ядра и архитектуру командами uname -r и uname -m."
+  },
+  {
+    "id": "system-free-low-available-high",
+    "card": "system.memory-and-swap",
+    "kind": "ambiguous",
+    "observation": "В выводе free -h столбец free показывает лишь пару сотен мегабайт при 8 ГБ ОЗУ, хотя столбец available остаётся большим.",
+    "meaning": "Маленький free сам по себе не говорит о нехватке памяти: Linux занимает свободную ОЗУ под дисковый кеш (buff/cache) и отдаёт её приложениям по запросу.",
+    "next": "Сравните столбцы available и buff/cache, а при действительно низком available посмотрите лидеров по памяти через ps -eo pid,user,pmem,rss,comm --sort=-rss."
+  },
+  {
+    "id": "services-failed-empty-but-down",
+    "card": "services.failed-units",
+    "kind": "empty",
+    "observation": "Команда systemctl --no-pager list-units --failed вывела 0 loaded units listed, но нужный сервис не отвечает.",
+    "meaning": "Отсутствие юнитов в состоянии failed не доказывает, что служба работает: она может быть штатно остановлена (inactive), отключена или постоянно перезапускаться.",
+    "next": "Проверьте состояние конкретного юнита через systemctl is-active demo.service и systemctl --no-pager status demo.service."
+  },
+  {
+    "id": "services-unit-not-found",
+    "card": "services.service-status",
+    "kind": "error",
+    "observation": "Команда systemctl --no-pager status demo.service сообщила Unit demo.service could not be found.",
+    "meaning": "Юнит с таким именем не зарегистрирован в systemd: возможна опечатка в названии, служба не установлена или приложение работает в контейнере, а не как системный сервис.",
+    "next": "Сверьте точные имена активных служб в systemctl --no-pager list-units --type=service --state=running и проверьте запущенные контейнеры через docker container ls."
+  },
+  {
+    "id": "services-enabled-not-running",
+    "card": "services.is-enabled",
+    "kind": "ambiguous",
+    "observation": "Команда systemctl is-enabled demo.service вывела enabled, хотя приложение недоступно.",
+    "meaning": "Статус enabled описывает только правило автозапуска при загрузке системы и ничего не говорит о том, запущена ли служба прямо сейчас.",
+    "next": "Проверьте фактическую работу службы командой systemctl is-active demo.service."
+  },
+  {
+    "id": "journal-period-no-entries",
+    "card": "journal.last-hour",
+    "kind": "empty",
+    "observation": "Команда journalctl --no-pager --since '1 hour ago' вывела -- No entries --.",
+    "meaning": "За выбранный час в доступных пользователю журналах записей нет: либо событий не было, либо на сервере другой часовой пояс, либо у учётной записи нет доступа к общесистемному журналу.",
+    "next": "Проверьте последние доступные записи без фильтра по времени командой journalctl --no-pager -n 50 и сверьте серверное время в выводе uptime."
+  },
+  {
+    "id": "journal-insufficient-rights",
+    "card": "journal.recent-entries",
+    "kind": "error",
+    "observation": "Команда journalctl сообщила о нехватке прав на системные журналы или показала только редкие записи пользовательской сессии без системных служб.",
+    "meaning": "Учётная запись не входит в группы adm или systemd-journal; это ограничение видимости, а не отсутствие логов на сервере.",
+    "next": "Посмотрите текущее состояние нужной службы без системного журнала через systemctl is-active и верхний блок systemctl --no-pager status."
+  },
+  {
+    "id": "journal-errors-empty-plain-stdout",
+    "card": "journal.errors-only",
+    "kind": "ambiguous",
+    "observation": "Фильтр journalctl --no-pager -p err -n 50 вернул -- No entries --, хотя пользователи жалуются на ошибки сервиса.",
+    "meaning": "Фильтр -p err отбирает записи по уровню приоритета syslog, а многие приложения пишут текст ERROR в обычный stdout с уровнем info.",
+    "next": "Посмотрите все последние сообщения проблемной службы без фильтра по приоритету через journalctl --no-pager -u demo.service -n 50."
+  },
+  {
+    "id": "containers-running-empty",
+    "card": "containers.running",
+    "kind": "empty",
+    "observation": "Команда docker container ls вывела только строку заголовков без единого контейнера.",
+    "meaning": "Это означает лишь отсутствие работающих контейнеров в данный момент: нужный контейнер мог остановиться, упасть с ошибкой или вообще не запускаться.",
+    "next": "Уточните, какой список запрошен, и проверьте завершившиеся контейнеры командой docker container ls -a --filter status=exited."
+  },
+  {
+    "id": "containers-socket-denied",
+    "card": "containers.running",
+    "kind": "error",
+    "observation": "Команда docker container ls завершилась ошибкой permission denied при обращении к сокету Docker.",
+    "meaning": "У пользователя нет прав на чтение сокета Docker (нет членства в группе docker или не настроен rootless-режим); это не значит, что контейнеры остановлены.",
+    "next": "Проверьте без сокета Docker, работает ли сам демон на сервере, командой systemctl is-active docker.service."
+  },
+  {
+    "id": "containers-port-empty",
+    "card": "containers.published-ports",
+    "kind": "ambiguous",
+    "observation": "Команда docker container port demo-web ничего не вывела и завершилась без ошибки.",
+    "meaning": "У контейнера нет опубликованных на хост портов: он может работать только во внутренней сети Docker, использовать сеть хоста или находиться в остановленном состоянии.",
+    "next": "Проверьте статус контейнера и столбец PORTS в списке docker container ls или среди остановленных через docker container ls -a --filter status=exited."
+  }
+]

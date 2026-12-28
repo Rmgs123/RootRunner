@@ -1,0 +1,38 @@
+[
+  {
+    "id": "services.service-status",
+    "output": "● demo.service - Demo Worker Service\n     Loaded: loaded (/etc/systemd/system/demo.service; enabled; preset: enabled)\n     Active: active (running) since Thu 2026-12-24 09:10:00 UTC; 4 days ago\n   Main PID: 1234 (demo-worker)\n      Tasks: 4 (limit: 9416)\n     Memory: 490.6M (peak: 518.2M)\n        CPU: 18h 35min 10.420s\n     CGroup: /system.slice/demo.service\n             └─1234 /usr/local/bin/demo-worker --workers 4\n\nDec 28 14:18:41 demo-srv demo-worker[1234]: WARN upstream timeout after 30s\nDec 28 14:19:55 demo-srv demo-worker[1234]: INFO health check ok",
+    "read": "Служба demo.service включена в автозапуск (enabled), работает без перерыва 4 дня с PID 1234, использует 4 потока и 490.6M памяти. Внизу видны две последние строки её журнала.",
+    "caution": "Обычный пользователь без групп adm или systemd-journal увидит верхний блок статуса, но блок с последними строками журнала внизу будет скрыт — их отсутствие не означает, что служба не пишет логи."
+  },
+  {
+    "id": "services.is-active",
+    "output": "active",
+    "read": "Слово active подтверждает, что юнит demo.service запущен и активен прямо сейчас.",
+    "caution": "Статус active не означает, что служба включена в автозапуск после перезагрузки, а для одноразовых юнитов (Type=oneshot с RemainAfterExit) active может гореть даже без работающего процесса."
+  },
+  {
+    "id": "services.is-enabled",
+    "output": "enabled",
+    "read": "Ответ enabled означает, что для demo.service настроены ссылки автозапуска и служба поднимется при следующей загрузке сервера.",
+    "caution": "Включённый автозапуск (enabled) не гарантирует, что служба работает прямо сейчас — она могла быть остановлена вручную или упасть, поэтому текущую работу проверяют через is-active или status."
+  },
+  {
+    "id": "services.running-services",
+    "output": "  UNIT                      LOAD   ACTIVE SUB     DESCRIPTION\n  demo.service              loaded active running Demo Worker Service\n  nginx.service             loaded active running A high performance web server\n  postgresql.service        loaded active running PostgreSQL RDBMS\n  ssh.service               loaded active running OpenBSD Secure Shell server\n  systemd-journald.service  loaded active running Journal Service\n\n5 loaded units listed.",
+    "read": "Показан сокращённый список запущенных служб (на реальном сервере Ubuntu их обычно несколько десятков): у каждой в столбцах ACTIVE и SUB стоит active / running.",
+    "caution": "Команда показывает только службы в состоянии running: остановленные, упавшие и успешно завершившиеся одноразовые сервисы (exited) сюда не попадают."
+  },
+  {
+    "id": "services.failed-units",
+    "output": "  UNIT              LOAD   ACTIVE SUB    DESCRIPTION\n● demo-sync.service loaded failed failed Demo Periodic Sync\n\n1 loaded units listed.",
+    "read": "В системе есть одна служба со сбоем — demo-sync.service в состоянии failed; именно её стоит проверять первой в статусе и журнале.",
+    "caution": "Если выводится 0 loaded units listed, это говорит только об отсутствии упавших юнитов systemd: служба, которая зациклилась в перезапусках (activating) или просто выключена (inactive), здесь не появится."
+  },
+  {
+    "id": "services.list-timers",
+    "output": "NEXT                        LEFT          LAST                        PASSED       UNIT              ACTIVATES\nTue 2026-12-29 02:00:00 UTC 11h left      Mon 2026-12-28 02:00:01 UTC 12h ago      demo-backup.timer demo-backup.service\nMon 2026-12-28 15:00:00 UTC 40min left    Mon 2026-12-28 14:00:00 UTC 20min ago    apt-daily.timer   apt-daily.service\n\n2 timers listed.",
+    "read": "Показан фрагмент списка таймеров: demo-backup.timer последний раз запускал demo-backup.service 12 часов назад, а следующий запуск запланирован на 29 декабря в 02:00 UTC (через 11 часов).",
+    "caution": "Запись в таблице показывает расписание таймера, но не результат прошлой работы самой службы из столбца ACTIVATES — успешность выполнения проверяют через status или journalctl."
+  }
+]
