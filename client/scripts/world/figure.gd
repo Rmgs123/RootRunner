@@ -1,8 +1,10 @@
 extends Node3D
-## Другой участник в этой комнате: нейтральная фигура, табличка с именем, посадка, жесты и планшет.
+## Другой участник в этой комнате: его модель, эмоция, табличка с именем, посадка, жесты и планшет.
+## Модель берётся со своего компьютера. Если её здесь нет, человек виден нейтральной фигурой в своей куртке.
 ## Вести приходят несколько раз в секунду. Фигура идёт с небольшим опозданием между двумя последними и поэтому не дёргается.
 
 const Avatar := preload("res://scripts/avatar/avatar.gd")
+const Profile := preload("res://scripts/avatar/avatar_profile.gd")
 const Sitting := preload("res://scripts/player/sitting.gd")
 const Tablet := preload("res://scripts/world/tablet.gd")
 const People := preload("res://scripts/people.gd")
@@ -16,7 +18,12 @@ const PLATE := 0.0027
 var id := 0
 var person := {}
 var room: Node3D
-var avatar := Avatar.new()
+var avatar: Avatar
+## Название показанной модели и сколько секунд она надета.
+var model := ""
+var worn := 0.0
+## Сколько ткань ждёт своей очереди с учётом расстояния. Очередь ведёт crowd.gd.
+var debt := 0.0
 var sitting := Sitting.new()
 ## Участник ушёл из комнаты: фигура гаснет и удаляется.
 var leaving := false
@@ -45,16 +52,13 @@ var _told := false
 var _said := ""
 
 
-func setup(who: Dictionary, where: Node3D) -> void:
+func setup(who: Dictionary, where: Node3D, body: Profile = null) -> void:
 	id = who.id
 	room = where
 	name = "Person%d" % id
-	add_child(avatar)
-	avatar.jacket = People.colour(who.tint)
-	avatar.setup("")
-	avatar.set_shown(true)
-	_plate()
 	person = who
+	_put_on(body)
+	_plate()
 	var stance: Dictionary = who.stance
 	_at = room.to_global(stance.at)
 	_yaw = stance.yaw
@@ -62,7 +66,7 @@ func setup(who: Dictionary, where: Node3D) -> void:
 	_trail = [[_clock, _at, _yaw, _look]]
 	avatar.reset(_at, _yaw)
 	_acts = stance.acts
-	avatar.motion.act = stance.act
+	avatar.motion.act = stance.act if avatar.motion.Acts.TIME.has(stance.act) else ""
 	avatar.motion.low = stance.low
 	if stance.sat and _seat(stance):
 		sitting.stage = Sitting.SEATED
@@ -73,13 +77,58 @@ func setup(who: Dictionary, where: Node3D) -> void:
 	_write()
 
 
+func _put_on(body: Profile) -> void:
+	avatar = Avatar.new()
+	add_child(avatar)
+	avatar.jacket = People.colour(person.tint)
+	avatar.wear(body, body.folder.path_join("profile.json") if body else "")
+	avatar.set_shown(true)
+	avatar.motion.typing = person.stance.typing
+	model = person.stance.model
+	worn = 0.0
+	_feel()
+
+
+## Человек сменил модель. Сидевший при этом встаёт, как и он сам.
+func change(body: Profile) -> void:
+	sitting.drop()
+	_seated = false
+	var old := avatar
+	remove_child(old)
+	old.queue_free()
+	_put_on(body)
+	avatar.reset(_at, _yaw)
+	avatar.motion.low = person.stance.low
+	# Пока читалась модель, жест уже начался или успел закончиться.
+	avatar.motion.act = old.motion.act
+	avatar.motion.act_time = old.motion.act_time
+	avatar.fade(_faded)
+
+
+## Лицо повторяет выбранную эмоцию. Незнакомая и лицо без мимики дают спокойное.
+func _feel() -> void:
+	if not avatar.express(person.stance.mood):
+		avatar.express("")
+
+
+## Насколько нужен свежий счёт ткани: ближе, в движении и на виду — чаще.
+func urgency(camera: Camera3D) -> float:
+	var away := camera.global_position.distance_to(_at)
+	var lively := _velocity.length() > 0.05 or avatar.motion.act != "" or (sitting.busy() and sitting.settle < 1.0)
+	var seen := away < 2.0 or camera.is_position_in_frustum(head()) or camera.is_position_in_frustum(_at)
+	return (1.0 if lively else 0.3) * (1.0 if seen else 0.1) / maxf(away, 1.0)
+
+
 ## Свежая весть о том же человеке.
 func hear(who: Dictionary) -> void:
 	if who.tint != person.tint:
 		avatar.paint(People.colour(who.tint))
 	if who.stance.sat != person.stance.sat:
 		_sat_at = _clock if who.stance.sat else INF
+	var felt: String = person.stance.mood
 	person = who
+	if who.stance.mood != felt:
+		_feel()
 	var stance: Dictionary = who.stance
 	var last: Array = _trail[-1]
 	var at: Vector3 = room.to_global(stance.at)
@@ -135,6 +184,7 @@ static func seat_of(where: Node3D, stance: Dictionary) -> Dictionary:
 
 func tick(dt: float, eye: Vector3) -> void:
 	_clock += dt
+	worn += dt
 	var goal := _walk()
 	var before := _at - _slip
 	var turn := _yaw_goal

@@ -11,6 +11,8 @@ const FAR := 0.55
 const PASSES := 3
 ## С этой длины полы считаются пальто.
 const COAT := 0.48
+## С этой длины юбку при посадке не откидывают назад, а сидят на ней.
+const SIT_ON := 0.36
 ## Насколько ткань может быть круче самого поднятого бедра, радианы.
 const LIFT := 0.16
 ## Во сколько раз ткань между соседними цепочками может разойтись против покоя: складки расправляются, но полотно не рвётся.
@@ -57,10 +59,18 @@ class Chain:
 	var span := PackedFloat32Array()
 	## Край распахнутого пальто: сидя он не лежит на коленях, а свисает сбоку.
 	var open := false
+	## Слой одежды по именам костей: юбка, куртка, накладной пояс.
+	var layer := ""
+	## Накладной слой поверх цельной юбки.
+	var over := false
 	## Полная длина.
 	var long := 0.0
 	## Часть пальто: сидя ткань лежит на сиденье рядом с бедром и свисает за край. Короткий зад пальто — тоже пальто, если держится за длинные полы.
 	var coat := false
+	## Зад длинной юбки, на котором сидят: он уходит под бёдра и свисает спереди.
+	var below := false
+	## Лента или бант сзади, намного длиннее самой юбки: уходит за сидящего, а юбку полами пальто не делает.
+	var tail := false
 	## Куда пола ложится по сиденью: 0 — вперёд, вдоль бедра, PI — назад. Полы расходятся веером.
 	var fan := 0.0
 	## Куда смотрит лицевая сторона каждого звена сидящего. Без этого боковая пола, повёрнутая вперёд, вставала бы на ребро.
@@ -122,9 +132,17 @@ var rear := 1.0
 
 var _sk: Skeleton3D
 var _long := false
+## Насколько перед юбки идёт за бедром. Меньше единицы — для подола, который едва прикрывает бедро. Ключ rise в tuning профиля.
+var rise := 1.0
 ## Спина пальто цельная.
 var _closed := false
+## Юбка длинная и цельная: сзади на ней сидят, перед целиком лежит на бёдрах.
+var _sat_on := false
 var _fresh := true
+## Где стояло тело, когда ткань считалась, и насколько оно ушло с тех пор.
+var _world := Transform3D.IDENTITY
+var _gone := Transform3D.IDENTITY
+var _late := false
 
 
 ## bone: имя в профиле человека → кость, rest: то же → поза покоя.
@@ -149,6 +167,7 @@ func setup(skeleton: Skeleton3D, items: Array, bone: Dictionary, limbs: Dictiona
 			chain.basis.append(rest.basis)
 		if chain.bones.is_empty():
 			continue
+		chain.layer = "_".join(String(item.bones[0]).split("_").slice(0, 3))
 		var count := chain.rest.size()
 		var ahead := (chain.rest[count - 1] - chain.rest[count - 2]).normalized() if count > 1 else Vector3.DOWN
 		chain.rest.append(chain.rest[count - 1] + ahead * float(item.get("tip", 0.05)))
@@ -175,15 +194,9 @@ func setup(skeleton: Skeleton3D, items: Array, bone: Dictionary, limbs: Dictiona
 		_long = _long or chain.rest[count].y < knee + 0.05
 		chains.append(chain)
 	chains.sort_custom(func(a: Chain, b: Chain) -> bool: return a.angle < b.angle)
-	for k in chains.size():
-		var next := (k + 1) % chains.size()
-		if next != k and fposmod(chains[next].angle - chains[k].angle, TAU) < deg_to_rad(80.0):
-			chains[k].right = next
-			chains[next].left = k
-			for j in mini(chains[k].rest.size(), chains[next].rest.size()):
-				chains[k].span.append(chains[k].rest[j].distance_to(chains[next].rest[j]))
+	_join(_layers())
 	for chain in chains:
-		chain.open = (chain.left < 0 and chain.angle > 0.0 and chain.angle < 1.4) or (chain.right < 0 and chain.angle < 0.0 and chain.angle > -1.4)
+		chain.open = not chain.over and ((chain.left < 0 and chain.angle > 0.0 and chain.angle < 1.4) or (chain.right < 0 and chain.angle < 0.0 and chain.angle > -1.4))
 	_find_coats()
 	for item: Dictionary in sheets:
 		var id := _sk.find_bone(item.bone)
@@ -206,23 +219,108 @@ func setup(skeleton: Skeleton3D, items: Array, bone: Dictionary, limbs: Dictiona
 		covers.append(cover)
 
 
+## Номера цепочек по полотнам. Куртка поверх цельной юбки — отдельное полотно: иначе соседями становились бы разные слои и тянули друг друга.
+## Если по кругу ни один слой не замкнут, все они части одного полотна.
+func _layers() -> Array:
+	var named := {}
+	for k in chains.size():
+		if not named.has(chains[k].layer):
+			named[chains[k].layer] = []
+		named[chains[k].layer].append(k)
+	var main := ""
+	for name: String in named:
+		var ring: Array = named[name]
+		var closed := true
+		for k in ring.size():
+			closed = closed and ring.size() > 3 and _near(ring[k], ring[(k + 1) % ring.size()])
+		if closed and (main.is_empty() or chains[ring[0]].long > chains[named[main][0]].long):
+			main = name
+	if main.is_empty():
+		return [range(chains.size())]
+	for chain in chains:
+		chain.over = chain.layer != main
+	return named.values()
+
+
+func _near(a: int, b: int) -> bool:
+	return a != b and fposmod(chains[b].angle - chains[a].angle, TAU) < deg_to_rad(80.0)
+
+
+func _join(layers: Array) -> void:
+	for ring: Array in layers:
+		for k in ring.size():
+			var a: int = ring[k]
+			var b: int = ring[(k + 1) % ring.size()]
+			if not _near(a, b):
+				continue
+			chains[a].right = b
+			chains[b].left = a
+			for j in mini(chains[a].rest.size(), chains[b].rest.size()):
+				chains[a].span.append(chains[a].rest[j].distance_to(chains[b].rest[j]))
+
+
 func _find_coats() -> void:
+	_sat_on = _is_dress()
+	if _sat_on:
+		for chain in chains:
+			chain.below = absf(chain.angle) > 2.0 and not chain.over
+			chain.coat = chain.below
+			chain.fan = PI if chain.below else 0.0
+		_closed = true
+		return
 	for chain in chains:
 		chain.coat = chain.long > COAT
+		chain.tail = chain.coat and absf(chain.angle) > 1.9 and [chain.left, chain.right].all(func(id: int) -> bool: return id < 0 or chains[id].long < chain.long * 0.7)
 	# Зад короче бортов идёт вместе с ними, короткий перед пиджака остаётся юбкой.
 	for turn in chains.size():
 		for chain in chains:
 			for id: int in [chain.left, chain.right]:
-				if id >= 0 and chains[id].coat and chain.long > COAT * 0.6 and absf(chain.angle) > 1.4:
+				if id >= 0 and chains[id].coat and not chains[id].tail and chain.long > COAT * 0.6 and absf(chain.angle) > 1.4:
 					chain.coat = true
 	# Закрытая спина расходится по кругу, распахнутые сзади полы свисают по бокам сиденья.
-	_closed = chains.any(func(c: Chain) -> bool: return c.coat and absf(c.angle) > 2.9)
+	_closed = chains.any(func(c: Chain) -> bool: return c.coat and not c.tail and absf(c.angle) > 2.9)
 	for chain in chains:
-		chain.fan = clampf((absf(chain.angle) - 1.3) / (PI - 1.3), 0.0, 1.0) * (PI if _closed else SIDES)
+		chain.fan = clampf((absf(chain.angle) - 1.3) / (PI - 1.3), 0.0, 1.0) * (PI if _closed else SIDES) if not chain.tail else PI
+
+
+## Длинная юбка сшита по кругу и везде одной длины: сзади на ней сидят. Полам пальто расходиться можно, а его перед остаётся на коленях.
+func _is_dress() -> bool:
+	var least := INF
+	var most := 0.0
+	for chain in chains:
+		if chain.over:
+			continue
+		if chain.right < 0:
+			return false
+		least = minf(least, chain.long)
+		most = maxf(most, chain.long)
+	return most > SIT_ON and least > most * 0.8
 
 
 func reset() -> void:
 	_fresh = true
+	_late = false
+
+
+## Можно ли пропустить кадр. Без полос ткани считать почти нечего, а первый кадр нужен всегда.
+func patient() -> bool:
+	return not chains.is_empty() and not _fresh
+
+
+## В этом кадре ткань не считается и едет вместе с телом. Так живут далёкие участники, когда их много.
+func wait(world: Transform3D) -> void:
+	_gone = world * _world.affine_inverse()
+	_late = true
+
+
+## Перед счётом ткань догоняет тело, поэтому пропущенные кадры не выглядят рывком.
+func _catch_up() -> void:
+	_late = false
+	for chain in chains:
+		for k in chain.pos.size():
+			chain.pos[k] = _gone * chain.pos[k]
+			chain.goal[k] = _gone * chain.goal[k]
+			chain.vel[k] = _gone.basis * chain.vel[k]
 
 
 ## Поверхность едет за своим звеном ткани, накладка — за бедром или тазом.
@@ -244,6 +342,9 @@ func update(dt: float, world: Transform3D, g: Dictionary, rest: Dictionary) -> v
 		_lay_covers(world, g, rest)
 		return
 	dt = minf(dt, 0.034)
+	if _late:
+		_catch_up()
+	_world = world
 	var legs: Array[Dictionary] = []
 	for side: String in ["Left", "Right"]:
 		var hip: Vector3 = world * (g[side + "UpperLeg"] as Transform3D).origin
@@ -269,7 +370,7 @@ func update(dt: float, world: Transform3D, g: Dictionary, rest: Dictionary) -> v
 			chain.sink[k] = chain.puff[k] * SETTLE * minf(lap * 2.05, 1.0) if not chain.coat else 0.0
 		var before := Vector3.ZERO
 		# Перед короткой юбки поднимается вместе с бедром. Висящую полосу нога выталкивала бы вбок, и та складывалась бы гармошкой.
-		var front := (1.0 - smoothstep(1.1, 2.0, absf(chain.angle))) * (1.0 - minf(lap * 2.05, 1.0)) * lerpf(RISE.x, RISE.y, smoothstep(RISE_LONG.x, RISE_LONG.y, chain.long)) if not chain.coat and not chain.open else 0.0
+		var front := (1.0 - smoothstep(1.1, 2.0, absf(chain.angle))) * (1.0 - minf(lap * 2.05, 1.0)) * lerpf(RISE.x, RISE.y, smoothstep(RISE_LONG.x, RISE_LONG.y, chain.long)) * rise if not chain.coat and not chain.open else 0.0
 		var turn: Vector3 = (raised[0] as Vector3).lerp(raised[1], smoothstep(-0.08, 0.08, chain.rest[0].x)) * front
 		var lifted := Basis(turn.normalized(), turn.length()) if turn.length() > 0.001 else Basis.IDENTITY
 		var laid := _spread(chain, at, legs) if seat and lap > 0.0 and chain.coat else PackedVector3Array()
@@ -279,7 +380,7 @@ func update(dt: float, world: Transform3D, g: Dictionary, rest: Dictionary) -> v
 				if laid:
 					goal = goal.lerp(laid[k], smoothstep(0.1, 0.45, lap))
 				elif not chain.open:
-					goal = goal.lerp(_on_lap(chain, k, at, thighs, back, legs), lap)
+					goal = goal.lerp(_on_lap(chain, k, at, thighs, back, legs), minf(lap * 2.05, 1.0) if _sat_on and seat else lap)
 				# Середина между двумя местами короче настоящей ткани. Без полной длины край складывался бы назад, под юбку.
 				var raw := goal
 				# Длинные полы уже отмерены по длине, их место не трогается.
@@ -330,6 +431,10 @@ func update(dt: float, world: Transform3D, g: Dictionary, rest: Dictionary) -> v
 				var half := (from + p) * 0.5
 				p += (_clear(half, near, (chain.sink[k - 1] + chain.sink[k]) * 0.5, chain.past[k] > 0) - half) * 2.0
 				var way := p - from
+				if k > 1 and seat and not chain.coat:
+					# Звено не складывается назад на предыдущее.
+					var ahead := (from - chain.pos[k - 2]).normalized()
+					way -= ahead * minf(way.dot(ahead), 0.0)
 				if lap < 0.5 and way.y > steep * way.length():
 					var flat := Vector3(way.x, 0, way.z).normalized()
 					way = (flat * sqrt(1.0 - steep * steep) + UP * steep) * way.length()
@@ -337,9 +442,12 @@ func update(dt: float, world: Transform3D, g: Dictionary, rest: Dictionary) -> v
 				gone = chain.pos[k] - was
 		if lap < 0.5:
 			_bridge(between)
+		if _sat_on and seat:
+			_over_corners()
 		# Сидя соседей не выравниваем: ткань уже разложена по бёдрам и сиденью.
 		if turn < PASSES - 1 and lap < 0.5:
 			_even()
+	_off_hips(world * (g["Hips"] as Transform3D) * (rest["Hips"] as Transform3D).affine_inverse())
 	for chain in chains:
 		var at: Transform3D = moves[chain.anchor]
 		var up := at.basis * chain.root_basis
@@ -398,7 +506,7 @@ func _on_lap(chain: Chain, k: int, at: Transform3D, thighs: Array, back: float, 
 	var knee: float = float(legs[0].len) + 0.04 - maxf((start - (legs[0].a as Vector3)).dot(axis), 0.0)
 	var over := turned.dot(axis) - knee
 	if over > 0.0:
-		turned += -axis * over + Vector3.DOWN * over
+		turned -= axis * over
 	var front := start + turned
 	# От пояса ткань опускается на бедро и сбоку огибает его. Между бёдрами она натянута.
 	var leg: Dictionary = legs[0] if share > 0.5 else legs[step]
@@ -408,7 +516,7 @@ func _on_lap(chain: Chain, k: int, at: Transform3D, thighs: Array, back: float, 
 	var r := _radius(leg.r, off.dot(leg.axis) / float(leg.len))
 	var out := maxf(off.dot(side), 0.0)
 	var high := sqrt(maxf(r * r - out * out, 0.0)) + GAP + 0.004 - maxf(out - r, 0.0) * 1.6 - chain.sink[k]
-	front += lift * minf(high - off.dot(lift), 0.0) * (1.0 - smoothstep(0.0, 0.08, over))
+	front += lift * minf(high - off.dot(lift), 0.0) + Vector3.DOWN * maxf(over, 0.0)
 	if back <= 0.0:
 		return front
 	return front.lerp(at * (top + Basis(Vector3.RIGHT, 1.15) * span), back)
@@ -426,7 +534,7 @@ func _spread(chain: Chain, at: Transform3D, legs: Array[Dictionary]) -> PackedVe
 	var walled: bool = seat.soft
 	var under := _under(chain)
 	var fan := 0.0 if under else (minf(chain.fan, PI * 0.5) if seat.back else chain.fan)
-	if seat.get("wide", false) and not _closed:
+	if seat.get("wide", false) and not _closed and not chain.tail:
 		fan *= SIDES_WIDE / SIDES
 	var near := thigh[0] + 0.045
 	if walled and not under:
@@ -478,7 +586,7 @@ func _spread(chain: Chain, at: Transform3D, legs: Array[Dictionary]) -> PackedVe
 
 ## Середина спины пальто на сиденье со спинкой: на ней сидят, ноги её не выталкивают.
 func _under(chain: Chain) -> bool:
-	return chain.coat and not seat.is_empty() and bool(seat.back) and chain.fan > 2.5 and lap > 0.25
+	return chain.coat and not seat.is_empty() and (bool(seat.back) or chain.below) and chain.fan > 2.5 and lap > 0.25
 
 
 ## Насколько пола поворачивается лицом вверх. Задняя на диване уходит вперёд через полкруга: полный поворот скручивал бы полотно и открывал изнанку.
@@ -574,7 +682,7 @@ func _bridge(between: Array) -> void:
 			continue
 		var next := chains[chain.right]
 		# Место полов сидящего уже обходит ноги. Полотно под сидящим шло бы сквозь бёдра и сдёргивало соседние полы.
-		if chain.coat and next.coat and seat and lap > 0.25:
+		if seat and lap > 0.25 and (chain.coat and next.coat or chain.below or next.below or chain.tail or next.tail):
 			continue
 		var near: Array[Push] = between[i]
 		for k in range(1, mini(chain.pos.size(), next.pos.size())):
@@ -589,8 +697,52 @@ func _bridge(between: Array) -> void:
 				next.pos[k] += gone * u * share
 
 
+## Рубашка и жакет висят на пояснице, а под ними таз со своей одеждой. Наклон спины вдавливал бы их в него, поэтому к тазу они не ближе, чем в покое.
+func _off_hips(hips: Transform3D) -> void:
+	var back := hips.affine_inverse()
+	for chain in chains:
+		if chain.anchor == "Hips" or chain.coat:
+			continue
+		for k in range(1, chain.pos.size()):
+			var q := back * chain.pos[k]
+			# Место этой же ткани в покое на той же высоте.
+			var part := 0
+			while part < chain.rest.size() - 2 and chain.rest[part + 1].y > q.y:
+				part += 1
+			var a := chain.rest[part]
+			var b := chain.rest[part + 1]
+			var calm := a.lerp(b, clampf((a.y - q.y) / maxf(a.y - b.y, 0.001), 0.0, 1.0))
+			var lack := (calm - q).dot(chain.out)
+			if lack > 0.0:
+				var from := chain.pos[k - 1]
+				chain.pos[k] = from + (hips * (q + chain.out * lack) - from).normalized() * chain.length[k - 1]
+
+
+## Угол сиденья приходится между цепочками и рядами суставов и протыкал бы широкий подол. Полотно приподнимается целиком.
+func _over_corners() -> void:
+	var frame: Transform3D = seat.frame
+	var back := frame.affine_inverse()
+	for chain in chains:
+		if chain.right < 0 or chain.below or chains[chain.right].below:
+			continue
+		var next := chains[chain.right]
+		for k in range(1, mini(chain.pos.size(), next.pos.size())):
+			for u: float in [0.0, 0.25, 0.5, 0.75, 1.0]:
+				for v: float in [0.25, 0.5, 0.75]:
+					var q := back * chain.pos[k - 1].lerp(next.pos[k - 1], u).lerp(chain.pos[k].lerp(next.pos[k], u), v)
+					if q.y >= ON_SEAT or q.y < -HANG * 3.0 or absf(q.x) > float(seat.half.x) + 0.01 or absf(q.z) > float(seat.half.y) + 0.01:
+						continue
+					var lift := frame.basis.y * ((ON_SEAT - q.y) / ((1.0 - u) * (1.0 - u) + u * u))
+					chain.pos[k] += lift * (1.0 - u)
+					next.pos[k] += lift * u
+
+
 ## Как далеко точке мира уйти в сторону way, чтобы между ней и одеждой остался запас spare. Ноль — уже свободно.
 func lack(q: Vector3, way: Vector3, spare: float) -> float:
+	if _late:
+		var back := _gone.affine_inverse()
+		q = back * q
+		way = back.basis * way
 	var best := 0.0
 	for cover in covers:
 		var p := cover.inverse * q
@@ -610,6 +762,8 @@ func lack(q: Vector3, way: Vector3, spare: float) -> float:
 
 ## Насколько точка мира глубже наружной поверхности одежды. Отрицательное — снаружи, −1 — одежды там нет.
 func inside(q: Vector3) -> float:
+	if _late:
+		q = _gone.affine_inverse() * q
 	var best := -1.0
 	for cover in covers:
 		var p := cover.inverse * q
@@ -662,9 +816,9 @@ func _clear(p: Vector3, near: Array[Push], sink: float, past := false) -> Vector
 			continue
 		p += push.way * s
 	if seat and not past:
-		# Сидя ткань лежит на сиденье и не проходит в спинку.
+		# Сидя ткань лежит на сиденье и не проходит в спинку. Скамья сбоку продолжается, широкий подол не должен в неё уходить.
 		var local: Vector3 = (seat.frame as Transform3D).affine_inverse() * p
-		if absf(local.x) < seat.half.x and local.z < seat.half.y and local.z > -seat.half.y and local.y < 0.012:
+		if absf(local.x) < (FAR if seat.get("wide", false) else float(seat.half.x)) and local.z < seat.half.y and local.z > -seat.half.y and local.y < 0.012:
 			p += UP * (0.012 - local.y)
 		if seat.back and local.z < -seat.half.y + 0.03 and local.y > -0.05:
 			p += (seat.frame as Transform3D).basis.z * (-seat.half.y + 0.03 - local.z)

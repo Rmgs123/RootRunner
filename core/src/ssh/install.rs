@@ -32,13 +32,17 @@ const RELEASES: &[(&str, &str)] = &[
         "0.2.0",
         "22faae7f7e10a4f6fc5872b9b40f7c570acd651a515e18e2ab1d92654f153fbf",
     ),
+    (
+        "0.3.0",
+        "b52e69ab36e7d49ca207c3008e970d6834e6e8e468ca2694bc6aa84f83f73ca1",
+    ),
 ];
 
 const SCRIPT: &str = include_str!("install.sh");
 // The login shell only starts `sh`, whatever shell it is. The connection
 // addresses let the script check that sshd still answers on them.
 const AS_ROOT: &str = r#"exec sh -c 'if [ "$(id -u)" = 0 ]; then exec sh -s -- "$SSH_CONNECTION"; else exec sudo -n sh -s -- "$SSH_CONNECTION"; fi'"#;
-const AS_USER: &str = "exec sh -s";
+pub(super) const AS_USER: &str = "exec sh -s";
 const FACTS: &str = r#"
 facts() {
     exec 3>&1 >/dev/null 2>&1 </dev/null
@@ -164,6 +168,14 @@ pub struct Facts {
 }
 
 impl Facts {
+    /// An older agent may not understand the upgraded world on disk.
+    pub fn newer_than(&self, version: &Version) -> bool {
+        self.release
+            .as_deref()
+            .and_then(|value| Version::parse(value).ok())
+            .is_some_and(|installed| installed > *version)
+    }
+
     /// The first reason why this server cannot take the package.
     pub fn check(&self) -> Result<(), InstallError> {
         const SYSTEMS: [&str; 3] = ["Ubuntu 22.04", "Ubuntu 24.04", "Ubuntu 26.04"];
@@ -202,6 +214,8 @@ pub enum InstallError {
     Checksum,
     #[error("the package contains another release")]
     WrongVersion,
+    #[error("a newer agent is already installed")]
+    Newer,
     #[error("sshd did not accept the settings or did not include them")]
     SshdConfig,
     #[error("the agent service did not start")]
@@ -221,7 +235,7 @@ pub enum InstallError {
 }
 
 impl InstallError {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::NotReady,
         Self::NotPublished,
         Self::Package,
@@ -232,6 +246,7 @@ impl InstallError {
         Self::Upload,
         Self::Checksum,
         Self::WrongVersion,
+        Self::Newer,
         Self::SshdConfig,
         Self::Service,
         Self::Occupied,
@@ -255,6 +270,7 @@ impl InstallError {
             Self::Upload => "upload",
             Self::Checksum => "checksum",
             Self::WrongVersion => "wrong_version",
+            Self::Newer => "newer",
             Self::SshdConfig => "sshd_config",
             Self::Service => "service",
             Self::Occupied => "occupied",
@@ -363,36 +379,42 @@ impl Remote {
             .installer(attempt)
             .map_err(|_| InstallError::NotReady)?;
         progress(InstallStep::Check);
-        self.install_facts(attempt)
+        let facts = self
+            .install_facts(attempt)
             .await
-            .map_err(|_| InstallError::Interrupted)?
-            .check()?;
-        // Semver text consists of letters, digits, dots, hyphens and pluses.
+            .map_err(|_| InstallError::Interrupted)?;
+        facts.check()?;
         let version = self.state.client_version();
+        if facts.newer_than(version) {
+            return Err(InstallError::Newer);
+        }
+        // Facts::read keeps only parsed semver. Recheck under the install lock.
+        let expected = facts.release.as_deref().unwrap_or("");
         match package {
             Package::Release { url, sha256 } => {
-                let call = format!("rr_install release '{url}' {sha256} {version}\n");
+                let call = format!("rr_install release '{url}' {sha256} {version} '{expected}'\n");
                 administer(link, &call, progress).await
             }
             Package::Local { path, sha256 } => {
                 let data = read_package(path).await?;
                 progress(InstallStep::Upload);
                 let directory = format!("/tmp/rootrunner-{:016x}{:016x}", random(), random());
+                let guard = UploadGuard::start(link, &directory).await?;
+                let mut disarmed = false;
                 let result = async {
                     upload(link, &directory, &data).await?;
-                    let call = format!("rr_install local {directory} {sha256} {version}\n");
-                    administer(link, &call, progress).await
+                    let call =
+                        format!("rr_install local {directory} {sha256} {version} '{expected}'\n");
+                    administer(link, &call, |step| {
+                        if step == InstallStep::Install {
+                            disarmed = true;
+                        }
+                        progress(step);
+                    })
+                    .await
                 }
                 .await;
-                if result.is_err() {
-                    let cleanup = format!("rm -rf {directory}\nprintf '\\nrr-done\\n'\n");
-                    let _ = bounded(async {
-                        run(link, AS_USER, &cleanup, |_| ())
-                            .await
-                            .map_err(|_| Error::Channel)
-                    })
-                    .await;
-                }
+                guard.finish(disarmed).await;
                 result
             }
         }
@@ -464,12 +486,99 @@ async fn read_package(path: &Path) -> Result<Vec<u8>, InstallError> {
     .ok_or(InstallError::Package)
 }
 
+/// Holds an open user shell channel that creates the private upload directory
+/// and removes it automatically on EOF (such as an abrupt SSH disconnect or
+/// cancelled future) unless explicitly disarmed after the server copied it.
+struct UploadGuard {
+    channel: russh::Channel<russh::client::Msg>,
+    output: Output,
+}
+
+impl UploadGuard {
+    async fn start(link: &Link, directory: &str) -> Result<Self, InstallError> {
+        let script = format!(
+            "rr_upload_guard() {{\n\
+             trap '' HUP PIPE\n\
+             trap 'rm -rf {directory}; exit 1' INT TERM\n\
+             umask 077\n\
+             mkdir {directory} || exit 1\n\
+             printf '\\nrr-ready\\n'\n\
+             IFS= read -r keep || :\n\
+             [ \"${{keep:-}}\" = keep ] || rm -rf {directory}\n\
+             printf '\\nrr-done\\n'\n\
+             exit 0\n\
+             }}\n\
+             rr_upload_guard\n"
+        );
+        let mut channel = bounded(async {
+            let channel = link
+                .channel_open_session()
+                .await
+                .map_err(|_| Error::Channel)?;
+            let command = link.master.as_ref().map_or_else(
+                || AS_USER.to_owned(),
+                |master| master.command(Job::Script(AS_USER)),
+            );
+            channel
+                .exec(true, command)
+                .await
+                .map_err(|_| Error::Channel)?;
+            channel
+                .data(script.as_bytes())
+                .await
+                .map_err(|_| Error::Channel)?;
+            Ok(channel)
+        })
+        .await
+        .map_err(|_| InstallError::Upload)?;
+
+        let mut output = Output::default();
+        bounded(async {
+            loop {
+                match channel.wait().await {
+                    Some(ChannelMsg::Data { data }) => {
+                        if let Some(done) = output.feed(&data, &mut |_| ()) {
+                            return done.map_err(|_| Error::Channel);
+                        }
+                        if output.ready {
+                            return Ok(());
+                        }
+                    }
+                    Some(ChannelMsg::Failure | ChannelMsg::Close) | None => {
+                        return Err(Error::Channel);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .map_err(|_| InstallError::Upload)?;
+        Ok(Self { channel, output })
+    }
+
+    async fn finish(mut self, keep: bool) {
+        let reply: &[u8] = if keep { b"keep\n" } else { b"drop\n" };
+        let _ = bounded(async {
+            self.channel.data(reply).await.map_err(|_| Error::Channel)?;
+            self.channel.eof().await.map_err(|_| Error::Channel)?;
+            loop {
+                match self.channel.wait().await {
+                    Some(ChannelMsg::Data { data }) => {
+                        if self.output.feed(&data, &mut |_| ()).is_some() {
+                            return Ok(());
+                        }
+                    }
+                    Some(ChannelMsg::Close) | None => return Ok(()),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+    }
+}
+
 async fn upload(link: &Link, directory: &str, data: &[u8]) -> Result<(), InstallError> {
-    let prepare = format!("umask 077\nmkdir {directory} && printf '\\nrr-done\\n'\n");
     let sftp = bounded(async {
-        run(link, AS_USER, &prepare, |_| ())
-            .await
-            .map_err(|_| Error::Channel)?;
         let channel = channels::subsystem(link, Job::Sftp).await?;
         SftpSession::new(channel.into_stream())
             .await
@@ -522,7 +631,7 @@ async fn as_root(
 
 /// Runs one script to its `rr-done`. Everything without our prefix, such as
 /// the greeting of a login shell, is ignored.
-async fn run(
+pub(super) async fn run(
     link: &Link,
     command: &'static str,
     script: &str,
@@ -708,6 +817,27 @@ mod tests {
             output.feed(&flood, &mut |_: &str| ()),
             Some(Err(InstallError::Failed))
         );
+    }
+
+    #[test]
+    fn upload_guard_output_tracks_ready_before_done_across_chunks() {
+        let text = "banner line\n\nrr-ready\n\nrr-done\n";
+        for size in [1, 3, 1000] {
+            let mut output = Output::default();
+            let mut saw_ready = false;
+            let mut done = None;
+            for part in text.as_bytes().chunks(size) {
+                done = output.feed(part, &mut |_| ());
+                if output.ready {
+                    saw_ready = true;
+                }
+                if done.is_some() {
+                    break;
+                }
+            }
+            assert!(saw_ready);
+            assert_eq!(done, Some(Ok(())));
+        }
     }
 
     #[test]

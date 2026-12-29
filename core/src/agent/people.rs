@@ -61,6 +61,11 @@ pub struct Stance {
     /// The gesture that is going on, or empty. The counter grows with each one.
     pub act: String,
     pub acts: u32,
+    /// `CHARACTER/SKIN`, or empty for the neutral figure. Only a name: every
+    /// computer shows its own copy of the model.
+    pub model: String,
+    /// The expression on the face, or empty.
+    pub mood: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -100,9 +105,29 @@ impl Stance {
             && [self.yaw, self.look[0], self.look[1]]
                 .iter()
                 .all(|v| v.unsigned_abs() <= 1800)
-            && self.act.len() <= 16
-            && self.act.bytes().all(|c| c.is_ascii_lowercase())
+            && word(&self.act)
+            && word(&self.mood)
+            && (self.model.is_empty() || model(&self.model))
     }
+}
+
+/// Name of a gesture or of an expression, or empty.
+fn word(value: &str) -> bool {
+    value.len() <= 16 && value.bytes().all(|c| c.is_ascii_lowercase())
+}
+
+/// Two plain folder names. A reader looks them up among its own models, so
+/// nothing here may leave that folder.
+fn model(value: &str) -> bool {
+    let plain = |part: &str| {
+        (1..=48).contains(&part.len())
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    };
+    value
+        .split_once('/')
+        .is_some_and(|(who, skin)| plain(who) && plain(skin))
 }
 
 #[cfg(any(feature = "ssh", test))]
@@ -501,6 +526,37 @@ mod tests {
     }
 
     #[test]
+    fn a_model_is_two_plain_names_and_never_a_path() {
+        let dressed = |model: &str, mood: &str| Stance {
+            model: model.into(),
+            mood: mood.into(),
+            ..Stance::default()
+        };
+        for model in ["", "anna/main", "Some-One/skin_2"] {
+            assert!(dressed(model, "smile").valid(), "{model}");
+        }
+        for model in [
+            "anna",
+            "/",
+            "anna/",
+            "/main",
+            "../main",
+            "anna/..",
+            "a/b/c",
+            "a\\b/c",
+            "C:/x",
+            "a b/c",
+            "аня/main",
+        ] {
+            assert!(!dressed(model, "").valid(), "{model:?}");
+        }
+        assert!(!dressed(&format!("a/{}", "b".repeat(49)), "").valid());
+        for mood in ["Smile", "a b", &"a".repeat(17)] {
+            assert!(!dressed("", mood).valid(), "{mood:?}");
+        }
+    }
+
+    #[test]
     fn names_cannot_hide_characters_and_a_full_house_fits_one_reply() {
         let named = |name: &str| Presence {
             name: name.into(),
@@ -532,6 +588,8 @@ mod tests {
                     sat: false,
                     act: "a".repeat(16),
                     acts: u32::MAX,
+                    model: format!("{}/{}", "a".repeat(48), "b".repeat(48)),
+                    mood: "a".repeat(16),
                 }),
             },
         };

@@ -9,7 +9,7 @@ use crate::ids::{
     AttemptId, EndpointLabels, EntryKind, FileVersion, OpenDirId, PaneSide, ProfileId, ProjectId,
     ProjectRoot, RequestId, RootId, sanitize_label,
 };
-use crate::path::{RawName, RelPath, mark_visually_ambiguous};
+use crate::path::{RawName, RelPath};
 use crate::preview::{
     ApplyPreviewOutcome, FilePreview, PreviewLimits, PreviewPayload, PreviewRequest,
     PreviewResponse, PreviewState,
@@ -398,22 +398,85 @@ pub struct PaneWindow {
     pub rows: Vec<VisibleRow>,
 }
 
+const FLAG_HIDDEN: u8 = 1 << 0;
+const FLAG_VALID_UTF8: u8 = 1 << 1;
+const FLAG_CONTROL_CHARS: u8 = 1 << 2;
+const FLAG_PLAIN_SKELETON: u8 = 1 << 3;
+const FLAG_AMBIGUOUS: u8 = 1 << 4;
+
+/// Compact 8-byte hot metadata per entry for cache-friendly filtering and sorting.
+#[derive(Clone, Copy)]
+struct SortKeySpan {
+    off: u32,
+    len: u16,
+    flags: u8,
+}
+
+impl SortKeySpan {
+    #[inline]
+    fn key(self, sort_buf: &str) -> &str {
+        let start = self.off as usize;
+        &sort_buf[start..start + self.len as usize]
+    }
+
+    #[inline]
+    fn is_hidden(self) -> bool {
+        (self.flags & FLAG_HIDDEN) != 0
+    }
+
+    #[inline]
+    fn is_valid_utf8(self) -> bool {
+        (self.flags & FLAG_VALID_UTF8) != 0
+    }
+
+    #[inline]
+    fn has_control_chars(self) -> bool {
+        (self.flags & FLAG_CONTROL_CHARS) != 0
+    }
+
+    #[inline]
+    fn is_plain_skeleton(self) -> bool {
+        (self.flags & FLAG_PLAIN_SKELETON) != 0
+    }
+
+    #[inline]
+    fn is_ambiguous(self) -> bool {
+        (self.flags & FLAG_AMBIGUOUS) != 0
+    }
+
+    #[inline]
+    fn mark_ambiguous(&mut self) {
+        self.flags |= FLAG_AMBIGUOUS;
+    }
+}
+
 #[derive(Clone)]
 struct StoredEntry {
     entry: DirEntry,
-    sort_name: String,
-    is_hidden: bool,
 }
 
 impl StoredEntry {
-    fn new(entry: DirEntry) -> Self {
-        let sort_name = entry.name.bounded_sort_key();
-        let is_hidden = entry.name.is_hidden();
-        Self {
-            entry,
-            sort_name,
-            is_hidden,
+    fn new(entry: DirEntry, sort_buf: &mut String) -> (Self, SortKeySpan, Option<String>) {
+        let meta = entry.name.analyze_into_buf(sort_buf);
+        let mut flags = 0u8;
+        if meta.is_hidden {
+            flags |= FLAG_HIDDEN;
         }
+        if meta.is_valid_utf8 {
+            flags |= FLAG_VALID_UTF8;
+        }
+        if meta.has_control_chars {
+            flags |= FLAG_CONTROL_CHARS;
+        }
+        if meta.is_plain_skeleton {
+            flags |= FLAG_PLAIN_SKELETON;
+        }
+        let span = SortKeySpan {
+            off: meta.sort_off as u32,
+            len: meta.sort_len as u16,
+            flags,
+        };
+        (Self { entry }, span, meta.display_override)
     }
 }
 
@@ -438,6 +501,9 @@ struct CacheKey {
 #[derive(Clone)]
 struct CachedListing {
     entries: Vec<StoredEntry>,
+    sort_buf: String,
+    sort_spans: Vec<SortKeySpan>,
+    display_overrides: HashMap<usize, String>,
 }
 
 struct BoundedDirCache {
@@ -459,8 +525,19 @@ impl BoundedDirCache {
         }
     }
 
-    fn insert(&mut self, key: CacheKey, entries: Vec<StoredEntry>) {
-        if self.max_dirs == 0 || entries.len() > self.max_total_entries {
+    fn can_fit(&self, entry_count: usize) -> bool {
+        self.max_dirs > 0 && entry_count <= self.max_total_entries
+    }
+
+    fn insert(
+        &mut self,
+        key: CacheKey,
+        entries: Vec<StoredEntry>,
+        sort_buf: String,
+        sort_spans: Vec<SortKeySpan>,
+        display_overrides: HashMap<usize, String>,
+    ) {
+        if !self.can_fit(entries.len()) {
             return;
         }
         if let Some(old) = self.map.remove(&key) {
@@ -482,12 +559,20 @@ impl BoundedDirCache {
         {
             self.total_entries += entries.len();
             self.order.push_back(key.clone());
-            self.map.insert(key, CachedListing { entries });
+            self.map.insert(
+                key,
+                CachedListing {
+                    entries,
+                    sort_buf,
+                    sort_spans,
+                    display_overrides,
+                },
+            );
         }
     }
 
-    fn get(&self, key: &CacheKey) -> Option<&[StoredEntry]> {
-        self.map.get(key).map(|c| c.entries.as_slice())
+    fn get(&self, key: &CacheKey) -> Option<&CachedListing> {
+        self.map.get(key)
     }
 
     fn clear_for_attempt(&mut self, attempt: AttemptId) {
@@ -518,7 +603,11 @@ pub struct FilePane {
     status: DirStatus,
 
     entries: Vec<StoredEntry>,
+    sort_buf: String,
+    sort_spans: Vec<SortKeySpan>,
+    display_overrides: HashMap<usize, String>,
     name_to_entry: HashMap<RawName, usize>,
+    mapped_skeletons: HashMap<Vec<u8>, Vec<usize>>,
     sorted_indices: Vec<usize>,
     visible_indices: Vec<usize>,
 
@@ -554,7 +643,11 @@ impl FilePane {
             next_cursor: None,
             status: DirStatus::Unbound,
             entries: Vec::new(),
+            sort_buf: String::new(),
+            sort_spans: Vec::new(),
+            display_overrides: HashMap::new(),
             name_to_entry: HashMap::new(),
+            mapped_skeletons: HashMap::new(),
             sorted_indices: Vec::new(),
             visible_indices: Vec::new(),
             sort: SortSpec::default(),
@@ -634,6 +727,7 @@ impl FilePane {
     /// Moves the cursor without touching the selection. Past the end it stops
     /// on the last visible entry.
     pub fn move_cursor(&mut self, index: usize) {
+        self.pending_cursor_restore = None;
         let last = self.visible_indices.len().checked_sub(1);
         self.cursor = last
             .and_then(|last| self.visible_name(index.min(last)))
@@ -685,14 +779,26 @@ impl FilePane {
             ));
         }
         self.entries.clear();
+        self.sort_buf.clear();
+        self.sort_spans.clear();
+        self.display_overrides.clear();
         self.name_to_entry.clear();
+        self.mapped_skeletons.clear();
         self.entries.reserve(entries.len());
+        self.sort_spans.reserve(entries.len());
+        self.sort_buf.reserve(entries.len().saturating_mul(24));
         self.name_to_entry.reserve(entries.len());
         for entry in entries {
             if !self.name_to_entry.contains_key(&entry.name) {
                 let idx = self.entries.len();
                 self.name_to_entry.insert(entry.name.clone(), idx);
-                self.entries.push(StoredEntry::new(entry));
+                let (stored, span, display_override) = StoredEntry::new(entry, &mut self.sort_buf);
+                self.entries.push(stored);
+                self.sort_spans.push(span);
+                if let Some(disp) = display_override {
+                    self.display_overrides.insert(idx, disp);
+                }
+                self.register_entry_ambiguity(idx);
             }
         }
         self.status = if self.entries.is_empty() {
@@ -701,6 +807,7 @@ impl FilePane {
             DirStatus::Ready
         };
         self.active_request = None;
+        self.clear_preview();
         self.rebuild_sorted_and_visible();
         self.prune_selection_and_cursor();
         Ok(())
@@ -719,25 +826,31 @@ impl FilePane {
         }
         let switching_context = self.location.as_ref().is_none_or(|loc| {
             loc.profile != location.profile
+                || loc.attempt != location.attempt
                 || loc.root.project != location.root.project
                 || loc.root.id != location.root.id
+                || loc.labels.host_label != location.labels.host_label
+                || loc.labels.user_label != location.labels.user_label
         });
+        if let Some(old_loc) = &self.location
+            && old_loc.profile == location.profile
+            && (old_loc.attempt != location.attempt
+                || old_loc.labels.host_label != location.labels.host_label
+                || old_loc.labels.user_label != location.labels.user_label)
+        {
+            self.cache.clear_for_attempt(old_loc.attempt);
+        }
         if switching_context {
             self.history.clear();
-            self.selected.clear();
-            self.anchor = None;
-            self.cursor = None;
-            self.pending_cursor_restore = None;
-            self.scroll_offset = 0;
-        } else {
-            self.selected.clear();
-            self.anchor = None;
-            self.cursor = None;
-            self.scroll_offset = 0;
         }
+        self.selected.clear();
+        self.anchor = None;
+        self.cursor = None;
+        self.pending_cursor_restore = None;
+        self.scroll_offset = 0;
 
         self.location = Some(location);
-        self.cancel_preview();
+        self.clear_preview();
         self.begin_load(next_open_dir, next_request, false)
     }
 
@@ -790,7 +903,7 @@ impl FilePane {
             path: parent,
             ..loc
         });
-        self.cancel_preview();
+        self.clear_preview();
         Ok(Some(self.begin_load(next_open_dir, next_request, false)))
     }
 
@@ -803,7 +916,7 @@ impl FilePane {
             return BackOutcome::AtStart;
         };
         self.save_current_to_cache();
-        self.cancel_preview();
+        self.clear_preview();
         self.selected.clear();
         self.anchor = None;
         self.cursor = prev.cursor.clone();
@@ -832,14 +945,21 @@ impl FilePane {
             path: prev.path,
         };
         if let Some(cached) = self.cache.get(&cache_key) {
-            let cloned = cached.to_vec();
+            let cloned = cached.entries.clone();
+            let cloned_buf = cached.sort_buf.clone();
+            let cloned_spans = cached.sort_spans.clone();
+            let cloned_overrides = cached.display_overrides.clone();
             self.open_dir_id = next_open_dir;
             self.active_request = None;
             self.expected_page_seq = 0;
             self.received_pages = 0;
             self.next_cursor = None;
             self.entries = cloned;
+            self.sort_buf = cloned_buf;
+            self.sort_spans = cloned_spans;
+            self.display_overrides = cloned_overrides;
             self.name_to_entry.clear();
+            self.mapped_skeletons.clear();
             for (idx, item) in self.entries.iter().enumerate() {
                 self.name_to_entry.insert(item.entry.name.clone(), idx);
             }
@@ -870,7 +990,7 @@ impl FilePane {
         if self.location.is_none() {
             return Err(FilesError::PaneNotBound);
         }
-        self.cancel_preview();
+        self.clear_preview();
         Ok(self.begin_load(next_open_dir, next_request, true))
     }
 
@@ -943,6 +1063,11 @@ impl FilePane {
                 next_cursor,
                 total_hint,
             } => {
+                let start_idx = self.entries.len();
+                self.entries.reserve(entries.len());
+                self.sort_spans.reserve(entries.len());
+                self.sort_buf.reserve(entries.len().saturating_mul(24));
+                self.name_to_entry.reserve(entries.len());
                 for entry in entries {
                     if self.name_to_entry.contains_key(&entry.name) {
                         continue;
@@ -955,21 +1080,29 @@ impl FilePane {
                                 self.limits.max_entries_per_dir
                             ),
                         };
-                        self.rebuild_sorted_and_visible();
+                        self.merge_new_entries(start_idx);
+                        self.prune_selection_and_cursor();
                         return ApplyPageOutcome::EntryLimitExceeded {
                             max: self.limits.max_entries_per_dir,
                         };
                     }
                     let idx = self.entries.len();
                     self.name_to_entry.insert(entry.name.clone(), idx);
-                    self.entries.push(StoredEntry::new(entry));
+                    let (stored, span, display_override) =
+                        StoredEntry::new(entry, &mut self.sort_buf);
+                    self.entries.push(stored);
+                    self.sort_spans.push(span);
+                    if let Some(disp) = display_override {
+                        self.display_overrides.insert(idx, disp);
+                    }
+                    self.register_entry_ambiguity(idx);
                 }
 
                 self.expected_page_seq += 1;
                 self.received_pages += 1;
                 self.next_cursor = next_cursor;
 
-                self.rebuild_sorted_and_visible();
+                self.merge_new_entries(start_idx);
                 if let Some(pending) = self.pending_cursor_restore.as_ref()
                     && self.name_to_entry.contains_key(pending)
                 {
@@ -996,10 +1129,18 @@ impl FilePane {
             }
             PagePayload::PermissionDenied { message } => {
                 self.entries.clear();
+                self.sort_buf.clear();
+                self.sort_spans.clear();
+                self.display_overrides.clear();
                 self.name_to_entry.clear();
+                self.mapped_skeletons.clear();
                 self.sorted_indices.clear();
                 self.visible_indices.clear();
                 self.selected.clear();
+                self.anchor = None;
+                self.cursor = None;
+                self.pending_cursor_restore = None;
+                self.clear_preview();
                 self.status = DirStatus::PermissionDenied {
                     message: sanitize_label(&message, 160),
                 };
@@ -1027,7 +1168,7 @@ impl FilePane {
         {
             let previous_was_complete = matches!(self.status, DirStatus::Ready | DirStatus::Empty);
             self.active_request = None;
-            self.cancel_preview();
+            self.cancel_pending_preview();
             self.status = DirStatus::Stale {
                 reason: StaleReason::ConnectionLost,
                 previous_was_complete,
@@ -1059,7 +1200,7 @@ impl FilePane {
         }
         loc.attempt = new_attempt;
         self.cache.clear_for_attempt(old_attempt);
-        self.cancel_preview();
+        self.clear_preview();
         Ok(Some(self.begin_load(next_open_dir, next_request, true)))
     }
 
@@ -1081,29 +1222,59 @@ impl FilePane {
         self.rebuild_visible_from_sorted();
     }
 
-    /// Updates case-insensitive substring filter in O(N) without re-sorting.
+    /// Updates case-insensitive substring filter without re-sorting.
+    ///
+    /// When the new folded filter narrows the previous filter (e.g. letter-by-letter typing),
+    /// filters only the current visible slice in place while preserving sorted order.
     pub fn set_filter(&mut self, filter: &str) {
         let clamped: String = filter.chars().take(self.limits.max_filter_chars).collect();
         if self.filter_raw == clamped {
             return;
         }
-        self.filter_folded = clamped.to_lowercase();
+        let new_folded = clamped.to_lowercase();
+        let folded_unchanged = new_folded == self.filter_folded;
+        let can_narrow = !new_folded.is_empty() && new_folded.contains(self.filter_folded.as_str());
         self.filter_raw = clamped;
-        self.rebuild_visible_from_sorted();
+        self.filter_folded = new_folded;
+        if folded_unchanged {
+            return;
+        }
+        if can_narrow {
+            let needle = self.filter_folded.as_str();
+            let spans = &self.sort_spans;
+            let buf = self.sort_buf.as_str();
+            if needle.len() == 1 {
+                let b = needle.as_bytes()[0];
+                self.visible_indices
+                    .retain(|&idx| spans[idx].key(buf).as_bytes().contains(&b));
+            } else {
+                self.visible_indices
+                    .retain(|&idx| spans[idx].key(buf).contains(needle));
+            }
+        } else {
+            self.rebuild_visible_from_sorted();
+        }
     }
 
-    /// Selects a single entry by exact raw name and cancels any stale pending preview.
+    /// Selects a single entry by exact raw name and clears any stale preview.
     pub fn select_single(&mut self, name: &RawName) -> Result<(), FilesError> {
         if !self.name_to_entry.contains_key(name) {
             return Err(FilesError::EntryNotFound);
         }
         let changed = self.cursor.as_ref() != Some(name);
+        self.pending_cursor_restore = None;
         self.selected.clear();
         self.selected.insert(name.clone());
         self.anchor = Some(name.clone());
         self.cursor = Some(name.clone());
         if changed {
-            self.cancel_preview();
+            let same_ready_preview = matches!(
+                &self.preview,
+                PreviewState::Ready(p) if p.target.file_name() == Some(name)
+            );
+            if !same_ready_preview {
+                self.clear_preview();
+            }
         }
         Ok(())
     }
@@ -1113,6 +1284,7 @@ impl FilePane {
         if !self.name_to_entry.contains_key(name) {
             return Err(FilesError::EntryNotFound);
         }
+        self.pending_cursor_restore = None;
         let now_selected = if self.selected.contains(name) {
             self.selected.remove(name);
             false
@@ -1122,7 +1294,7 @@ impl FilePane {
         };
         self.anchor = Some(name.clone());
         self.cursor = Some(name.clone());
-        self.cancel_preview();
+        self.clear_preview();
         Ok(now_selected)
     }
 
@@ -1131,23 +1303,26 @@ impl FilePane {
         let target_pos = self
             .visible_position(target)
             .ok_or(FilesError::EntryNotFound)?;
-        let anchor_pos = self
-            .anchor
-            .as_ref()
-            .and_then(|a| self.visible_position(a))
-            .unwrap_or(target_pos);
+        let anchor_pos = match self.anchor.as_ref().and_then(|a| self.visible_position(a)) {
+            Some(pos) => pos,
+            None => {
+                self.anchor = Some(target.clone());
+                target_pos
+            }
+        };
         let (start, end) = if anchor_pos <= target_pos {
             (anchor_pos, target_pos)
         } else {
             (target_pos, anchor_pos)
         };
+        self.pending_cursor_restore = None;
         self.selected.clear();
         for &entry_idx in &self.visible_indices[start..=end] {
             self.selected
                 .insert(self.entries[entry_idx].entry.name.clone());
         }
         self.cursor = Some(target.clone());
-        self.cancel_preview();
+        self.clear_preview();
         Ok(self.selected.len())
     }
 
@@ -1161,9 +1336,10 @@ impl FilePane {
     }
 
     pub fn clear_selection(&mut self) {
+        self.pending_cursor_restore = None;
         self.selected.clear();
         self.anchor = None;
-        self.cancel_preview();
+        self.clear_preview();
     }
 
     pub(crate) fn request_preview_with_id(
@@ -1175,9 +1351,18 @@ impl FilePane {
         let entry = self.entry_by_name(name).ok_or(FilesError::EntryNotFound)?;
         match entry.kind {
             EntryKind::RegularFile => {}
-            EntryKind::Directory => return Err(FilesError::UnsupportedEntryKind),
-            EntryKind::Symlink { .. } => return Err(FilesError::SymlinkDisplayOnly),
-            EntryKind::Unknown => return Err(FilesError::UnsupportedEntryKind),
+            EntryKind::Directory => {
+                self.clear_preview();
+                return Err(FilesError::UnsupportedEntryKind);
+            }
+            EntryKind::Symlink { .. } => {
+                self.clear_preview();
+                return Err(FilesError::SymlinkDisplayOnly);
+            }
+            EntryKind::Unknown => {
+                self.clear_preview();
+                return Err(FilesError::UnsupportedEntryKind);
+            }
         }
         let target = loc.path.join(name.clone())?;
         self.active_preview_request = Some(next_request);
@@ -1195,8 +1380,8 @@ impl FilePane {
         })
     }
 
-    /// Applies a bounded preview response, discarding responses from old attempts
-    /// or selections that were changed before the response arrived.
+    /// Applies a bounded preview response, discarding responses from old attempts,
+    /// superseded selections, or mismatched target paths.
     pub fn apply_preview(&mut self, response: PreviewResponse) -> ApplyPreviewOutcome {
         let Some(loc) = &self.location else {
             return ApplyPreviewOutcome::IgnoredStaleRequest;
@@ -1205,6 +1390,14 @@ impl FilePane {
             return ApplyPreviewOutcome::IgnoredStaleAttempt;
         }
         if self.active_preview_request != Some(response.request_id) {
+            return ApplyPreviewOutcome::IgnoredStaleRequest;
+        }
+        let target_matches = matches!(
+            &self.preview,
+            PreviewState::Loading { request_id, target }
+                if *request_id == response.request_id && *target == response.path
+        );
+        if !target_matches {
             return ApplyPreviewOutcome::IgnoredStaleRequest;
         }
         self.active_preview_request = None;
@@ -1234,7 +1427,8 @@ impl FilePane {
         ApplyPreviewOutcome::Applied
     }
 
-    /// Returns only the requested visible slice in O(limit) without copying the full catalog.
+    /// Returns only the requested visible slice in O(limit) without copying the full catalog
+    /// or recomputing display text and visual ambiguity on every frame.
     pub fn window(&self, offset: usize, limit: usize) -> PaneWindow {
         let total_visible = self.visible_indices.len();
         if limit == 0 || offset >= total_visible {
@@ -1247,29 +1441,37 @@ impl FilePane {
         }
         let end = offset.saturating_add(limit).min(total_visible);
         let slice = &self.visible_indices[offset..end];
-        let raw_names: Vec<&RawName> = slice
-            .iter()
-            .map(|&idx| &self.entries[idx].entry.name)
-            .collect();
-        let ambiguous = mark_visually_ambiguous(&raw_names);
+        let has_selection = !self.selected.is_empty();
 
+        let has_overrides = !self.display_overrides.is_empty();
+        let buf = self.sort_buf.as_str();
         let mut rows = Vec::with_capacity(slice.len());
         for (rel_i, &entry_idx) in slice.iter().enumerate() {
             let stored = &self.entries[entry_idx];
-            let is_ambiguous = ambiguous[rel_i];
+            let span = self.sort_spans[entry_idx];
+            let is_ambiguous = span.is_ambiguous();
+            let display_name = if has_overrides {
+                self.display_overrides
+                    .get(&entry_idx)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| span.key(buf))
+                    .to_owned()
+            } else {
+                span.key(buf).to_owned()
+            };
             rows.push(VisibleRow {
                 visible_index: offset + rel_i,
                 raw_name: stored.entry.name.clone(),
-                display_name: stored.entry.name.display_text(),
+                display_name,
                 visually_ambiguous: is_ambiguous,
                 disambiguation_tag: is_ambiguous.then(|| stored.entry.name.raw_byte_tag()),
-                has_invalid_utf8: !stored.entry.name.is_valid_utf8(),
-                has_control_chars: stored.entry.name.has_control_chars(),
+                has_invalid_utf8: !span.is_valid_utf8(),
+                has_control_chars: span.has_control_chars(),
                 kind: stored.entry.kind.clone(),
                 size: stored.entry.size,
                 modified_unix_secs: stored.entry.modified_unix_secs,
-                is_hidden: stored.is_hidden,
-                selected: self.selected.contains(&stored.entry.name),
+                is_hidden: span.is_hidden(),
+                selected: has_selection && self.selected.contains(&stored.entry.name),
                 is_cursor: self.cursor.as_ref() == Some(&stored.entry.name),
             });
         }
@@ -1282,10 +1484,58 @@ impl FilePane {
         }
     }
 
-    fn cancel_preview(&mut self) {
+    fn cancel_pending_preview(&mut self) {
         self.active_preview_request = None;
         if matches!(self.preview, PreviewState::Loading { .. }) {
             self.preview = PreviewState::Idle;
+        }
+    }
+
+    fn clear_preview(&mut self) {
+        self.active_preview_request = None;
+        self.preview = PreviewState::Idle;
+    }
+
+    fn display_str(&self, idx: usize) -> &str {
+        self.display_overrides
+            .get(&idx)
+            .map(String::as_str)
+            .unwrap_or_else(|| self.sort_spans[idx].key(&self.sort_buf))
+    }
+
+    fn register_entry_ambiguity(&mut self, idx: usize) {
+        if self.sort_spans[idx].is_plain_skeleton() {
+            if !self.mapped_skeletons.is_empty()
+                && let Some(twins) = self
+                    .mapped_skeletons
+                    .get(self.entries[idx].entry.name.as_bytes())
+            {
+                self.sort_spans[idx].mark_ambiguous();
+                for &twin_idx in twins {
+                    self.sort_spans[twin_idx].mark_ambiguous();
+                }
+            }
+            return;
+        }
+
+        let skel_bytes = RawName::visual_skeleton_from_display(self.display_str(idx)).into_bytes();
+        if let Ok(skel_name) = RawName::from_bytes(skel_bytes.clone())
+            && let Some(&plain_idx) = self.name_to_entry.get(&skel_name)
+            && plain_idx != idx
+            && self.sort_spans[plain_idx].is_plain_skeleton()
+        {
+            self.sort_spans[plain_idx].mark_ambiguous();
+            self.sort_spans[idx].mark_ambiguous();
+        }
+
+        let bucket = self.mapped_skeletons.entry(skel_bytes).or_default();
+        bucket.push(idx);
+        if bucket.len() == 2 {
+            let first = bucket[0];
+            self.sort_spans[first].mark_ambiguous();
+            self.sort_spans[idx].mark_ambiguous();
+        } else if bucket.len() > 2 {
+            self.sort_spans[idx].mark_ambiguous();
         }
     }
 
@@ -1301,7 +1551,11 @@ impl FilePane {
         self.received_pages = 0;
         self.next_cursor = None;
         self.entries.clear();
+        self.sort_buf.clear();
+        self.sort_spans.clear();
+        self.display_overrides.clear();
         self.name_to_entry.clear();
+        self.mapped_skeletons.clear();
         self.sorted_indices.clear();
         self.visible_indices.clear();
         if !preserve_selection {
@@ -1350,6 +1604,9 @@ impl FilePane {
         if !matches!(self.status, DirStatus::Ready | DirStatus::Empty) {
             return;
         }
+        if !self.cache.can_fit(self.entries.len()) {
+            return;
+        }
         let Some(loc) = &self.location else {
             return;
         };
@@ -1359,7 +1616,13 @@ impl FilePane {
             root: loc.root.id.clone(),
             path: loc.path.clone(),
         };
-        self.cache.insert(key, self.entries.clone());
+        self.cache.insert(
+            key,
+            self.entries.clone(),
+            self.sort_buf.clone(),
+            self.sort_spans.clone(),
+            self.display_overrides.clone(),
+        );
     }
 
     fn visible_position(&self, name: &RawName) -> Option<usize> {
@@ -1369,14 +1632,76 @@ impl FilePane {
             .position(|&idx| idx == target_idx)
     }
 
+    /// Merges newly appended entries `start_idx..self.entries.len()` into `sorted_indices`
+    /// and `visible_indices` without re-sorting previously sorted pages.
+    fn merge_new_entries(&mut self, start_idx: usize) {
+        let end_idx = self.entries.len();
+        if start_idx >= end_idx {
+            return;
+        }
+        let sort = self.sort;
+        let show_hidden = self.show_hidden;
+        let filter = self.filter_folded.as_str();
+        let has_filter = !filter.is_empty();
+        let entries = &self.entries;
+        let spans = &self.sort_spans;
+        let buf = self.sort_buf.as_str();
+
+        let mut batch: Vec<usize> = (start_idx..end_idx).collect();
+        batch.sort_unstable_by(|&a, &b| compare_index(a, b, entries, spans, buf, sort));
+
+        let batch_visible: Vec<usize> = batch
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                let span = spans[idx];
+                (show_hidden || !span.is_hidden())
+                    && (!has_filter || span.key(buf).contains(filter))
+            })
+            .collect();
+
+        if self.sorted_indices.is_empty() {
+            self.sorted_indices = batch;
+            self.visible_indices = batch_visible;
+            return;
+        }
+
+        let last_old = *self.sorted_indices.last().unwrap();
+        let first_new = batch[0];
+        if compare_index(last_old, first_new, entries, spans, buf, sort) != Ordering::Greater {
+            self.sorted_indices.extend_from_slice(&batch);
+            self.visible_indices.extend_from_slice(&batch_visible);
+            return;
+        }
+
+        self.sorted_indices =
+            merge_sorted_indices(&self.sorted_indices, &batch, entries, spans, buf, sort);
+        if !batch_visible.is_empty() {
+            if self.visible_indices.is_empty() {
+                self.visible_indices = batch_visible;
+            } else {
+                self.visible_indices = merge_sorted_indices(
+                    &self.visible_indices,
+                    &batch_visible,
+                    entries,
+                    spans,
+                    buf,
+                    sort,
+                );
+            }
+        }
+    }
+
     fn rebuild_sorted_and_visible(&mut self) {
         let len = self.entries.len();
         self.sorted_indices.clear();
         self.sorted_indices.extend(0..len);
         let entries = &self.entries;
+        let spans = &self.sort_spans;
+        let buf = self.sort_buf.as_str();
         let sort = self.sort;
         self.sorted_indices
-            .sort_unstable_by(|&a, &b| compare_stored(&entries[a], &entries[b], sort));
+            .sort_unstable_by(|&a, &b| compare_index(a, b, entries, spans, buf, sort));
         self.rebuild_visible_from_sorted();
     }
 
@@ -1385,15 +1710,33 @@ impl FilePane {
         let show_hidden = self.show_hidden;
         let filter = self.filter_folded.as_str();
         let has_filter = !filter.is_empty();
-        for &idx in &self.sorted_indices {
-            let stored = &self.entries[idx];
-            if !show_hidden && stored.is_hidden {
-                continue;
+        if !has_filter && show_hidden {
+            self.visible_indices.extend_from_slice(&self.sorted_indices);
+            return;
+        }
+        let spans = &self.sort_spans;
+        let buf = self.sort_buf.as_str();
+        if !has_filter {
+            for &idx in &self.sorted_indices {
+                if !spans[idx].is_hidden() {
+                    self.visible_indices.push(idx);
+                }
             }
-            if has_filter && !stored.sort_name.contains(filter) {
-                continue;
+            return;
+        }
+        if show_hidden {
+            for &idx in &self.sorted_indices {
+                if spans[idx].key(buf).contains(filter) {
+                    self.visible_indices.push(idx);
+                }
             }
-            self.visible_indices.push(idx);
+        } else {
+            for &idx in &self.sorted_indices {
+                let span = spans[idx];
+                if !span.is_hidden() && span.key(buf).contains(filter) {
+                    self.visible_indices.push(idx);
+                }
+            }
         }
     }
 
@@ -1405,10 +1748,14 @@ impl FilePane {
         {
             self.anchor = None;
         }
-        if let Some(pending) = self.pending_cursor_restore.as_ref()
-            && self.name_to_entry.contains_key(pending)
-        {
-            self.cursor = self.pending_cursor_restore.take();
+        if let Some(pending) = self.pending_cursor_restore.take() {
+            if self.name_to_entry.contains_key(&pending) {
+                self.cursor = Some(pending);
+            } else if let Some(cur) = &self.cursor
+                && !self.name_to_entry.contains_key(cur)
+            {
+                self.cursor = None;
+            }
         } else if let Some(cur) = &self.cursor
             && !self.name_to_entry.contains_key(cur)
         {
@@ -1587,7 +1934,16 @@ impl fmt::Debug for DualPaneManager {
     }
 }
 
-fn compare_stored(a: &StoredEntry, b: &StoredEntry, spec: SortSpec) -> Ordering {
+fn compare_index(
+    a_idx: usize,
+    b_idx: usize,
+    entries: &[StoredEntry],
+    spans: &[SortKeySpan],
+    sort_buf: &str,
+    spec: SortSpec,
+) -> Ordering {
+    let a = &entries[a_idx];
+    let b = &entries[b_idx];
     if spec.dirs_first {
         let dir_ord = b.entry.kind.is_dir().cmp(&a.entry.kind.is_dir());
         if dir_ord != Ordering::Equal {
@@ -1596,7 +1952,10 @@ fn compare_stored(a: &StoredEntry, b: &StoredEntry, spec: SortSpec) -> Ordering 
     }
 
     let primary = match spec.field {
-        SortField::Name => apply_order(a.sort_name.cmp(&b.sort_name), spec.order),
+        SortField::Name => apply_order(
+            spans[a_idx].key(sort_buf).cmp(spans[b_idx].key(sort_buf)),
+            spec.order,
+        ),
         SortField::Size => compare_optional(a.entry.size, b.entry.size, spec.order),
         SortField::Modified => {
             let ta = a
@@ -1615,9 +1974,47 @@ fn compare_stored(a: &StoredEntry, b: &StoredEntry, spec: SortSpec) -> Ordering 
     }
 
     // Total deterministic tie-breakers.
-    a.sort_name
-        .cmp(&b.sort_name)
+    spans[a_idx]
+        .key(sort_buf)
+        .cmp(spans[b_idx].key(sort_buf))
         .then_with(|| a.entry.name.as_bytes().cmp(b.entry.name.as_bytes()))
+}
+
+fn merge_sorted_indices(
+    old: &[usize],
+    batch: &[usize],
+    entries: &[StoredEntry],
+    spans: &[SortKeySpan],
+    sort_buf: &str,
+    sort: SortSpec,
+) -> Vec<usize> {
+    let mut out = Vec::with_capacity(old.len() + batch.len());
+    let mut pos = 0usize;
+    for &b in batch {
+        if pos >= old.len() {
+            out.push(b);
+            continue;
+        }
+        let mut lo = pos;
+        let mut step = 1usize;
+        let mut hi = lo;
+        while hi < old.len()
+            && compare_index(old[hi], b, entries, spans, sort_buf, sort) != Ordering::Greater
+        {
+            lo = hi + 1;
+            hi = lo.saturating_add(step).min(old.len());
+            step = step.saturating_mul(2);
+        }
+        let rel = old[lo..hi].partition_point(|&o| {
+            compare_index(o, b, entries, spans, sort_buf, sort) != Ordering::Greater
+        });
+        let split = lo + rel;
+        out.extend_from_slice(&old[pos..split]);
+        out.push(b);
+        pos = split;
+    }
+    out.extend_from_slice(&old[pos..]);
+    out
 }
 
 /// Known values (`Some`) always sort ahead of unknown (`None`) so `Some(0)` is

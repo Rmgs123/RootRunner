@@ -10,7 +10,8 @@ const LIST := [["wave", "Помахать"], ["nod", "Кивнуть"], ["shake"
 const TIME := {"wave": 2.4, "nod": 1.3, "shake": 1.5, "clap": 2.4, "cheer": 1.9, "think": 0.0, "hips": 0.0, "stretch": 3.4, "bow": 2.0, "look": 4.2, "tablet": 0.0}
 ## Можно на ходу и сидя: занимает только верх тела.
 const LIGHT := ["wave", "nod", "shake", "clap", "think", "tablet"]
-const FACE := {"wave": "smile", "clap": "joy", "cheer": "joy", "stretch": "blink", "bow": "smile", "nod": "smile"}
+## Выражение лица к жесту, см. faces.gd. Выбранная пользователем эмоция важнее.
+const FACE := {"wave": "smile", "clap": "joy", "cheer": "laugh", "stretch": "shut", "bow": "smile", "nod": "smile"}
 
 
 ## m — motion.gd: замеры, поза груди и головы. Возвращает {"left": рука, "right": рука, "head": Vector3(поворот, наклон, крен), "chest": Vector3, "drop": опускание таза}.

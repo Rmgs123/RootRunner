@@ -8,6 +8,8 @@ signal profiles_changed
 signal host_key(data: Dictionary)
 ## Ход входа: {id, serial, event, …}.
 signal link_event(data: Dictionary)
+## Ещё один узел пути принял вход: {id, serial, passed, total}.
+signal node_passed(data: Dictionary)
 ## Открытое соединение оборвалось.
 signal lost(id: String)
 signal terminal_changed(term: String)
@@ -16,6 +18,7 @@ signal terminal_ended(term: String, reason: String)
 signal install_changed(data: Dictionary)
 ## Агент сообщил новые сведения о машине или проектах.
 signal world_changed(id: String)
+signal racks_changed(id: String)
 ## Итог правки проекта: {id, name, error}.
 signal project_changed(data: Dictionary)
 signal files_changed(data: Dictionary)
@@ -59,6 +62,8 @@ func tick() -> void:
 				host_key.emit(event)
 			"link":
 				link_event.emit(event)
+			"node":
+				node_passed.emit(event)
 			"lost":
 				lost.emit(event.id)
 			"terminal":
@@ -69,6 +74,8 @@ func tick() -> void:
 				install_changed.emit(event)
 			"world":
 				world_changed.emit(event.id)
+			"racks":
+				racks_changed.emit(event.id)
 			"project":
 				project_changed.emit(event)
 			"files":

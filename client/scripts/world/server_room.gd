@@ -61,6 +61,14 @@ func _ready() -> void:
 	_finish()
 	if feeds:
 		_projects()
+		for id: String in racks:
+			if spawns.has("rack:" + id):
+				continue
+			var rack: Rack = racks[id]
+			rack.observe(feeds.racks)
+			spots.append({"id": "rack:" + id, "kind": "racks", "code": str(rack.name),
+				"point": rack.position - rack.basis.z * 0.62 + Vector3(0, 1.1, 0), "reach": 1.15,
+				"title": "Стойка " + str(rack.name), "note": "Службы systemd" if str(rack.name).begins_with("A") else "Контейнеры Docker"})
 		_screens_on({"hall-desk": ["shell", ""]})
 
 

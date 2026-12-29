@@ -844,6 +844,20 @@ impl TransferQueue {
             ));
         }
 
+        if adopt_updated_source {
+            let updated = self.jobs[idx].observed_updated_source.as_ref().ok_or(
+                FilesError::InvalidJobState("no updated source version recorded for job"),
+            )?;
+            let mut sum = updated.size;
+            for (i, other) in self.jobs.iter().enumerate() {
+                if i != idx && !matches!(other.status, JobStatus::Skipped | JobStatus::Cancelled) {
+                    sum = sum
+                        .checked_add(other.total_bytes)
+                        .ok_or(FilesError::SizeOverflow)?;
+                }
+            }
+        }
+
         self.discard_undispatched_for_job(job_id);
         if (self.jobs[idx].temp_created || self.jobs[idx].temp_requested) && self.dest_connected {
             let cleanup_op = self.alloc_op();
@@ -908,7 +922,9 @@ impl TransferQueue {
         }
         match choice {
             InterruptedDestChoice::Skip => {
-                if self.jobs[idx].temp_created && self.dest_connected {
+                if (self.jobs[idx].temp_created || self.jobs[idx].temp_requested)
+                    && self.dest_connected
+                {
                     let cleanup_op = self.alloc_op();
                     self.commands.push_back(AdapterCommand::CleanupTemp {
                         op: cleanup_op,
@@ -922,6 +938,7 @@ impl TransferQueue {
                 let job = &mut self.jobs[idx];
                 job.active_op = None;
                 job.temp_created = false;
+                job.temp_requested = false;
                 job.status = JobStatus::Skipped;
                 Ok(())
             }
@@ -933,6 +950,16 @@ impl TransferQueue {
                     && new_final == self.jobs[idx].source_path
                 {
                     return Err(FilesError::OverwriteForbiddenSameSourceAndDest);
+                }
+                let collides_with_sibling = self.jobs.iter().enumerate().any(|(i, other)| {
+                    i != idx
+                        && !matches!(other.status, JobStatus::Skipped | JobStatus::Cancelled)
+                        && other.final_path == new_final
+                });
+                if collides_with_sibling {
+                    return Err(FilesError::InvalidConflictResolution(
+                        "target name collides with another job in this transfer queue",
+                    ));
                 }
                 let job = &mut self.jobs[idx];
                 job.target_name = new_name;
@@ -1151,6 +1178,8 @@ impl TransferQueue {
                             available_actions: vec![PostInterruptAction::ReconcileDestination],
                         };
                     } else {
+                        job.source_rechecked = false;
+                        job.integrity_confirmed = false;
                         job.status = JobStatus::Interrupted {
                             reason: InterruptReason::DestinationDisconnected,
                             needs_decision: false,
@@ -1266,6 +1295,8 @@ impl TransferQueue {
                         };
                     } else {
                         job.commit_dispatched = false;
+                        job.source_rechecked = false;
+                        job.integrity_confirmed = false;
                         job.status = JobStatus::Interrupted {
                             reason: InterruptReason::DestinationDisconnected,
                             needs_decision: false,
@@ -1539,6 +1570,23 @@ impl TransferQueue {
         }
         if offset != current {
             self.jobs[idx].active_op = None;
+            self.jobs[idx].last_completed_op = Some(op);
+            self.jobs[idx].status = JobStatus::Interrupted {
+                reason: InterruptReason::IoError,
+                needs_decision: true,
+                available_actions: vec![
+                    PostInterruptAction::VerifyAndResume,
+                    PostInterruptAction::RestartFromScratch,
+                    PostInterruptAction::Cancel,
+                ],
+            };
+            return EventOutcome::Applied;
+        }
+        // Premature EOF / zero-progress short read (e.g. source shrank mid-transfer):
+        // stop immediately instead of re-requesting the same offset in a loop.
+        if bytes_written == 0 && current < self.jobs[idx].total_bytes {
+            self.jobs[idx].active_op = None;
+            self.jobs[idx].last_completed_op = Some(op);
             self.jobs[idx].status = JobStatus::Interrupted {
                 reason: InterruptReason::IoError,
                 needs_decision: true,
@@ -1880,14 +1928,20 @@ impl TransferQueue {
     ) -> EventOutcome {
         self.jobs[idx].last_completed_op = Some(op);
         let was_committing = matches!(self.jobs[idx].status, JobStatus::Committing);
+        let was_reconciling = matches!(self.jobs[idx].status, JobStatus::Reconciling);
         let was_dispatched = self.jobs[idx].commit_dispatched;
+        let commit_outcome_unknown = (was_committing && was_dispatched) || was_reconciling;
         self.jobs[idx].active_op = None;
         self.jobs[idx].commit_dispatched = false;
 
         match reason {
             AdapterFailureKind::Disconnected => {
-                if side == TransferSide::Destination && was_committing && was_dispatched {
-                    self.dest_connected = false;
+                if commit_outcome_unknown {
+                    if side == TransferSide::Destination || was_reconciling || was_committing {
+                        self.dest_connected = false;
+                    } else {
+                        self.source_connected = false;
+                    }
                     self.jobs[idx].status = JobStatus::Uncertain {
                         reason: UncertainReason::CommitConfirmationLost,
                         available_actions: vec![PostInterruptAction::ReconcileDestination],
@@ -1897,6 +1951,10 @@ impl TransferQueue {
                         self.source_connected = false;
                     } else {
                         self.dest_connected = false;
+                    }
+                    if was_committing {
+                        self.jobs[idx].source_rechecked = false;
+                        self.jobs[idx].integrity_confirmed = false;
                     }
                     self.jobs[idx].status = JobStatus::Interrupted {
                         reason: if side == TransferSide::Source {
@@ -1940,9 +1998,16 @@ impl TransferQueue {
                 };
             }
             AdapterFailureKind::PermissionDenied => {
-                self.jobs[idx].status = JobStatus::Failed {
-                    reason: TransferFailureReason::PermissionDenied,
-                };
+                if was_reconciling {
+                    self.jobs[idx].status = JobStatus::Uncertain {
+                        reason: UncertainReason::CommitConfirmationLost,
+                        available_actions: vec![PostInterruptAction::ReconcileDestination],
+                    };
+                } else {
+                    self.jobs[idx].status = JobStatus::Failed {
+                        reason: TransferFailureReason::PermissionDenied,
+                    };
+                }
             }
             AdapterFailureKind::SourceMissing => {
                 self.jobs[idx].status = JobStatus::Failed {
@@ -1955,15 +2020,26 @@ impl TransferQueue {
                 };
             }
             AdapterFailureKind::IoError => {
-                self.jobs[idx].status = JobStatus::Interrupted {
-                    reason: InterruptReason::IoError,
-                    needs_decision: true,
-                    available_actions: vec![
-                        PostInterruptAction::VerifyAndResume,
-                        PostInterruptAction::RestartFromScratch,
-                        PostInterruptAction::Cancel,
-                    ],
-                };
+                if commit_outcome_unknown {
+                    self.jobs[idx].status = JobStatus::Uncertain {
+                        reason: UncertainReason::CommitConfirmationLost,
+                        available_actions: vec![PostInterruptAction::ReconcileDestination],
+                    };
+                } else {
+                    if was_committing {
+                        self.jobs[idx].source_rechecked = false;
+                        self.jobs[idx].integrity_confirmed = false;
+                    }
+                    self.jobs[idx].status = JobStatus::Interrupted {
+                        reason: InterruptReason::IoError,
+                        needs_decision: true,
+                        available_actions: vec![
+                            PostInterruptAction::VerifyAndResume,
+                            PostInterruptAction::RestartFromScratch,
+                            PostInterruptAction::Cancel,
+                        ],
+                    };
+                }
             }
         }
         EventOutcome::Applied

@@ -22,8 +22,10 @@ const RUNNING := "running"
 const STOPPED := "stopped"
 const UNKNOWN := "unknown"
 
-const TEXT := {RUNNING: "РАБОТАЕТ", STOPPED: "ОСТАНОВЛЕНА", UNKNOWN: "НЕТ ДАННЫХ"}
-const TONE := {RUNNING: Color(0.35, 1.0, 0.66), STOPPED: Color(1.0, 0.66, 0.28), UNKNOWN: Color(0.74, 0.80, 0.92)}
+const TEXT := {RUNNING: "РАБОТАЕТ", STOPPED: "ОСТАНОВЛЕНО", UNKNOWN: "НЕТ ДАННЫХ",
+	"failed": "СБОЙ", "restarting": "ПЕРЕЗАПУСК", "changing": "ПЕРЕХОД", "completed": "ЗАВЕРШЕНО"}
+const TONE := {RUNNING: Color(0.35, 1.0, 0.66), STOPPED: Color(1.0, 0.66, 0.28), UNKNOWN: Color(0.74, 0.80, 0.92),
+	"failed": Color(1.0, 0.32, 0.30), "restarting": Color(1.0, 0.79, 0.30), "changing": Color(0.38, 0.82, 1.0), "completed": Color(0.58, 0.90, 0.86)}
 
 const LAYOUT := {
 	"compute": ["power", "compute", "compute", "compute", "compute", "blank", "compute", "compute", "server", "server", "server", "blank", "patch", "manager", "switch", "server", "server", "server", "blank", "server"],
@@ -45,6 +47,8 @@ var _near: MeshInstance3D
 var _far: MeshInstance3D
 var _status: MeshInstance3D
 var _state_label: Label3D
+var _resource: Label3D
+var _monitor: RefCounted
 
 
 func setup(id: String, code: String, kind: String, accent: Color, seed_value: int) -> void:
@@ -68,6 +72,9 @@ func setup(id: String, code: String, kind: String, accent: Color, seed_value: in
 	title.position.x = 0.222
 	_state_label = _label("", 36, Color.WHITE, 6.5)
 	_state_label.position.x = 0.050
+	_resource = _label("", 34, Color.WHITE, 5.0)
+	_resource.position = Vector3(0.22, 1.950, -DEPTH * 0.5 - 0.005)
+	_resource.outline_size = 9
 	add_to_group(Graphics.GROUP)
 	apply_graphics(Graphics.current)
 	set_state(UNKNOWN)
@@ -79,10 +86,27 @@ func set_state(value: String, is_stale := false) -> void:
 	for node: MeshInstance3D in [_near, _far]:
 		node.set_instance_shader_parameter("power", 1.0 if state == RUNNING else 0.0)
 		node.set_instance_shader_parameter("fresh", 0.25 if stale else 1.0)
-	_status.set_instance_shader_parameter("state", [RUNNING, STOPPED, UNKNOWN].find(state))
+	_status.set_instance_shader_parameter("state", TEXT.keys().find(state))
 	_status.set_instance_shader_parameter("stale", 1.0 if stale else 0.0)
-	_state_label.text = ("УСТАРЕЛО · " if stale else "") + TEXT[state]
+	Fit.line(_state_label, ("УСТАРЕЛО · " if stale else "") + TEXT[state], 0.28)
 	_state_label.modulate = TONE[state].darkened(0.45) if stale else TONE[state]
+
+
+func observe(monitor: RefCounted) -> void:
+	_monitor = monitor
+	_update()
+	monitor.changed.connect(_update)
+
+
+func _update() -> void:
+	var group: Dictionary = _monitor.source(str(name))
+	var item: Dictionary = group.rows.get(group.slots.get(str(name), ""), {})
+	var old: bool = group.status != "ok" and not item.is_empty()
+	set_state(item.get("state", UNKNOWN), old)
+	var label: String = item.get("name", "systemd" if group.prefix == "A" else "Docker")
+	if _resource.get_meta("full", "") != label:
+		_resource.set_meta("full", label)
+		Fit.line(_resource, label, 0.44)
 
 
 ## Граница общая и без запаса: иначе в полосе запаса могут скрыться оба вида.

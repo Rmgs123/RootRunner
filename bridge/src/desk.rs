@@ -2,7 +2,7 @@
 //! чтение и запись — в rootrunner-core. Здесь их связывают с соединениями и готовят ответы для клиента.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     sync::{Arc, Weak},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -10,12 +10,14 @@ use std::{
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use rootrunner_core::files::{Courier, Fault, Store};
 use rootrunner_files::{
-    ApplyPageOutcome, AttemptId, BackOutcome, CarrierId, CarrierLimits, CarrierSource, DirStatus,
-    DualPaneManager, EndpointLabels, EntryKind, InterruptReason, InterruptedDestChoice, JobStatus,
-    PageRequest, PaneLimits, PaneSide, PlanConflict, PostInterruptAction, PreviewContent,
-    PreviewErrorKind, PreviewState, ProfileId, ProjectId, ProjectRoot, RawName, RelPath, RootId,
-    SortField, SortOrder, SortSpec, SpaceStatus, TransferFailureReason, TransferId, TransferJob,
-    TransferLimits, TransferPlan, TransferQueue, UncertainReason, VirtualCarrier,
+    ApplyPageOutcome, AttemptId, BackOutcome, CarrierId, CarrierLimits, CarrierSource,
+    ConflictResolution, DirStatus, DualPaneManager, EndpointLabels, EntryKind, FilesError,
+    InterruptReason, InterruptedDestChoice, JobStatus, PageRequest, PaneLimits, PaneSide,
+    PlanConflict, PostInterruptAction, PreviewContent, PreviewErrorKind, PreviewPayload,
+    PreviewResponse, PreviewState, ProfileId, ProjectId, ProjectRoot, RawName, RelPath, RootId,
+    SortField, SortOrder, SortSpec, SpaceStatus, StaleDecisionReason, TransferFailureReason,
+    TransferId, TransferJob, TransferLimits, TransferPlan, TransferQueue, UncertainReason,
+    VirtualCarrier, mark_visually_ambiguous,
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -30,25 +32,61 @@ const SIDES: [PaneSide; 2] = [PaneSide::Left, PaneSide::Right];
 /// Столько файлов с вопросами показывает одно копирование.
 const SHOWN: usize = 50;
 const NO_LINK: &str = "Нет соединения с этим сервером";
+const LOCAL_HOST: &str = "Этот компьютер";
+const LOCAL_USER: &str = "локально";
+const LINUX_NAME_MAX: usize = 255;
 
 type Trouble = &'static str;
+
+#[derive(Clone)]
+struct EndpointInfo {
+    address: String,
+    user: String,
+    host: String,
+}
+
+#[derive(Clone)]
+struct EndpointView {
+    address: String,
+    user: String,
+    host: String,
+    path: String,
+}
+
+impl EndpointView {
+    fn to_json(&self) -> Value {
+        json!({
+            "address": self.address,
+            "user": self.user,
+            "host": self.host,
+            "path": self.path,
+        })
+    }
+}
 
 pub struct Desk {
     panes: DualPaneManager,
     /// Номер последней просьбы открыть место. Опоздавший ответ прежней просьбы не нужен.
     asked: [u64; 2],
     /// Куда панель переходит прямо сейчас: машина, её подпись и путь.
-    opening: [Option<(u64, String, String)>; 2],
+    opening: [Option<(u64, EndpointInfo, String)>; 2],
     trouble: [Option<Trouble>; 2],
+    preview_error: [Option<Trouble>; 2],
     carrier: VirtualCarrier,
+    carrier_gen: u64,
     plan: Option<Plan>,
     copies: Vec<Copy>,
     last: u64,
+    #[cfg(test)]
+    recheck_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 struct Plan {
     side: usize,
     number: u64,
+    carrier_gen: u64,
+    from: Option<EndpointView>,
+    to: Option<EndpointView>,
     state: Planned,
 }
 
@@ -57,11 +95,24 @@ enum Planned {
     Refused(Trouble),
     Ready {
         plan: Box<TransferPlan>,
-        /// Имена, занятые до решений: после решения план сам считает их свободными.
+        /// Имена, занятые до решений или ставшие спорными при перепроверке.
         taken: Vec<bool>,
+        /// Номер последнего files_open в панели назначения на момент построения плана.
+        dest_asked: u64,
+        /// Пояснение, если проверка перед запуском вернула пользователя к выбору.
+        notice: Option<String>,
         source: Store,
         dest: Store,
     },
+    Checking {
+        check_number: u64,
+        plan: Box<TransferPlan>,
+        taken: Vec<bool>,
+        dest_asked: u64,
+        source: Store,
+        dest: Store,
+    },
+    Started(u64),
 }
 
 struct Copy {
@@ -88,11 +139,15 @@ impl Desk {
             asked: [0; 2],
             opening: [None, None],
             trouble: [None; 2],
+            preview_error: [None; 2],
             carrier: VirtualCarrier::new(CarrierId(1), CarrierLimits::default())
                 .expect("границы флешки постоянны"),
+            carrier_gen: 0,
             plan: None,
             copies: Vec::new(),
             last: 0,
+            #[cfg(test)]
+            recheck_gate: None,
         }
     }
 
@@ -105,9 +160,33 @@ impl Desk {
         self.last
     }
 
-    /// Соединения больше нет. Списки остаются, копирование останавливается и сохраняет готовую часть.
+    /// Соединения больше нет. Списки остаются, план с этим соединением отклоняется,
+    /// копирование останавливается и сохраняет готовую часть.
     pub fn lose(&mut self, attempt: AttemptId) {
         self.panes.on_attempt_lost(attempt);
+        for (side, pane_side) in SIDES.iter().enumerate() {
+            if self
+                .panes
+                .pane(*pane_side)
+                .location()
+                .is_some_and(|at| at.attempt == attempt)
+            {
+                self.preview_error[side] = None;
+            }
+        }
+        if let Some(plan) = &mut self.plan {
+            let affected = match &plan.state {
+                Planned::Ready { plan, .. } | Planned::Checking { plan, .. } => {
+                    plan.source().attempt == attempt || plan.dest().attempt == attempt
+                }
+                _ => false,
+            };
+            if affected {
+                plan.state = Planned::Refused(
+                    "Связь с сервером прервалась — закройте план и повторите после переподключения",
+                );
+            }
+        }
         for copy in &mut self.copies {
             copy.queue.on_attempt_lost(attempt);
         }
@@ -130,13 +209,64 @@ impl Desk {
         let (profile, _, root, dir) = self.copies[copy].queue.dest_endpoint();
         (0..2)
             .filter(|side| {
-                let pane = self.panes.pane(SIDES[*side]);
-                !matches!(pane.status(), DirStatus::Stale { .. })
-                    && pane.location().is_some_and(|at| {
-                        at.profile == profile && at.root.id == *root && at.path == *dir
-                    })
+                self.opening[*side].is_none() && {
+                    let pane = self.panes.pane(SIDES[*side]);
+                    !matches!(pane.status(), DirStatus::Stale { .. })
+                        && pane.location().is_some_and(|at| {
+                            at.profile == profile && at.root.id == *root && at.path == *dir
+                        })
+                }
             })
             .collect()
+    }
+
+    /// Проверяет, что панель назначения всё ещё открыта на том же профиле, попытке и каталоге.
+    fn verify_dest_pane_matches(
+        &self,
+        side: usize,
+        dest_attempt: AttemptId,
+        dest_root: &RootId,
+        dest_dir: &RelPath,
+        expected_asked: u64,
+    ) -> Result<(), Trouble> {
+        if self.opening[side].is_some() || self.asked[side] != expected_asked {
+            return Err("В панели назначения выбрано другое место — откройте план заново");
+        }
+        if self.trouble[side].is_some() {
+            return Err("Панель назначения в состоянии ошибки — откройте план заново");
+        }
+        let pane = self.panes.pane(SIDES[side]);
+        if matches!(pane.status(), DirStatus::Stale { .. }) {
+            return Err("Связь с назначением прервалась — переподключитесь и откройте план заново");
+        }
+        let Some(loc) = pane.location() else {
+            return Err("В панели назначения больше не открыта папка — откройте план заново");
+        };
+        if loc.profile != dest_attempt.profile() {
+            return Err(
+                "В панели назначения выбран другой сервер или компьютер — откройте план заново",
+            );
+        }
+        if loc.attempt != dest_attempt {
+            return Err("Соединение с назначением обновилось — откройте план заново");
+        }
+        if loc.root.id != *dest_root || loc.path != *dest_dir {
+            return Err("В панели назначения открыта другая папка — откройте план заново");
+        }
+        Ok(())
+    }
+
+    fn dest_pane_has(&self, side: usize, plan: &TransferPlan, cand: &RawName) -> bool {
+        if self.opening[side].is_some() {
+            return false;
+        }
+        let pane = self.panes.pane(SIDES[side]);
+        pane.location().is_some_and(|loc| {
+            loc.profile == plan.dest().profile
+                && loc.attempt == plan.dest().attempt
+                && loc.root.id == plan.dest().root
+                && loc.path == plan.dest().dir
+        }) && pane.entry_by_name(cand).is_some()
     }
 }
 
@@ -189,6 +319,16 @@ fn explain(fault: Fault) -> Trouble {
     }
 }
 
+fn preview_request_error(err: &FilesError) -> Trouble {
+    match err {
+        FilesError::SymlinkDisplayOnly => "символьные ссылки не открываются для просмотра",
+        FilesError::UnsupportedEntryKind => "это не обычный файл",
+        FilesError::EntryNotFound => "файл не найден в текущем списке",
+        FilesError::PaneNotBound => "папка не открыта",
+        _ => "не удалось открыть предпросмотр",
+    }
+}
+
 fn hex(name: &RawName) -> String {
     name.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -203,6 +343,113 @@ fn unhex(key: &str) -> Option<RawName> {
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
         .collect::<Option<Vec<_>>>()?;
     RawName::from_bytes(bytes).ok()
+}
+
+/// Проверка, допустимо ли имя компонента на целевой системе (Windows или Linux).
+fn valid_on_dest(dest_profile: u64, name: &RawName) -> Result<(), Trouble> {
+    if dest_profile == HERE && cfg!(windows) {
+        let Ok(text) = std::str::from_utf8(name.as_bytes()) else {
+            return Err("На Windows имя файла должно быть в UTF-8");
+        };
+        if text.chars().any(|c| c < ' ' || "<>:\"/\\|?*".contains(c)) {
+            return Err("На Windows запрещены символы < > : \" / \\ | ? * и управляющие знаки");
+        }
+        if text.ends_with([' ', '.']) {
+            return Err("На Windows имя файла не может заканчиваться пробелом или точкой");
+        }
+        if text.encode_utf16().count() > 255 {
+            return Err("Имя файла слишком длинное (максимум 255 символов)");
+        }
+        let stem = text
+            .split('.')
+            .next()
+            .unwrap_or(text)
+            .trim_end()
+            .to_uppercase();
+        let numbered = |prefix: &str| {
+            stem.strip_prefix(prefix).is_some_and(|rest| {
+                let mut rest = rest.chars();
+                matches!(rest.next(), Some('0'..='9' | '¹' | '²' | '³')) && rest.next().is_none()
+            })
+        };
+        if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+            || numbered("COM")
+            || numbered("LPT")
+        {
+            return Err("Это системное имя зарезервировано Windows");
+        }
+        Ok(())
+    } else {
+        if name.byte_len() > LINUX_NAME_MAX {
+            return Err("Имя файла слишком длинное для Linux (максимум 255 байт)");
+        }
+        Ok(())
+    }
+}
+
+/// Валидация введённого человеком нового имени для копии.
+fn validate_manual_name(dest_profile: u64, input: &str) -> Result<RawName, Trouble> {
+    if input.is_empty() {
+        return Err("Введите имя файла");
+    }
+    if input == "." || input == ".." {
+        return Err("Имена «.» и «..» нельзя использовать");
+    }
+    if input.contains('\0') || input.contains('/') {
+        return Err("Укажите только одно имя файла, без разделителя «/»");
+    }
+    if dest_profile == HERE && cfg!(windows) && input.contains('\\') {
+        return Err("Укажите только одно имя файла, без разделителя «\\»");
+    }
+    if input.chars().any(char::is_control) {
+        return Err("Имя файла не должно содержать управляющие символы и переносы строк");
+    }
+    let name = RawName::from_str_checked(input).map_err(|_| "Недопустимое имя файла")?;
+    valid_on_dest(dest_profile, &name)?;
+    Ok(name)
+}
+
+/// Базовое имя для автоподбора свободного имени; при переносе на Windows заменяет недопустимые знаки.
+fn auto_rename_base(dest_profile: u64, name: &RawName) -> RawName {
+    if dest_profile != HERE || !cfg!(windows) || valid_on_dest(dest_profile, name).is_ok() {
+        return name.clone();
+    }
+    let lossy = String::from_utf8_lossy(name.as_bytes());
+    let mut cleaned: String = lossy
+        .chars()
+        .map(|c| {
+            if c < ' ' || "<>:\"/\\|?*".contains(c) || c == '\u{FFFD}' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while cleaned.ends_with([' ', '.']) {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        cleaned = "file".into();
+    }
+    // Сократить по UTF-16 с запасом под « (999)».
+    let mut short = String::new();
+    let mut units = 0usize;
+    for ch in cleaned.chars() {
+        let need = ch.len_utf16();
+        if units + need > 240 {
+            break;
+        }
+        short.push(ch);
+        units += need;
+    }
+    let candidate = RawName::from_str_checked(&short)
+        .unwrap_or_else(|_| RawName::from_str_checked("file").expect("базовое имя допустимо"));
+    if valid_on_dest(dest_profile, &candidate).is_ok() {
+        candidate
+    } else {
+        RawName::from_str_checked(&format!("{short}_copy"))
+            .unwrap_or_else(|_| RawName::from_str_checked("file").expect("базовое имя допустимо"))
+    }
 }
 
 /// «отчёт.txt» → «отчёт (2).txt».
@@ -225,6 +472,139 @@ fn free_name(name: &RawName, taken: impl Fn(&RawName) -> bool) -> Option<RawName
         .find(|new| !taken(new))
 }
 
+fn is_same_file_target(plan: &TransferPlan, index: usize, target: &RawName) -> bool {
+    let same_root = plan.source().profile == plan.dest().profile
+        && plan.source().project == plan.dest().project
+        && plan.source().root == plan.dest().root;
+    if !same_root {
+        return false;
+    }
+    let Some(item) = plan.items().get(index) else {
+        return false;
+    };
+    plan.dest()
+        .dir
+        .join(target.clone())
+        .is_ok_and(|path| path == item.source_path)
+}
+
+fn sibling_uses_target(plan: &TransferPlan, index: usize, target: &RawName) -> bool {
+    plan.items()
+        .iter()
+        .any(|item| item.index != index && !item.is_skipped() && item.target_name == *target)
+}
+
+/// Короткая подсказка для пользователя, чем отличается необычное или похожее имя.
+fn name_hint(raw: &RawName, ambiguous: bool) -> String {
+    let mut parts = Vec::new();
+    if !raw.is_valid_utf8() {
+        parts.push("не UTF-8");
+    } else if let Ok(text) = std::str::from_utf8(raw.as_bytes()) {
+        if raw.has_control_chars() {
+            parts.push("скрытые/упр. знаки");
+        }
+        if text.starts_with(' ') || text.ends_with(' ') {
+            parts.push("пробел по краю");
+        }
+        if text
+            .chars()
+            .any(|c| matches!(c, '\u{0300}'..='\u{036F}' | '\u{3099}' | '\u{309A}'))
+        {
+            parts.push("комбинируемые знаки (NFD)");
+        }
+        let has_latin = text.chars().any(|c| c.is_ascii_alphabetic());
+        let has_cyr = text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+        if ambiguous {
+            if has_latin && has_cyr {
+                parts.push("латиница + кириллица");
+            } else if has_cyr {
+                parts.push("кириллица");
+            } else if has_latin {
+                parts.push("латиница/ASCII");
+            }
+        }
+    }
+    if raw.byte_len() > 128 {
+        parts.push("длинное имя");
+    }
+    parts.join(", ")
+}
+
+fn host_from_labels(labels: &EndpointLabels) -> String {
+    if labels.host_label == LOCAL_HOST {
+        return LOCAL_HOST.into();
+    }
+    if !labels.user_label.is_empty()
+        && let Some(rest) = labels
+            .host_label
+            .strip_prefix(&format!("{}@", labels.user_label))
+    {
+        return rest.to_string();
+    }
+    labels
+        .host_label
+        .split_once('@')
+        .map_or_else(|| labels.host_label.clone(), |(_, h)| h.to_string())
+}
+
+fn carrier_endpoint(carrier: &VirtualCarrier) -> Option<EndpointView> {
+    let from = carrier.source()?;
+    let parent = carrier
+        .items()
+        .first()
+        .and_then(|item| item.source_path.parent())
+        .unwrap_or_else(RelPath::root);
+    Some(EndpointView {
+        address: from.labels.host_label.clone(),
+        user: from.labels.user_label.clone(),
+        host: host_from_labels(&from.labels),
+        path: full_path(&from.labels.root_label, &parent),
+    })
+}
+
+fn plan_from_endpoint(plan: &TransferPlan) -> EndpointView {
+    let src = plan.source();
+    let parent = plan
+        .items()
+        .first()
+        .and_then(|item| item.source_path.parent())
+        .unwrap_or_else(RelPath::root);
+    EndpointView {
+        address: src.labels.host_label.clone(),
+        user: src.labels.user_label.clone(),
+        host: host_from_labels(&src.labels),
+        path: full_path(&src.labels.root_label, &parent),
+    }
+}
+
+fn plan_to_endpoint(plan: &TransferPlan) -> EndpointView {
+    let dst = plan.dest();
+    EndpointView {
+        address: dst.labels.host_label.clone(),
+        user: dst.labels.user_label.clone(),
+        host: host_from_labels(&dst.labels),
+        path: full_path(&dst.labels.root_label, &dst.dir),
+    }
+}
+
+fn pane_endpoint(desk: &Desk, side: usize) -> Option<EndpointView> {
+    if let Some((_, info, path)) = &desk.opening[side] {
+        return Some(EndpointView {
+            address: info.address.clone(),
+            user: info.user.clone(),
+            host: info.host.clone(),
+            path: path.clone(),
+        });
+    }
+    let at = desk.panes.pane(SIDES[side]).location()?;
+    Some(EndpointView {
+        address: at.labels.host_label.clone(),
+        user: at.labels.user_label.clone(),
+        host: host_from_labels(&at.labels),
+        path: full_path(&at.root.label, &at.path),
+    })
+}
+
 fn side_view(desk: &Desk, side: usize, offset: usize, limit: usize) -> Value {
     let pane = desk.panes.pane(SIDES[side]);
     let trouble = desk.trouble[side];
@@ -235,16 +615,40 @@ fn side_view(desk: &Desk, side: usize, offset: usize, limit: usize) -> Value {
         SortField::Modified => "modified",
     };
     let descending = sort.order == SortOrder::Descending;
-    if let Some((profile, address, path)) = &desk.opening[side] {
+    if let Some((profile, info, path)) = &desk.opening[side] {
         return json!({
-            "open": true, "id": place_id(*profile), "address": address, "path": path, "status": "loading", "error": "",
-            "total": 0, "chosen": 0, "filter": "", "sort": field, "descending": descending, "hidden": pane.show_hidden(),
-            "can_up": false, "cursor": 0, "rows": [],
+            "open": true,
+            "id": place_id(*profile),
+            "address": info.address,
+            "user": info.user,
+            "host": info.host,
+            "path": path,
+            "status": "loading",
+            "partial": false,
+            "received_entries": 0,
+            "error": "",
+            "total": 0,
+            "total_entries": 0,
+            "chosen": 0,
+            "filter": "",
+            "sort": field,
+            "descending": descending,
+            "hidden": pane.show_hidden(),
+            "can_up": false,
+            "can_back": false,
+            "cursor": 0,
+            "rows": [],
         });
     }
     let Some(at) = pane.location() else {
-        return json!({ "open": false, "error": trouble.unwrap_or("") });
+        return json!({
+            "open": false,
+            "status": if trouble.is_some() { "error" } else { "" },
+            "error": trouble.unwrap_or(""),
+            "rows": [],
+        });
     };
+    let partial = matches!(pane.status(), DirStatus::Partial { .. });
     let (status, error) = match pane.status() {
         _ if trouble.is_some() => ("error", trouble.unwrap_or("")),
         DirStatus::Unbound | DirStatus::Loading { .. } | DirStatus::Partial { .. } => {
@@ -266,6 +670,15 @@ fn side_view(desk: &Desk, side: usize, offset: usize, limit: usize) -> Value {
         ),
     };
     let window = pane.window(offset, limit);
+    let received_entries = match pane.status() {
+        DirStatus::Loading {
+            received_entries, ..
+        }
+        | DirStatus::Partial {
+            received_entries, ..
+        } => *received_entries,
+        _ => window.total_entries,
+    };
     let rows: Vec<_> = window
         .rows
         .iter()
@@ -279,9 +692,19 @@ fn side_view(desk: &Desk, side: usize, offset: usize, limit: usize) -> Value {
                 EntryKind::Unknown => ("other", ""),
             };
             let tag = row.disambiguation_tag.as_deref();
+            let full: String = row.raw_name.display_text_full().chars().take(512).collect();
+            let hint = name_hint(&row.raw_name, row.visually_ambiguous);
             json!({
                 "key": hex(&row.raw_name),
                 "name": tag.map_or(row.display_name.clone(), |tag| format!("{} [{tag}]", row.display_name)),
+                "display_name": row.display_name,
+                "full_name": full,
+                "visually_ambiguous": row.visually_ambiguous,
+                "tag": tag.unwrap_or(""),
+                "invalid_utf8": row.has_invalid_utf8,
+                "control_chars": row.has_control_chars,
+                "byte_len": row.raw_name.byte_len(),
+                "name_hint": hint,
                 "kind": kind,
                 "target": target,
                 "size": row.size.map_or(-1, |n| n as i64),
@@ -294,16 +717,22 @@ fn side_view(desk: &Desk, side: usize, offset: usize, limit: usize) -> Value {
         "open": true,
         "id": place_id(at.profile.0),
         "address": at.labels.host_label,
+        "user": at.labels.user_label,
+        "host": host_from_labels(&at.labels),
         "path": full_path(&at.root.label, &at.path),
         "status": status,
+        "partial": partial,
+        "received_entries": received_entries,
         "error": error,
         "total": window.total_visible,
+        "total_entries": window.total_entries,
         "chosen": pane.selected_names().len(),
         "filter": pane.filter(),
         "sort": field,
         "descending": descending,
         "hidden": pane.show_hidden(),
         "can_up": pane.can_go_up(),
+        "can_back": pane.can_go_back(),
         "cursor": pane.cursor_index().unwrap_or(0),
         "rows": rows,
     })
@@ -321,80 +750,329 @@ fn full_path(root: &str, path: &RelPath) -> String {
     format!("{root}{}", path.display_path().trim_start_matches('/'))
 }
 
-fn preview_view(state: &PreviewState) -> Value {
+fn preview_view(state: &PreviewState, request_error: Option<Trouble>) -> Value {
     match state {
-        PreviewState::Idle => json!({ "state": "" }),
+        PreviewState::Idle => match request_error {
+            Some(err) => json!({ "state": "error", "error": err }),
+            None => json!({ "state": "" }),
+        },
         PreviewState::Loading { .. } => json!({ "state": "loading" }),
-        PreviewState::Error { kind, .. } => json!({ "state": "error", "error": match kind {
-            PreviewErrorKind::PermissionDenied => "нет доступа",
-            PreviewErrorKind::NotFound => "его больше нет",
-            PreviewErrorKind::Disconnected => "нет соединения",
-            PreviewErrorKind::NotRegularFile | PreviewErrorKind::SymlinkDisplayOnly => "это не обычный файл",
-            _ => "ошибка чтения",
-        } }),
+        PreviewState::Error { kind, .. } => json!({
+            "state": "error",
+            "error": match kind {
+                PreviewErrorKind::PermissionDenied => "нет доступа",
+                PreviewErrorKind::NotFound => "его больше нет",
+                PreviewErrorKind::Disconnected => "нет соединения",
+                PreviewErrorKind::NotRegularFile | PreviewErrorKind::SymlinkDisplayOnly => "это не обычный файл",
+                _ => "ошибка чтения",
+            },
+        }),
         PreviewState::Ready(file) => match &file.content {
-            PreviewContent::Empty => json!({ "state": "ready", "text": "", "cut": false }),
-            PreviewContent::Text { text, .. } => {
-                json!({ "state": "ready", "text": text, "cut": file.truncated })
-            }
-            PreviewContent::Binary { .. } => json!({ "state": "binary" }),
+            PreviewContent::Empty => json!({
+                "state": "ready",
+                "text": "",
+                "cut": false,
+                "empty": true,
+                "size": 0,
+                "shown_bytes": 0,
+            }),
+            PreviewContent::Text { text, .. } => json!({
+                "state": "ready",
+                "text": text,
+                "cut": file.truncated,
+                "empty": false,
+                "size": file.total_size.map_or(-1, |n| n as i64),
+                "shown_bytes": file.loaded_bytes as i64,
+            }),
+            PreviewContent::Binary {
+                sample_hex,
+                sampled_bytes,
+            } => json!({
+                "state": "binary",
+                "hex": sample_hex,
+                "sampled_bytes": *sampled_bytes as i64,
+                "size": file.total_size.map_or(-1, |n| n as i64),
+                "cut": file.truncated,
+            }),
         },
     }
 }
 
-fn plan_view(plan: Option<&Plan>) -> Value {
-    let Some(Plan { side, state, .. }) = plan else {
-        return json!({ "state": "", "items": [], "ready": false, "error": "" });
-    };
-    match state {
-        Planned::Asking => {
-            json!({ "state": "asking", "side": side, "items": [], "ready": false, "error": "" })
+fn stale_reason_text(reason: StaleDecisionReason) -> &'static str {
+    match reason {
+        StaleDecisionReason::DestinationVersionChanged => {
+            "файл изменился или исчез — выберите снова"
         }
-        Planned::Refused(error) => {
-            json!({ "state": "refused", "side": side, "items": [], "ready": false, "error": error })
+        StaleDecisionReason::DestinationFileAppeared => "появился файл с этим именем",
+        StaleDecisionReason::DestinationKindChanged => "появилась папка или ссылка",
+    }
+}
+
+fn summarize_revalidation_block(plan: &TransferPlan) -> String {
+    let mut version_changed = 0usize;
+    let mut appeared = 0usize;
+    let mut kind_changed = 0usize;
+    for item in plan.items() {
+        if let ConflictResolution::StaleDecision { reason } = item.resolution {
+            match reason {
+                StaleDecisionReason::DestinationVersionChanged => version_changed += 1,
+                StaleDecisionReason::DestinationFileAppeared => appeared += 1,
+                StaleDecisionReason::DestinationKindChanged => kind_changed += 1,
+            }
         }
-        Planned::Ready { plan, taken, .. } => {
-            let items: Vec<_> = plan
-                .items()
-                .iter()
-                .zip(taken)
-                .map(|(item, taken)| {
-                    let choice = match () {
-                        () if !taken => "",
-                        () if item.is_skipped() => "skip",
-                        () if item.overwrite_expected_version().is_some() => "replace",
-                        () if item.is_resolved() => "rename",
-                        () => "",
-                    };
-                    json!({
-                        "name": item.source_name.display_text(),
-                        "size": item.size,
-                        "taken": taken,
-                        "choice": choice,
-                        "new_name": item.target_name.display_text(),
-                    })
-                })
-                .collect();
-            let (need, free, short) = match plan.space_status() {
-                SpaceStatus::Sufficient {
-                    required_bytes,
-                    free_bytes,
-                } => (required_bytes as i64, free_bytes as i64, false),
-                SpaceStatus::Insufficient {
-                    required_bytes,
-                    free_bytes,
-                    ..
-                } => (required_bytes as i64, free_bytes as i64, true),
-                SpaceStatus::UnknownFreeSpace { required_bytes } => {
-                    (required_bytes as i64, -1, false)
-                }
-                SpaceStatus::SizeOverflow => (-1, -1, true),
+    }
+    let mut reasons = Vec::new();
+    if version_changed > 0 {
+        reasons.push("файл на назначении изменился или исчез (прежнее согласие на замену снято)");
+    }
+    if appeared > 0 {
+        reasons.push("в папке назначения появилось занятое имя");
+    }
+    if kind_changed > 0 {
+        reasons.push("в папке назначения появилась папка или ссылка");
+    }
+    match plan.space_status() {
+        SpaceStatus::Insufficient { .. } => {
+            reasons.push("на назначении стало недостаточно свободного места");
+        }
+        SpaceStatus::SizeOverflow => {
+            reasons.push("суммарный размер файлов превышает допустимый предел");
+        }
+        _ => {}
+    }
+    if reasons.is_empty() {
+        if plan.active_item_count() == 0 {
+            "Все файлы пропущены — копировать нечего.".into()
+        } else {
+            "Условия в папке назначения изменились — проверьте решения перед копированием.".into()
+        }
+    } else {
+        format!(
+            "Проверка перед стартом остановила копирование: {}. Выберите решение заново.",
+            reasons.join("; ")
+        )
+    }
+}
+
+fn plan_items_json(plan: &TransferPlan, taken: &[bool]) -> Vec<Value> {
+    let names_refs: Vec<&RawName> = plan.items().iter().map(|i| &i.source_name).collect();
+    let src_ambig = mark_visually_ambiguous(&names_refs);
+    let target_refs: Vec<&RawName> = plan.items().iter().map(|i| &i.target_name).collect();
+    let tgt_ambig = mark_visually_ambiguous(&target_refs);
+
+    plan.items()
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let is_taken = taken.get(idx).copied().unwrap_or(false)
+                || item.conflict != PlanConflict::None
+                || matches!(item.resolution, ConflictResolution::StaleDecision { .. });
+            let stale_reason = match item.resolution {
+                ConflictResolution::StaleDecision { reason } => stale_reason_text(reason),
+                _ => "",
             };
+            let is_stale = !stale_reason.is_empty();
+            let choice = match &item.resolution {
+                ConflictResolution::Skip => "skip",
+                ConflictResolution::OverwriteVersion { .. } => "replace",
+                ConflictResolution::Rename(_) if item.is_resolved() => {
+                    if item.target_name != item.source_name {
+                        "rename"
+                    } else if is_taken {
+                        "keep"
+                    } else {
+                        ""
+                    }
+                }
+                ConflictResolution::ProceedClean if !is_taken => "",
+                ConflictResolution::ProceedClean if item.is_resolved() => "keep",
+                _ => "",
+            };
+            let (conflict_code, conflict_text) = match &item.conflict {
+                PlanConflict::None if is_stale => ("stale", stale_reason),
+                PlanConflict::None => ("", ""),
+                PlanConflict::SameSourceAndDestination => ("same", "та же папка"),
+                PlanConflict::DuplicateInSelection { .. } => ("duplicate", "повтор в списке"),
+                PlanConflict::ExistsOnDestination { .. } => ("exists", "имя занято"),
+                PlanConflict::BlockedByNonFile { existing_kind } => (
+                    "blocked",
+                    match existing_kind {
+                        EntryKind::Directory => "занято папкой",
+                        EntryKind::Symlink { .. } => "занято ссылкой",
+                        _ => "недопустимое имя на назначении",
+                    },
+                ),
+            };
+            let orig_entry = plan.dest().existing.get(&item.source_name);
+            let can_replace = !is_same_file_target(plan, idx, &item.source_name)
+                && !sibling_uses_target(plan, idx, &item.source_name)
+                && matches!(
+                    orig_entry,
+                    Some(entry) if entry.kind.is_regular_file() && entry.version.is_some()
+                );
+            let can_keep = is_taken
+                && orig_entry.is_none()
+                && !is_same_file_target(plan, idx, &item.source_name)
+                && !sibling_uses_target(plan, idx, &item.source_name)
+                && valid_on_dest(plan.dest().profile.0, &item.source_name).is_ok();
+            let ambiguous = src_ambig.get(idx).copied().unwrap_or(false)
+                || tgt_ambig.get(idx).copied().unwrap_or(false);
+            let tag = if ambiguous
+                || !item.source_name.is_valid_utf8()
+                || item.source_name.has_control_chars()
+            {
+                item.source_name.raw_byte_tag()
+            } else {
+                String::new()
+            };
+            let hint = name_hint(&item.source_name, ambiguous);
             json!({
-                "state": "ready", "side": side, "items": items, "need": need, "free": free, "short": short,
-                "ready": plan.is_ready_to_start() && plan.active_item_count() > 0, "error": "",
+                "key": hex(&item.source_name),
+                "name": item.source_name.display_text(),
+                "full_name": item.source_name.display_text_full().chars().take(512).collect::<String>(),
+                "size": item.size,
+                "taken": is_taken,
+                "choice": choice,
+                "new_name": item.target_name.display_text(),
+                "conflict": conflict_code,
+                "conflict_text": conflict_text,
+                "stale": is_stale,
+                "stale_reason": stale_reason,
+                "can_replace": can_replace,
+                "can_keep": can_keep,
+                "resolved": item.is_resolved(),
+                "visually_ambiguous": ambiguous,
+                "tag": tag,
+                "invalid_utf8": !item.source_name.is_valid_utf8(),
+                "control_chars": item.source_name.has_control_chars(),
+                "name_hint": hint,
+            })
+        })
+        .collect()
+}
+
+fn plan_space_tuple(plan: &TransferPlan) -> (i64, i64, bool) {
+    match plan.space_status() {
+        SpaceStatus::Sufficient {
+            required_bytes,
+            free_bytes,
+        } => (required_bytes as i64, free_bytes as i64, false),
+        SpaceStatus::Insufficient {
+            required_bytes,
+            free_bytes,
+            ..
+        } => (required_bytes as i64, free_bytes as i64, true),
+        SpaceStatus::UnknownFreeSpace { required_bytes } => (required_bytes as i64, -1, false),
+        SpaceStatus::SizeOverflow => (-1, -1, true),
+    }
+}
+
+fn empty_endpoint_json() -> Value {
+    json!({ "address": "", "user": "", "host": "", "path": "" })
+}
+
+fn plan_view(plan: Option<&Plan>) -> Value {
+    let Some(Plan {
+        side,
+        from,
+        to,
+        state,
+        ..
+    }) = plan
+    else {
+        return json!({
+            "state": "",
+            "items": [],
+            "ready": false,
+            "checking": false,
+            "error": "",
+            "notice": "",
+            "from": empty_endpoint_json(),
+            "to": empty_endpoint_json(),
+        });
+    };
+    let from_val = from
+        .as_ref()
+        .map_or_else(empty_endpoint_json, EndpointView::to_json);
+    let to_val = to
+        .as_ref()
+        .map_or_else(empty_endpoint_json, EndpointView::to_json);
+    match state {
+        Planned::Asking => json!({
+            "state": "asking",
+            "side": side,
+            "items": [],
+            "ready": false,
+            "checking": false,
+            "error": "",
+            "notice": "",
+            "from": from_val,
+            "to": to_val,
+        }),
+        Planned::Refused(error) => json!({
+            "state": "refused",
+            "side": side,
+            "items": [],
+            "ready": false,
+            "checking": false,
+            "error": error,
+            "notice": "",
+            "from": from_val,
+            "to": to_val,
+        }),
+        Planned::Ready {
+            plan,
+            taken,
+            notice,
+            ..
+        } => {
+            let items = plan_items_json(plan, taken);
+            let (need, free, short) = plan_space_tuple(plan);
+            json!({
+                "state": "ready",
+                "side": side,
+                "items": items,
+                "need": need,
+                "free": free,
+                "short": short,
+                "ready": plan.is_ready_to_start() && plan.active_item_count() > 0,
+                "checking": false,
+                "error": "",
+                "notice": notice.as_deref().unwrap_or(""),
+                "from": plan_from_endpoint(plan).to_json(),
+                "to": plan_to_endpoint(plan).to_json(),
             })
         }
+        Planned::Checking { plan, taken, .. } => {
+            let items = plan_items_json(plan, taken);
+            let (need, free, short) = plan_space_tuple(plan);
+            json!({
+                "state": "checking",
+                "side": side,
+                "items": items,
+                "need": need,
+                "free": free,
+                "short": short,
+                "ready": false,
+                "checking": true,
+                "error": "",
+                "notice": "Проверяем папку назначения перед копированием…",
+                "from": plan_from_endpoint(plan).to_json(),
+                "to": plan_to_endpoint(plan).to_json(),
+            })
+        }
+        Planned::Started(copy_id) => json!({
+            "state": "started",
+            "side": side,
+            "transfer_id": *copy_id as i64,
+            "items": [],
+            "ready": false,
+            "checking": false,
+            "error": "",
+            "notice": "",
+            "from": from_val,
+            "to": to_val,
+        }),
     }
 }
 
@@ -436,10 +1114,10 @@ fn job_state(status: &JobStatus) -> (&'static str, Trouble) {
             "unsure",
             match reason {
                 UncertainReason::CommitConfirmationLost => {
-                    "ответ сервера не пришёл, неизвестно, записан ли файл"
+                    "ответ сервера не пришёл — неизвестно, записан ли файл"
                 }
                 UncertainReason::TempIntactAwaitingCommitDecision => {
-                    "проверено: на место файл ещё не встал, копия цела"
+                    "проверено: на место файл ещё не встал, временная копия цела"
                 }
             },
         ),
@@ -461,6 +1139,42 @@ fn job_state(status: &JobStatus) -> (&'static str, Trouble) {
     }
 }
 
+fn job_action_hint(status: &JobStatus) -> (&'static str, bool) {
+    match status {
+        JobStatus::Paused => ("resume", true),
+        JobStatus::Interrupted {
+            available_actions, ..
+        } => {
+            let act = if available_actions.contains(&PostInterruptAction::VerifyAndResume) {
+                "resume"
+            } else if available_actions.contains(&PostInterruptAction::ResolveDestinationConflict) {
+                "conflict"
+            } else if available_actions.contains(&PostInterruptAction::RestartWithUpdatedSource) {
+                "restart_updated"
+            } else if available_actions.contains(&PostInterruptAction::RestartFromScratch) {
+                "restart"
+            } else {
+                ""
+            };
+            (
+                act,
+                available_actions.contains(&PostInterruptAction::Cancel),
+            )
+        }
+        JobStatus::Uncertain {
+            reason,
+            available_actions,
+        } => match reason {
+            UncertainReason::CommitConfirmationLost => ("reconcile", false),
+            UncertainReason::TempIntactAwaitingCommitDecision => (
+                "confirm_commit",
+                available_actions.contains(&PostInterruptAction::Cancel),
+            ),
+        },
+        _ => ("", false),
+    }
+}
+
 fn copy_view(copy: &Copy) -> Value {
     let sum = copy.queue.summary();
     let mut stuck = 0;
@@ -474,25 +1188,66 @@ fn copy_view(copy: &Copy) -> Value {
             _ => continue,
         }
         if files.len() < SHOWN {
-            files.push(
-                json!({ "name": job.source_name.display_text(), "state": state, "note": note }),
-            );
+            let (action, can_cancel) = job_action_hint(&job.status);
+            files.push(json!({
+                "job_id": job.id.0 as i64,
+                "name": job.source_name.display_text(),
+                "target_name": job.target_name.display_text(),
+                "state": state,
+                "note": note,
+                "action": action,
+                "can_cancel": can_cancel,
+            }));
         }
     }
+    let src_labels = copy.queue.source_labels();
+    let dst_labels = copy.queue.dest_labels();
+    let src_parent = copy
+        .queue
+        .jobs()
+        .first()
+        .and_then(|j| j.source_path.parent())
+        .unwrap_or_else(RelPath::root);
+    let (_, _, _, dst_dir) = copy.queue.dest_endpoint();
+    let can_cancel = copy.queue.jobs().iter().any(|j| {
+        !j.status.is_terminal()
+            && !matches!(
+                j.status,
+                JobStatus::Reconciling
+                    | JobStatus::Uncertain {
+                        reason: UncertainReason::CommitConfirmationLost,
+                        ..
+                    }
+            )
+    });
     json!({
         "id": copy.id as i64,
-        "from": copy.queue.source_labels().host_label,
-        "to": copy.queue.dest_labels().host_label,
+        "from": src_labels.host_label,
+        "from_user": src_labels.user_label,
+        "from_host": host_from_labels(src_labels),
+        "from_path": full_path(&src_labels.root_label, &src_parent),
+        "to": dst_labels.host_label,
+        "to_user": dst_labels.user_label,
+        "to_host": host_from_labels(dst_labels),
+        "to_path": full_path(&dst_labels.root_label, dst_dir),
         "done": sum.transferred_bytes,
         "total": sum.total_bytes,
         "count": sum.total_jobs - sum.skipped,
         "ready": sum.confirmed,
         "cancelled": sum.cancelled,
+        "skipped": sum.skipped,
+        "verifying": sum.verifying,
+        "uncertain": sum.uncertain,
+        "paused": sum.paused,
+        "interrupted": sum.interrupted,
         "active": sum.queued + sum.transferring + sum.verifying > 0 && stuck == 0
             || sum.transferring + sum.verifying > 0,
         "busy": copy.busy,
         "stuck": stuck,
         "failed": failed,
+        "can_resume": copy.queue.source_connected() && copy.queue.dest_connected(),
+        "can_reconcile": copy.queue.dest_connected(),
+        "can_cancel": can_cancel,
         "files": files,
     })
 }
@@ -507,7 +1262,7 @@ fn go_on(queue: &mut TransferQueue, job: &TransferJobKey) {
     } else if has(PostInterruptAction::ConfirmRetryCommit) {
         queue.confirm_retry_commit(job.id)
     } else if has(PostInterruptAction::ResolveDestinationConflict) {
-        // Чужой файл с этим именем не заменяется, копия получает соседнее имя.
+        // Чужой файл с этим именем не заменяется, копия получает свободное соседнее имя.
         match &job.next_name {
             Some(name) => queue
                 .resolve_interrupted_destination(
@@ -536,7 +1291,7 @@ struct TransferJobKey {
 }
 
 impl TransferJobKey {
-    fn of(job: &TransferJob) -> Option<Self> {
+    fn of(job: &TransferJob, queue: &TransferQueue) -> Option<Self> {
         let actions = match &job.status {
             JobStatus::Paused => Vec::new(),
             JobStatus::Interrupted {
@@ -547,13 +1302,28 @@ impl TransferJobKey {
             } => available_actions.clone(),
             _ => return None,
         };
-        let used =
-            (2..1000).find(|n| numbered(&job.source_name, *n).as_ref() == Some(&job.target_name));
+        let dest_profile = queue.dest_endpoint().0.0;
+        let base = auto_rename_base(dest_profile, &job.source_name);
+        let used_in_queue = |cand: &RawName| {
+            valid_on_dest(dest_profile, cand).is_err()
+                || cand == &job.target_name
+                || queue.jobs().iter().any(|other| {
+                    other.id != job.id
+                        && !matches!(other.status, JobStatus::Skipped | JobStatus::Cancelled)
+                        && other.target_name == *cand
+                })
+        };
+        let start = (2..1000)
+            .find(|n| numbered(&base, *n).as_ref() == Some(&job.target_name))
+            .map_or(2, |n| n + 1);
+        let next_name = (start..1000)
+            .filter_map(|n| numbered(&base, n))
+            .find(|cand| !used_in_queue(cand));
         Some(Self {
             id: job.id,
             paused: job.status == JobStatus::Paused,
             actions,
-            next_name: numbered(&job.source_name, used.map_or(2, |n| n + 1)),
+            next_name,
         })
     }
 }
@@ -588,6 +1358,37 @@ impl Shared {
         Ok(store.clone())
     }
 
+    fn check_endpoints_alive(
+        &self,
+        source_attempt: AttemptId,
+        dest_attempt: AttemptId,
+    ) -> Result<(), Trouble> {
+        let slots = held(&self.slots);
+        if source_attempt.profile().0 != HERE {
+            let alive = slots
+                .get(&source_attempt.profile().0)
+                .and_then(|s| s.open.as_ref())
+                .is_some_and(|open| AttemptId::from(open.attempt) == source_attempt);
+            if !alive {
+                return Err(
+                    "Соединение с источником прервалось или обновилось — откройте план заново",
+                );
+            }
+        }
+        if dest_attempt.profile().0 != HERE {
+            let alive = slots
+                .get(&dest_attempt.profile().0)
+                .and_then(|s| s.open.as_ref())
+                .is_some_and(|open| AttemptId::from(open.attempt) == dest_attempt);
+            if !alive {
+                return Err(
+                    "Соединение с назначением прервалось или обновилось — откройте план заново",
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn home(&self, profile: u64) -> String {
         if profile == HERE {
             return std::env::home_dir()
@@ -600,15 +1401,34 @@ impl Shared {
             .map_or_else(|| "/".into(), |(_, home)| home.clone())
     }
 
-    fn address(&self, profile: u64) -> String {
+    fn endpoint_info(&self, profile: u64) -> EndpointInfo {
         if profile == HERE {
-            return "Этот компьютер".into();
+            return EndpointInfo {
+                address: LOCAL_HOST.into(),
+                user: LOCAL_USER.into(),
+                host: LOCAL_HOST.into(),
+            };
         }
         held(&self.store)
             .as_ref()
             .and_then(|store| store.find(profile))
-            .map(|server| server.node.label())
-            .unwrap_or_default()
+            .map(|server| {
+                let host = if server.node.host.contains(':') {
+                    format!("[{}]:{}", server.node.host, server.node.port)
+                } else {
+                    format!("{}:{}", server.node.host, server.node.port)
+                };
+                EndpointInfo {
+                    address: server.node.label(),
+                    user: server.node.user.clone(),
+                    host,
+                }
+            })
+            .unwrap_or_else(|| EndpointInfo {
+                address: String::new(),
+                user: String::new(),
+                host: String::new(),
+            })
     }
 
     async fn show(self: Arc<Self>, side: usize, number: u64, profile: u64, path: String) {
@@ -625,12 +1445,14 @@ impl Shared {
             Ok::<_, Trouble>((store, root, id, rel))
         }
         .await;
+        let info = self.endpoint_info(profile);
         let first = {
             let mut desk = held(&self.desk);
             if desk.asked[side] != number {
                 return;
             }
             desk.opening[side] = None;
+            desk.preview_error[side] = None;
             match opened {
                 Err(error) => {
                     desk.trouble[side] = Some(error);
@@ -638,7 +1460,7 @@ impl Shared {
                 }
                 Ok((store, root, id, rel)) => {
                     desk.trouble[side] = None;
-                    let labels = EndpointLabels::new(self.address(profile), "", "", root.clone());
+                    let labels = EndpointLabels::new(info.address, info.user, "", root.clone());
                     let request = desk.panes.open_root(
                         SIDES[side],
                         store.attempt(),
@@ -656,18 +1478,22 @@ impl Shared {
         }
     }
 
-    /// Читает папку страницами. Уход из папки прекращает чтение: её ответы панель больше не принимает.
+    /// Читает папку страницами. Уход из папки или начало нового открытия прекращает чтение.
     async fn load(self: Arc<Self>, side: usize, store: Store, first: PageRequest) {
         let mut request = Some(first);
         while let Some(ask) = request {
             let answer = store.page(&ask).await;
             request = {
                 let mut desk = held(&self.desk);
-                match desk.panes.apply_page(SIDES[side], answer) {
-                    ApplyPageOutcome::Applied => {
-                        desk.panes.request_next_page(SIDES[side]).ok().flatten()
+                if desk.opening[side].is_some() {
+                    None
+                } else {
+                    match desk.panes.apply_page(SIDES[side], answer) {
+                        ApplyPageOutcome::Applied => {
+                            desk.panes.request_next_page(SIDES[side]).ok().flatten()
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 }
             };
             self.tell(side);
@@ -733,6 +1559,7 @@ impl Shared {
                         .rebind_attempt(SIDES[side], store.attempt())
                         .ok()??;
                     desk.trouble[side] = None;
+                    desk.preview_error[side] = None;
                     Some((side, request))
                 })
                 .collect()
@@ -744,35 +1571,58 @@ impl Shared {
     }
 
     async fn look(self: Arc<Self>, side: usize, request: rootrunner_files::PreviewRequest) {
-        if let Ok(store) = self.store(request.attempt.profile().0).await {
-            let answer = store.preview(&request).await;
-            held(&self.desk).panes.apply_preview(SIDES[side], answer);
-            self.tell(side);
-        }
+        let answer = match self.store(request.attempt.profile().0).await {
+            Ok(store) => store.preview(&request).await,
+            Err(_) => PreviewResponse {
+                request_id: request.request_id,
+                attempt: request.attempt,
+                path: request.path.clone(),
+                payload: PreviewPayload::Error {
+                    kind: PreviewErrorKind::Disconnected,
+                    message: NO_LINK.into(),
+                },
+            },
+        };
+        held(&self.desk).panes.apply_preview(SIDES[side], answer);
+        self.tell(side);
     }
 
-    async fn plan(self: Arc<Self>, side: usize, number: u64) {
-        let state = match self.prepare(side).await {
+    async fn plan(self: Arc<Self>, side: usize, number: u64, carrier_gen: u64) {
+        let state = match self.prepare(side, carrier_gen).await {
             Ok(state) => state,
             Err(error) => Planned::Refused(error),
         };
         {
             let mut desk = held(&self.desk);
             match &mut desk.plan {
-                Some(plan) if plan.number == number => plan.state = state,
+                Some(plan) if plan.number == number => {
+                    if let Planned::Ready { plan: built, .. } = &state {
+                        plan.from = Some(plan_from_endpoint(built));
+                        plan.to = Some(plan_to_endpoint(built));
+                    }
+                    plan.state = state;
+                }
                 _ => return,
             }
         }
         self.tell(COPYING);
     }
 
-    async fn prepare(&self, side: usize) -> Result<Planned, Trouble> {
-        let (from, at, names) = {
+    async fn prepare(&self, side: usize, carrier_gen: u64) -> Result<Planned, Trouble> {
+        let (from, at, names, dest_asked) = {
             let desk = held(&self.desk);
+            if desk.carrier_gen != carrier_gen {
+                return Err("Содержимое флешки изменилось — откройте план заново");
+            }
+            if desk.opening[side].is_some() {
+                return Err("Панель назначения ещё открывается — подождите");
+            }
             let from = desk.carrier.source().cloned().ok_or("Флешка пуста")?;
-            let at = desk
-                .panes
-                .pane(SIDES[side])
+            let pane = desk.panes.pane(SIDES[side]);
+            if matches!(pane.status(), DirStatus::Stale { .. }) {
+                return Err(NO_LINK);
+            }
+            let at = pane
                 .location()
                 .cloned()
                 .ok_or("В этой панели не открыта папка")?;
@@ -782,7 +1632,7 @@ impl Shared {
                 .iter()
                 .map(|item| item.name.clone())
                 .collect();
-            (from, at, names)
+            (from, at, names, desk.asked[side])
         };
         let source = self
             .store(from.profile.0)
@@ -791,6 +1641,9 @@ impl Shared {
         let dest = self.store(at.profile.0).await?;
         source
             .add_root(from.root.clone(), from.root.as_str())
+            .await
+            .map_err(explain)?;
+        dest.add_root(at.root.id.clone(), at.root.id.as_str())
             .await
             .map_err(explain)?;
         let place = dest
@@ -804,6 +1657,10 @@ impl Shared {
             .await
             .map_err(explain)?;
         let mut desk = held(&self.desk);
+        if desk.carrier_gen != carrier_gen {
+            return Err("Содержимое флешки изменилось — откройте план заново");
+        }
+        desk.verify_dest_pane_matches(side, dest.attempt(), &at.root.id, &at.path, dest_asked)?;
         // После повторного входа сведения на флешке остаются в силе: версия каждого файла сверяется перед записью.
         if from.attempt != source.attempt() {
             let items = desk.carrier.items().to_vec();
@@ -826,9 +1683,200 @@ impl Shared {
         Ok(Planned::Ready {
             plan: Box::new(plan),
             taken,
+            dest_asked,
+            notice: None,
             source,
             dest,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_and_start(
+        self: Arc<Self>,
+        plan_number: u64,
+        check_number: u64,
+        side: usize,
+        carrier_gen: u64,
+        dest_asked: u64,
+        dest_store: Store,
+        dest_project: ProjectId,
+        dest_root: RootId,
+        dest_dir: RelPath,
+        dest_labels: EndpointLabels,
+        names_to_check: Vec<RawName>,
+        source_attempt: AttemptId,
+        dest_attempt: AttemptId,
+    ) {
+        #[cfg(test)]
+        {
+            let gate = held(&self.desk).recheck_gate.clone();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+
+        let fresh = dest_store
+            .destination(
+                dest_project,
+                dest_root.clone(),
+                dest_dir.clone(),
+                dest_labels,
+                &names_to_check,
+            )
+            .await;
+        let endpoints_ok = self.check_endpoints_alive(source_attempt, dest_attempt);
+
+        let mut refresh_req: Option<(usize, PageRequest)> = None;
+        {
+            let mut desk = held(&self.desk);
+            let still_same = matches!(
+                &desk.plan,
+                Some(Plan {
+                    number,
+                    side: plan_side,
+                    carrier_gen: plan_gen,
+                    state: Planned::Checking {
+                        check_number: current_check,
+                        ..
+                    },
+                    ..
+                }) if *number == plan_number
+                    && *plan_side == side
+                    && *plan_gen == carrier_gen
+                    && *current_check == check_number
+            );
+            if !still_same {
+                return;
+            }
+
+            let refusal = if desk.carrier_gen != carrier_gen {
+                Some("Содержимое флешки изменилось — откройте план заново")
+            } else if let Err(reason) =
+                desk.verify_dest_pane_matches(side, dest_attempt, &dest_root, &dest_dir, dest_asked)
+            {
+                Some(reason)
+            } else {
+                endpoints_ok.err()
+            };
+
+            if let Some(reason) = refusal {
+                if let Some(plan) = &mut desk.plan {
+                    plan.state = Planned::Refused(reason);
+                }
+            } else {
+                match fresh {
+                    Err(fault) => {
+                        if let Some(plan) = &mut desk.plan {
+                            plan.state = Planned::Refused(explain(fault));
+                        }
+                    }
+                    Ok(fresh_ctx) => {
+                        let Some(mut plan_wrap) = desk.plan.take() else {
+                            return;
+                        };
+                        let Planned::Checking {
+                            mut plan,
+                            mut taken,
+                            dest_asked,
+                            source,
+                            dest,
+                            ..
+                        } = plan_wrap.state
+                        else {
+                            desk.plan = Some(plan_wrap);
+                            return;
+                        };
+
+                        plan.revalidate_destination(fresh_ctx.existing, fresh_ctx.free_bytes);
+                        if taken.len() < plan.items().len() {
+                            taken.resize(plan.items().len(), false);
+                        }
+                        for (idx, item) in plan.items().iter().enumerate() {
+                            if item.conflict != PlanConflict::None
+                                || matches!(
+                                    item.resolution,
+                                    ConflictResolution::StaleDecision { .. }
+                                )
+                            {
+                                taken[idx] = true;
+                            }
+                        }
+
+                        if !plan.is_ready_to_start() || plan.active_item_count() == 0 {
+                            let notice = summarize_revalidation_block(&plan);
+                            plan_wrap.from = Some(plan_from_endpoint(&plan));
+                            plan_wrap.to = Some(plan_to_endpoint(&plan));
+                            plan_wrap.state = Planned::Ready {
+                                plan,
+                                taken,
+                                dest_asked,
+                                notice: Some(notice),
+                                source,
+                                dest,
+                            };
+                            desk.plan = Some(plan_wrap);
+                            if desk.opening[side].is_none()
+                                && let Ok(req) = desk.panes.refresh(SIDES[side])
+                            {
+                                refresh_req = Some((side, req));
+                            }
+                        } else {
+                            let id = desk.number();
+                            let limits = TransferLimits {
+                                chunk_size_bytes: 256 * 1024,
+                                ..TransferLimits::default()
+                            };
+                            match TransferQueue::from_plan(
+                                TransferId(id),
+                                desk.carrier.id(),
+                                &plan,
+                                limits,
+                            ) {
+                                Ok(mut queue) => {
+                                    queue.start();
+                                    let courier =
+                                        Arc::new(Courier::new(source.clone(), dest.clone()));
+                                    let wake = Arc::new(Notify::new());
+                                    let copy = Copy {
+                                        id,
+                                        queue,
+                                        courier: courier.clone(),
+                                        wake: wake.clone(),
+                                        source: source.attempt().profile().0,
+                                        dest: dest.attempt().profile().0,
+                                        gone: false,
+                                        busy: true,
+                                    };
+                                    desk.copies.push(copy);
+                                    plan_wrap.state = Planned::Started(id);
+                                    desk.plan = Some(plan_wrap);
+                                    tokio::spawn(drive(Arc::downgrade(&self), id, courier, wake));
+                                }
+                                Err(_) => {
+                                    plan_wrap.state = Planned::Ready {
+                                        plan,
+                                        taken,
+                                        dest_asked,
+                                        notice: Some(
+                                            "Не удалось запустить копирование — проверьте план"
+                                                .into(),
+                                        ),
+                                        source,
+                                        dest,
+                                    };
+                                    desk.plan = Some(plan_wrap);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((refresh_side, req)) = refresh_req {
+            tokio::spawn(self.clone().follow(refresh_side, req));
+        }
+        self.tell(COPYING);
     }
 }
 
@@ -890,12 +1938,14 @@ async fn drive(shared: Weak<Shared>, id: u64, courier: Arc<Courier>, wake: Arc<N
 /// Методы для клиента. Возвращаются сразу, чтение и запись идут в потоках библиотеки.
 impl Engine {
     pub fn files_open(&self, side: usize, profile: u64, path: String) {
-        let address = self.shared.address(profile);
+        let info = self.shared.endpoint_info(profile);
         let number = {
             let mut desk = held(&self.shared.desk);
             let number = desk.number();
             desk.asked[side] = number;
-            desk.opening[side] = Some((profile, address, path.clone()));
+            desk.trouble[side] = None;
+            desk.preview_error[side] = None;
+            desk.opening[side] = Some((profile, info, path.clone()));
             number
         };
         self.runtime
@@ -914,13 +1964,20 @@ impl Engine {
                 return false;
             }
             desk.trouble[side] = None;
+            desk.preview_error[side] = None;
             let (panes, at) = (&mut desk.panes, SIDES[side]);
             match what {
                 "enter" => unhex(key).and_then(|name| panes.enter_dir(at, &name).ok()),
                 "up" => panes.go_up(at).ok().flatten(),
                 "back" => match panes.go_back(at) {
                     BackOutcome::ReloadRequired { request, .. } => Some(request),
-                    _ => None,
+                    BackOutcome::RestoredFromCache { .. } => {
+                        // Кэш уже восстановил панель. Сетевого ответа с уведомлением не будет.
+                        drop(desk);
+                        self.shared.tell(side);
+                        return true;
+                    }
+                    BackOutcome::AtStart => None,
                 },
                 _ => panes.refresh(at).ok(),
             }
@@ -934,14 +1991,14 @@ impl Engine {
     }
 
     pub fn files_cursor(&self, side: usize, index: usize) {
-        held(&self.shared.desk)
-            .panes
-            .pane_mut(SIDES[side])
-            .move_cursor(index);
+        let mut desk = held(&self.shared.desk);
+        desk.preview_error[side] = None;
+        desk.panes.pane_mut(SIDES[side]).move_cursor(index);
     }
 
     pub fn files_pick(&self, side: usize, index: usize, mode: &str) {
         let mut desk = held(&self.shared.desk);
+        desk.preview_error[side] = None;
         let pane = desk.panes.pane_mut(SIDES[side]);
         let name = pane.visible_name(index).cloned();
         match (mode, name) {
@@ -955,9 +2012,12 @@ impl Engine {
                 let _ = pane.toggle_select(&name);
             }
             ("range", Some(name)) => {
-                // Без отметок отсчёт идёт от курсора.
+                // Без отметок отсчёт идёт от курсора (или первой видимой строки, если курсор ещё не ставили).
                 if pane.selected_names().is_empty()
-                    && let Some(from) = pane.cursor().cloned()
+                    && let Some(from) = pane
+                        .cursor()
+                        .cloned()
+                        .or_else(|| pane.visible_name(0).cloned())
                 {
                     let _ = pane.select_single(&from);
                 }
@@ -1000,15 +2060,34 @@ impl Engine {
     pub fn files_preview(&self, side: usize, key: &str) {
         let request = {
             let mut desk = held(&self.shared.desk);
-            unhex(key).and_then(|name| desk.panes.request_preview(SIDES[side], &name).ok())
+            desk.preview_error[side] = None;
+            match unhex(key) {
+                None => {
+                    desk.preview_error[side] = Some("неверный идентификатор файла");
+                    None
+                }
+                Some(name) => match desk.panes.request_preview(SIDES[side], &name) {
+                    Ok(req) => Some(req),
+                    Err(err) => {
+                        desk.preview_error[side] = Some(preview_request_error(&err));
+                        None
+                    }
+                },
+            }
         };
         if let Some(request) = request {
             self.runtime.spawn(self.shared.clone().look(side, request));
+        } else {
+            self.shared.tell(side);
         }
     }
 
     pub fn files_text(&self, side: usize) -> Value {
-        preview_view(held(&self.shared.desk).panes.pane(SIDES[side]).preview())
+        let desk = held(&self.shared.desk);
+        preview_view(
+            desk.panes.pane(SIDES[side]).preview(),
+            desk.preview_error[side],
+        )
     }
 
     pub fn carrier_take(&self, side: usize) -> Value {
@@ -1018,9 +2097,21 @@ impl Engine {
             let pane = desk.panes.pane(SIDES[side]);
             let asked = pane.selected_names().len();
             match desk.carrier.load_from_pane(pane) {
-                Ok(report) => asked - report.loaded_files,
+                Ok(report) => {
+                    desk.carrier_gen = desk.carrier_gen.wrapping_add(1);
+                    asked - report.loaded_files
+                }
                 Err(_) => {
-                    return json!({ "count": 0, "skipped": asked, "bytes": 0, "address": "" });
+                    return json!({
+                        "count": 0,
+                        "skipped": asked,
+                        "bytes": 0,
+                        "address": "",
+                        "user": "",
+                        "host": "",
+                        "path": "",
+                        "profile": "",
+                    });
                 }
             }
         };
@@ -1031,30 +2122,44 @@ impl Engine {
 
     pub fn carrier(&self) -> Value {
         let desk = held(&self.shared.desk);
+        let ep = carrier_endpoint(&desk.carrier);
         json!({
             "count": desk.carrier.len(),
             "bytes": desk.carrier.total_bytes_checked().unwrap_or(0),
-            "address": desk.carrier.source().map_or("", |from| &from.labels.host_label),
+            "address": ep.as_ref().map_or("", |e| e.address.as_str()),
+            "user": ep.as_ref().map_or("", |e| e.user.as_str()),
+            "host": ep.as_ref().map_or("", |e| e.host.as_str()),
+            "path": ep.as_ref().map_or("", |e| e.path.as_str()),
+            "profile": desk.carrier.source().map_or_else(String::new, |s| place_id(s.profile.0)),
             "skipped": 0,
         })
     }
 
     pub fn carrier_clear(&self) {
-        held(&self.shared.desk).carrier.clear();
+        let mut desk = held(&self.shared.desk);
+        desk.carrier.clear();
+        desk.carrier_gen = desk.carrier_gen.wrapping_add(1);
     }
 
     pub fn plan(&self, side: usize) {
-        let number = {
+        let (number, carrier_gen) = {
             let mut desk = held(&self.shared.desk);
             let number = desk.number();
+            let carrier_gen = desk.carrier_gen;
+            let from = carrier_endpoint(&desk.carrier);
+            let to = pane_endpoint(&desk, side);
             desk.plan = Some(Plan {
                 side,
                 number,
+                carrier_gen,
+                from,
+                to,
                 state: Planned::Asking,
             });
-            number
+            (number, carrier_gen)
         };
-        self.runtime.spawn(self.shared.clone().plan(side, number));
+        self.runtime
+            .spawn(self.shared.clone().plan(side, number, carrier_gen));
     }
 
     pub fn plan_state(&self) -> Value {
@@ -1063,84 +2168,389 @@ impl Engine {
 
     pub fn plan_choose(&self, index: usize, choice: &str) -> bool {
         let mut desk = held(&self.shared.desk);
+        let Some(plan_side) = desk.plan.as_ref().map(|p| p.side) else {
+            return false;
+        };
+        // Сначала вычисляем проверку на занятость в панели назначения без удержания mutable-ссылки на plan.
+        let (dest_profile, source_name, pane_taken_check): (u64, RawName, HashSet<RawName>) = {
+            let Some(Plan {
+                state: Planned::Ready { plan, .. },
+                ..
+            }) = desk.plan.as_ref()
+            else {
+                return false;
+            };
+            let Some(item) = plan.items().get(index) else {
+                return false;
+            };
+            let dest_profile = plan.dest().profile.0;
+            let source_name = item.source_name.clone();
+            // Для автопереименования проверяем видимые/загруженные имена панели назначения.
+            let mut taken_in_pane = HashSet::new();
+            if choice == "rename" {
+                let base = auto_rename_base(dest_profile, &source_name);
+                if desk.dest_pane_has(plan_side, plan, &base) {
+                    taken_in_pane.insert(base.clone());
+                }
+                for n in 2..1000 {
+                    if let Some(cand) = numbered(&base, n)
+                        && desk.dest_pane_has(plan_side, plan, &cand)
+                    {
+                        taken_in_pane.insert(cand);
+                    }
+                }
+            }
+            (dest_profile, source_name, taken_in_pane)
+        };
+
         let Some(Plan {
-            state: Planned::Ready { plan, .. },
+            state:
+                Planned::Ready {
+                    plan,
+                    taken,
+                    notice,
+                    ..
+                },
             ..
         }) = &mut desk.plan
         else {
             return false;
         };
-        let Some(name) = plan.items().get(index).map(|item| item.source_name.clone()) else {
-            return false;
-        };
-        // Прежнее решение снимается: план снова видит, чем занято исходное имя.
-        let _ = plan.resolve_rename(index, name.clone());
-        match choice {
+
+        let ok = match choice {
             "skip" => plan.resolve_skip(index).is_ok(),
+            "keep" => {
+                let free = !plan.dest().existing.contains_key(&source_name)
+                    && !is_same_file_target(plan, index, &source_name)
+                    && !sibling_uses_target(plan, index, &source_name)
+                    && valid_on_dest(dest_profile, &source_name).is_ok();
+                free && plan.resolve_rename(index, source_name).is_ok()
+            }
             "rename" => {
-                let new = free_name(&name, |new| {
-                    plan.dest().existing.contains_key(new)
-                        || plan.items().iter().any(|item| {
-                            item.index != index && !item.is_skipped() && item.target_name == *new
-                        })
-                });
-                new.is_some_and(|new| plan.resolve_rename(index, new).is_ok())
+                let base = auto_rename_base(dest_profile, &source_name);
+                let occupied = |cand: &RawName| {
+                    valid_on_dest(dest_profile, cand).is_err()
+                        || plan.dest().existing.contains_key(cand)
+                        || pane_taken_check.contains(cand)
+                        || is_same_file_target(plan, index, cand)
+                        || sibling_uses_target(plan, index, cand)
+                };
+                let chosen = if base != source_name && !occupied(&base) {
+                    Some(base)
+                } else {
+                    free_name(&base, occupied)
+                };
+                chosen.is_some_and(|new| plan.resolve_rename(index, new).is_ok())
             }
             "replace" => {
-                let version = match &plan.items()[index].conflict {
-                    PlanConflict::ExistsOnDestination {
-                        existing_version: Some(version),
-                    } => version.clone(),
-                    _ => return false,
+                // Проверяем возможность замены ДО изменения плана, чтобы отказ не ломал текущее решение.
+                let valid_target = !is_same_file_target(plan, index, &source_name)
+                    && !sibling_uses_target(plan, index, &source_name);
+                let version = if valid_target {
+                    match plan.dest().existing.get(&source_name) {
+                        Some(entry) if entry.kind.is_regular_file() => entry.version.clone(),
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
-                plan.resolve_overwrite(index, version).is_ok()
+                match version {
+                    Some(version) => {
+                        if plan.items()[index].target_name != source_name
+                            || plan.items()[index].is_skipped()
+                        {
+                            let _ = plan.resolve_rename(index, source_name);
+                        }
+                        plan.resolve_overwrite(index, version).is_ok()
+                    }
+                    None => false,
+                }
             }
             _ => false,
+        };
+        if ok {
+            if choice == "rename" && index < taken.len() {
+                taken[index] = true;
+            }
+            if plan.unresolved_count() == 0 {
+                *notice = None;
+            }
+            drop(desk);
+            self.shared.tell(COPYING);
         }
+        ok
+    }
+
+    /// Ручной выбор своего имени для копии в плане. Не меняет источник.
+    pub fn plan_rename(&self, index: usize, new_name: &str) -> Value {
+        let mut desk = held(&self.shared.desk);
+        let Some(plan_side) = desk.plan.as_ref().map(|p| p.side) else {
+            return json!({ "ok": false, "error": "План не открыт", "name": "" });
+        };
+        let (dest_profile, pane_exists) = {
+            let Some(plan_wrap) = desk.plan.as_ref() else {
+                return json!({ "ok": false, "error": "План не открыт", "name": "" });
+            };
+            match &plan_wrap.state {
+                Planned::Checking { .. } => {
+                    return json!({
+                        "ok": false,
+                        "error": "Идёт проверка папки назначения — подождите",
+                        "name": "",
+                    });
+                }
+                Planned::Ready { plan, .. } => {
+                    if index >= plan.items().len() {
+                        return json!({ "ok": false, "error": "Файл не найден в плане", "name": "" });
+                    }
+                    let dest_profile = plan.dest().profile.0;
+                    let candidate = match validate_manual_name(dest_profile, new_name) {
+                        Ok(cand) => cand,
+                        Err(err) => return json!({ "ok": false, "error": err, "name": "" }),
+                    };
+                    let pane_has = desk.dest_pane_has(plan_side, plan, &candidate);
+                    (dest_profile, Some((candidate, pane_has)))
+                }
+                _ => return json!({ "ok": false, "error": "План не готов", "name": "" }),
+            }
+        };
+
+        let Some((candidate, pane_has)) = pane_exists else {
+            return json!({ "ok": false, "error": "План не готов", "name": "" });
+        };
+        let Some(Plan {
+            state:
+                Planned::Ready {
+                    plan,
+                    taken,
+                    notice,
+                    ..
+                },
+            ..
+        }) = &mut desk.plan
+        else {
+            return json!({ "ok": false, "error": "План не готов", "name": "" });
+        };
+
+        if let Err(err) = valid_on_dest(dest_profile, &candidate) {
+            return json!({ "ok": false, "error": err, "name": "" });
+        }
+        if is_same_file_target(plan, index, &candidate) {
+            return json!({
+                "ok": false,
+                "error": "Это имя совпадает с исходным файлом — укажите другое имя",
+                "name": "",
+            });
+        }
+        if sibling_uses_target(plan, index, &candidate) {
+            return json!({
+                "ok": false,
+                "error": "Это имя уже выбрано для другого файла в этой копии",
+                "name": "",
+            });
+        }
+        if let Some(existing) = plan.dest().existing.get(&candidate) {
+            let msg = if existing.kind.is_regular_file() {
+                "Файл с таким именем уже есть в папке назначения"
+            } else {
+                "В папке назначения это имя занято папкой или ссылкой"
+            };
+            return json!({ "ok": false, "error": msg, "name": "" });
+        }
+        if pane_has {
+            return json!({
+                "ok": false,
+                "error": "В папке назначения уже есть запись с таким именем",
+                "name": "",
+            });
+        }
+
+        if plan.resolve_rename(index, candidate.clone()).is_err()
+            || !plan.items()[index].is_resolved()
+        {
+            return json!({
+                "ok": false,
+                "error": "Не удалось назначить это имя — выберите другое",
+                "name": "",
+            });
+        }
+        if index < taken.len() {
+            taken[index] = true;
+        }
+        if plan.unresolved_count() == 0 {
+            *notice = None;
+        }
+        let display = candidate.display_text();
+        drop(desk);
+        self.shared.tell(COPYING);
+        json!({ "ok": true, "error": "", "name": display })
     }
 
     pub fn plan_drop(&self) {
         held(&self.shared.desk).plan = None;
     }
 
+    /// Запускает асинхронную проверку актуальности назначения вне потока кадра,
+    /// затем (если условия не изменились) начинает копирование. Повторный вызов во время проверки отклоняется.
     pub fn plan_start(&self) -> bool {
-        let mut desk = held(&self.shared.desk);
-        let id = desk.number();
-        let Some(Plan {
-            state: Planned::Ready {
-                plan, source, dest, ..
-            },
-            ..
-        }) = &desk.plan
-        else {
+        let precheck = {
+            let mut desk = held(&self.shared.desk);
+            let Some(plan_wrap) = desk.plan.as_ref() else {
+                return false;
+            };
+            let (side, plan_number, carrier_gen) =
+                (plan_wrap.side, plan_wrap.number, plan_wrap.carrier_gen);
+            let Planned::Ready {
+                plan, dest_asked, ..
+            } = &plan_wrap.state
+            else {
+                return false;
+            };
+            if !plan.is_ready_to_start() || plan.active_item_count() == 0 {
+                return false;
+            }
+            let src_att = plan.source().attempt;
+            let dst_att = plan.dest().attempt;
+            let dst_root = plan.dest().root.clone();
+            let dst_dir = plan.dest().dir.clone();
+            let dest_asked = *dest_asked;
+            if desk.carrier_gen != carrier_gen || desk.carrier.len() != plan.items().len() {
+                if let Some(p) = &mut desk.plan {
+                    p.state =
+                        Planned::Refused("Содержимое флешки изменилось — откройте план заново");
+                }
+                drop(desk);
+                self.shared.tell(COPYING);
+                return false;
+            }
+            if let Err(reason) =
+                desk.verify_dest_pane_matches(side, dst_att, &dst_root, &dst_dir, dest_asked)
+            {
+                if let Some(p) = &mut desk.plan {
+                    p.state = Planned::Refused(reason);
+                }
+                drop(desk);
+                self.shared.tell(COPYING);
+                return false;
+            }
+            (plan_number, src_att, dst_att)
+        };
+
+        let (plan_number, source_attempt, dest_attempt) = precheck;
+        if let Err(reason) = self
+            .shared
+            .check_endpoints_alive(source_attempt, dest_attempt)
+        {
+            let mut desk = held(&self.shared.desk);
+            if let Some(p) = &mut desk.plan
+                && p.number == plan_number
+            {
+                p.state = Planned::Refused(reason);
+            }
+            drop(desk);
+            self.shared.tell(COPYING);
             return false;
+        }
+
+        let spawned_args = {
+            let mut desk = held(&self.shared.desk);
+            let check_number = desk.number();
+            let Some(mut plan_wrap) = desk.plan.take() else {
+                return false;
+            };
+            if plan_wrap.number != plan_number {
+                desk.plan = Some(plan_wrap);
+                return false;
+            }
+            let Planned::Ready {
+                plan,
+                taken,
+                dest_asked,
+                source,
+                dest,
+                ..
+            } = plan_wrap.state
+            else {
+                desk.plan = Some(plan_wrap);
+                return false;
+            };
+            if !plan.is_ready_to_start() || plan.active_item_count() == 0 {
+                plan_wrap.state = Planned::Ready {
+                    plan,
+                    taken,
+                    dest_asked,
+                    notice: None,
+                    source,
+                    dest,
+                };
+                desk.plan = Some(plan_wrap);
+                return false;
+            }
+            let side = plan_wrap.side;
+            let carrier_gen = plan_wrap.carrier_gen;
+            let dest_project = plan.dest().project.clone();
+            let dest_root = plan.dest().root.clone();
+            let dest_dir = plan.dest().dir.clone();
+            let dest_labels = plan.dest().labels.clone();
+            let mut unique_names = BTreeSet::new();
+            for item in plan.items() {
+                unique_names.insert(item.source_name.clone());
+                unique_names.insert(item.target_name.clone());
+            }
+            let names_to_check: Vec<RawName> = unique_names.into_iter().collect();
+            let dest_store = dest.clone();
+            plan_wrap.state = Planned::Checking {
+                check_number,
+                plan,
+                taken,
+                dest_asked,
+                source,
+                dest,
+            };
+            desk.plan = Some(plan_wrap);
+            (
+                check_number,
+                side,
+                carrier_gen,
+                dest_asked,
+                dest_store,
+                dest_project,
+                dest_root,
+                dest_dir,
+                dest_labels,
+                names_to_check,
+            )
         };
-        let limits = TransferLimits {
-            chunk_size_bytes: 256 * 1024,
-            ..TransferLimits::default()
-        };
-        let Ok(mut queue) =
-            TransferQueue::from_plan(TransferId(id), desk.carrier.id(), plan, limits)
-        else {
-            return false;
-        };
-        queue.start();
-        let courier = Arc::new(Courier::new(source.clone(), dest.clone()));
-        let wake = Arc::new(Notify::new());
-        let copy = Copy {
-            id,
-            queue,
-            courier: courier.clone(),
-            wake: wake.clone(),
-            source: source.attempt().profile().0,
-            dest: dest.attempt().profile().0,
-            gone: false,
-            busy: true,
-        };
-        desk.copies.push(copy);
-        desk.plan = None;
-        self.runtime
-            .spawn(drive(Arc::downgrade(&self.shared), id, courier, wake));
+
+        let (
+            check_number,
+            side,
+            carrier_gen,
+            dest_asked,
+            dest_store,
+            dest_project,
+            dest_root,
+            dest_dir,
+            dest_labels,
+            names_to_check,
+        ) = spawned_args;
+
+        self.shared.tell(COPYING);
+        self.runtime.spawn(self.shared.clone().verify_and_start(
+            plan_number,
+            check_number,
+            side,
+            carrier_gen,
+            dest_asked,
+            dest_store,
+            dest_project,
+            dest_root,
+            dest_dir,
+            dest_labels,
+            names_to_check,
+            source_attempt,
+            dest_attempt,
+        ));
         true
     }
 
@@ -1153,7 +2563,7 @@ impl Engine {
             .collect()
     }
 
-    /// action: go, pause, cancel, drop. Убрать из списка можно только законченное или отменённое.
+    /// action: go, pause, cancel, drop, reconcile. Убрать из списка можно только законченное или отменённое.
     pub fn transfer_do(&self, id: u64, action: &str) {
         let mut desk = held(&self.shared.desk);
         let Some(copy) = desk.copies.iter_mut().find(|copy| copy.id == id) else {
@@ -1165,7 +2575,19 @@ impl Engine {
                     .queue
                     .jobs()
                     .iter()
-                    .filter_map(TransferJobKey::of)
+                    .filter_map(|job| TransferJobKey::of(job, &copy.queue))
+                    .collect();
+                for job in &jobs {
+                    go_on(&mut copy.queue, job);
+                }
+            }
+            "reconcile" => {
+                let jobs: Vec<_> = copy
+                    .queue
+                    .jobs()
+                    .iter()
+                    .filter(|job| matches!(job.status, JobStatus::Uncertain { .. }))
+                    .filter_map(|job| TransferJobKey::of(job, &copy.queue))
                     .collect();
                 for job in &jobs {
                     go_on(&mut copy.queue, job);
@@ -1176,7 +2598,8 @@ impl Engine {
             "drop" => copy.gone = copy.queue.jobs().iter().all(|job| job.status.is_terminal()),
             _ => {}
         }
-        copy.busy = true;
+        copy.busy =
+            copy.busy || copy.queue.pending_command_count() > 0 || copy.queue.active_count() > 0;
         copy.wake.notify_one();
         drop(desk);
         self.shared.tell(COPYING);
@@ -1186,6 +2609,45 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_until(timeout_ms: u64, mut cond: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < u128::from(timeout_ms) {
+            if cond() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("condition timed out after {timeout_ms} ms");
+    }
+
+    fn open_local(engine: &Engine, side: usize, dir: &std::path::Path, expect: &str) {
+        engine.files_open(side, HERE, dir.to_str().unwrap().to_owned());
+        wait_until(5_000, || engine.files_view(side, 0, 50)["status"] == expect);
+    }
+
+    #[test]
+    fn back_from_cached_directory_reports_success_and_notifies_the_pane() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("child")).unwrap();
+        open_local(&engine, 0, dir.path(), "ready");
+        let view = engine.files_view(0, 0, 5);
+        let key = view["rows"][0]["key"].as_str().unwrap().to_owned();
+        assert!(engine.files_go(0, "enter", &key));
+        wait_until(5_000, || engine.files_view(0, 0, 5)["status"] == "empty");
+        assert!(engine.files_view(0, 0, 5)["can_back"].as_bool().unwrap());
+        engine.poll(100);
+        assert!(engine.files_go(0, "back", ""));
+        assert_eq!(engine.files_view(0, 0, 5)["rows"][0]["key"], key);
+        assert!(
+            engine
+                .poll(100)
+                .iter()
+                .any(|event| matches!(event, crate::engine::Event::Files { side: 0 }))
+        );
+        assert!(!engine.files_go(0, "back", ""));
+    }
 
     #[test]
     fn a_path_is_a_root_and_plain_names() {
@@ -1216,5 +2678,649 @@ mod tests {
         assert_eq!(numbered(&name(".env"), 2), Some(name(".env (2)")));
         assert_eq!(unhex(&hex(&name("ёж"))), Some(name("ёж")));
         assert_eq!(unhex("zz"), None);
+    }
+
+    fn row_index_by_display(view: &Value, exact_display: &str) -> usize {
+        view["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|row| row["display_name"].as_str() == Some(exact_display))
+            .unwrap_or_else(|| panic!("row '{exact_display}' not found in {view}"))
+    }
+
+    fn build_plan_from_all(engine: &Engine, src_side: usize, dst_side: usize) -> Value {
+        engine.files_pick(src_side, 0, "all");
+        let taken = engine.carrier_take(src_side);
+        assert!(
+            taken["count"].as_u64().unwrap_or(0) > 0,
+            "carrier empty: {taken}"
+        );
+        engine.plan(dst_side);
+        wait_until(5_000, || engine.plan_state()["state"] != "asking");
+        engine.plan_state()
+    }
+
+    #[test]
+    fn revalidation_blocks_start_when_file_appears_on_destination_and_returns_to_choice() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("new.txt"), b"from-src").unwrap();
+
+        open_local(&engine, 0, src.path(), "ready");
+        open_local(&engine, 1, dst.path(), "empty");
+
+        let plan = build_plan_from_all(&engine, 0, 1);
+        assert_eq!(plan["state"], "ready");
+        assert_eq!(plan["ready"], true);
+        assert!(!plan["from"]["path"].as_str().unwrap().is_empty());
+        assert!(!plan["to"]["path"].as_str().unwrap().is_empty());
+        assert_eq!(plan["from"]["user"], LOCAL_USER);
+        assert_eq!(plan["to"]["host"], LOCAL_HOST);
+
+        // Внешний процесс создаёт файл с тем же именем в папке назначения до нажатия Enter.
+        std::fs::write(dst.path().join("new.txt"), b"external-keep").unwrap();
+
+        assert!(engine.plan_start());
+        wait_until(5_000, || engine.plan_state()["state"] != "checking");
+
+        let after = engine.plan_state();
+        assert_eq!(after["state"], "ready");
+        assert_eq!(after["ready"], false);
+        assert_eq!(after["items"][0]["stale"], true);
+        assert_eq!(after["items"][0]["taken"], true);
+        assert!(!after["notice"].as_str().unwrap().is_empty());
+        assert!(engine.transfers().as_array().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(dst.path().join("new.txt")).unwrap(),
+            b"external-keep"
+        );
+
+        // Пользователь вводит своё имя для копии и запускает снова.
+        let ren = engine.plan_rename(0, "копия_нового.txt");
+        assert_eq!(ren["ok"], true, "{ren}");
+        assert_eq!(engine.plan_state()["ready"], true);
+        assert!(engine.plan_start());
+        wait_until(5_000, || engine.plan_state()["state"] == "started");
+        wait_until(5_000, || {
+            let list = engine.transfers();
+            let arr = list.as_array().unwrap();
+            arr.len() == 1 && arr[0]["ready"] == 1 && arr[0]["busy"] == false
+        });
+        assert_eq!(
+            std::fs::read(dst.path().join("new.txt")).unwrap(),
+            b"external-keep"
+        );
+        assert_eq!(
+            std::fs::read(dst.path().join("копия_нового.txt")).unwrap(),
+            b"from-src"
+        );
+        assert_eq!(
+            std::fs::read(src.path().join("new.txt")).unwrap(),
+            b"from-src"
+        );
+    }
+
+    #[test]
+    fn revalidation_clears_stale_overwrite_approval_when_dest_changes_or_vanishes() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("shared.txt"), b"new-source-data").unwrap();
+        std::fs::write(dst.path().join("shared.txt"), b"v1").unwrap();
+
+        open_local(&engine, 0, src.path(), "ready");
+        open_local(&engine, 1, dst.path(), "ready");
+
+        let plan = build_plan_from_all(&engine, 0, 1);
+        assert_eq!(plan["items"][0]["taken"], true);
+        assert_eq!(plan["items"][0]["can_replace"], true);
+        assert!(engine.plan_choose(0, "replace"));
+        assert_eq!(engine.plan_state()["ready"], true);
+
+        // Версия файла в назначении изменилась после согласия на замену.
+        std::fs::write(dst.path().join("shared.txt"), b"v2-modified-externally").unwrap();
+        assert!(engine.plan_start());
+        wait_until(5_000, || engine.plan_state()["state"] != "checking");
+
+        let after = engine.plan_state();
+        assert_eq!(after["state"], "ready");
+        assert_eq!(after["ready"], false);
+        assert_eq!(after["items"][0]["stale"], true);
+        assert_eq!(after["items"][0]["choice"], "");
+        assert!(engine.transfers().as_array().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(dst.path().join("shared.txt")).unwrap(),
+            b"v2-modified-externally"
+        );
+
+        // Файл в назначении исчез после повторного согласия на замену: прежнее согласие снимается.
+        assert!(engine.plan_choose(0, "replace"));
+        std::fs::remove_file(dst.path().join("shared.txt")).unwrap();
+        assert!(engine.plan_start());
+        wait_until(5_000, || engine.plan_state()["state"] != "checking");
+
+        let vanished = engine.plan_state();
+        assert_eq!(vanished["state"], "ready");
+        assert_eq!(vanished["ready"], false);
+        assert_eq!(vanished["items"][0]["stale"], true);
+        assert_eq!(vanished["items"][0]["can_replace"], false);
+        assert_eq!(vanished["items"][0]["can_keep"], true);
+        // Ошибочный вызов replace не должен снимать stale!
+        assert!(!engine.plan_choose(0, "replace"));
+        assert_eq!(engine.plan_state()["ready"], false);
+        assert_eq!(engine.plan_state()["items"][0]["stale"], true);
+
+        // Явное подтверждение «keep» позволяет скопировать под исходным именем.
+        assert!(engine.plan_choose(0, "keep"));
+        assert_eq!(engine.plan_state()["ready"], true);
+        assert!(engine.plan_start());
+        wait_until(5_000, || engine.plan_state()["state"] == "started");
+        wait_until(5_000, || {
+            let list = engine.transfers();
+            let arr = list.as_array().unwrap();
+            arr.len() == 1 && arr[0]["ready"] == 1 && arr[0]["busy"] == false
+        });
+        assert_eq!(
+            std::fs::read(dst.path().join("shared.txt")).unwrap(),
+            b"new-source-data"
+        );
+    }
+
+    #[test]
+    fn revalidation_catches_occupied_custom_rename_target_and_kind_change() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("shared.txt"), b"payload").unwrap();
+        std::fs::write(dst.path().join("shared.txt"), b"old").unwrap();
+
+        open_local(&engine, 0, src.path(), "ready");
+        open_local(&engine, 1, dst.path(), "ready");
+
+        build_plan_from_all(&engine, 0, 1);
+        assert_eq!(engine.plan_rename(0, "picked.txt")["ok"], true);
+        // Перед стартом кто-то создал каталог с выбранным новым именем.
+        std::fs::create_dir(dst.path().join("picked.txt")).unwrap();
+
+        assert!(engine.plan_start());
+        wait_until(5_000, || engine.plan_state()["state"] != "checking");
+        let after = engine.plan_state();
+        assert_eq!(after["state"], "ready");
+        assert_eq!(after["ready"], false);
+        assert_eq!(after["items"][0]["stale"], true);
+        assert_eq!(after["items"][0]["conflict"], "blocked");
+        assert!(engine.transfers().as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn revalidation_handles_double_enter_esc_panel_switch_and_disconnect_during_check() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let other_dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), b"hello").unwrap();
+
+        open_local(&engine, 0, src.path(), "ready");
+        open_local(&engine, 1, dst.path(), "empty");
+
+        // 1. Повторный Enter и отмена (Esc / plan_drop) во время асинхронной проверки.
+        build_plan_from_all(&engine, 0, 1);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        held(&engine.shared.desk).recheck_gate = Some((entered.clone(), release.clone()));
+
+        assert!(engine.plan_start());
+        engine.runtime.block_on(entered.notified());
+        assert_eq!(engine.plan_state()["state"], "checking");
+        assert_eq!(engine.plan_state()["checking"], true);
+        // Повторный Enter и правки во время проверки отклоняются.
+        assert!(!engine.plan_start());
+        assert!(!engine.plan_choose(0, "skip"));
+        assert_eq!(engine.plan_rename(0, "other.txt")["ok"], false);
+
+        // Esc отменяет план, пока проверка идёт: после выхода проверки копирование не начинается.
+        engine.plan_drop();
+        release.notify_one();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(engine.transfers().as_array().unwrap().is_empty());
+
+        // 2. Смена каталога в панели назначения во время проверки.
+        build_plan_from_all(&engine, 0, 1);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        held(&engine.shared.desk).recheck_gate = Some((entered.clone(), release.clone()));
+
+        assert!(engine.plan_start());
+        engine.runtime.block_on(entered.notified());
+        open_local(&engine, 1, other_dst.path(), "empty");
+        release.notify_one();
+        wait_until(5_000, || engine.plan_state()["state"] == "refused");
+        assert!(engine.transfers().as_array().unwrap().is_empty());
+        engine.plan_drop();
+
+        // 2б. Смена профиля (переход на другой сервер) в панели назначения во время проверки.
+        open_local(&engine, 1, dst.path(), "empty");
+        build_plan_from_all(&engine, 0, 1);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        held(&engine.shared.desk).recheck_gate = Some((entered.clone(), release.clone()));
+
+        assert!(engine.plan_start());
+        engine.runtime.block_on(entered.notified());
+        // Переключаем правую панель на другой профиль (42); даже если открытие не удалось,
+        // план обязан отказать и не запускать копирование в прежнюю папку.
+        engine.files_open(1, 42, "/tmp".to_owned());
+        wait_until(5_000, || engine.files_view(1, 0, 5)["status"] == "error");
+        release.notify_one();
+        wait_until(5_000, || engine.plan_state()["state"] == "refused");
+        assert!(engine.transfers().as_array().unwrap().is_empty());
+        engine.plan_drop();
+
+        // 3. Обрыв соединения (lose) во время проверки.
+        open_local(&engine, 1, dst.path(), "empty");
+        build_plan_from_all(&engine, 0, 1);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        held(&engine.shared.desk).recheck_gate = Some((entered.clone(), release.clone()));
+
+        assert!(engine.plan_start());
+        engine.runtime.block_on(entered.notified());
+        held(&engine.shared.desk).lose(AttemptId::new(ProfileId(HERE), 1));
+        assert_eq!(engine.plan_state()["state"], "refused");
+        release.notify_one();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(engine.transfers().as_array().unwrap().is_empty());
+
+        // 4. Обычный запуск без гонки стартует ровно один раз, повторный Enter после Started отклонён.
+        held(&engine.shared.desk).recheck_gate = None;
+        open_local(&engine, 1, dst.path(), "empty");
+        build_plan_from_all(&engine, 0, 1);
+        assert!(engine.plan_start());
+        wait_until(5_000, || engine.plan_state()["state"] == "started");
+        assert!(!engine.plan_start());
+        wait_until(5_000, || {
+            let list = engine.transfers();
+            let arr = list.as_array().unwrap();
+            arr.len() == 1 && arr[0]["ready"] == 1 && arr[0]["busy"] == false
+        });
+        assert_eq!(engine.transfers().as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn manual_rename_validates_component_collisions_cyrillic_and_keeps_source() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a.txt"), b"AAA").unwrap();
+        std::fs::write(src.path().join("b.txt"), b"BBB").unwrap();
+        std::fs::write(dst.path().join("a.txt"), b"OLD-A").unwrap();
+        std::fs::write(dst.path().join("already.txt"), b"OCCUPIED").unwrap();
+
+        open_local(&engine, 0, src.path(), "ready");
+        open_local(&engine, 1, dst.path(), "ready");
+
+        let plan = build_plan_from_all(&engine, 0, 1);
+        let idx_a = plan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|i| i["name"] == "a.txt")
+            .unwrap();
+
+        for bad in ["", ".", "..", "sub/file.txt", "line1\nline2", "tab\tname"] {
+            let res = engine.plan_rename(idx_a, bad);
+            assert_eq!(res["ok"], false, "should reject {bad:?}: {res}");
+            assert!(!res["error"].as_str().unwrap().is_empty());
+        }
+        if cfg!(windows) {
+            for bad in [
+                "sub\\file.txt",
+                "CON",
+                "NUL.txt",
+                "bad:name.txt",
+                "dot.",
+                "sp ",
+            ] {
+                let res = engine.plan_rename(idx_a, bad);
+                assert_eq!(res["ok"], false, "should reject Windows {bad:?}: {res}");
+            }
+        }
+        // Коллизия с другим файлом внутри выделения (b.txt).
+        assert_eq!(engine.plan_rename(idx_a, "b.txt")["ok"], false);
+        // Занятое имя, которого не было в исходном списке флешки, но оно есть в панели назначения.
+        assert_eq!(engine.plan_rename(idx_a, "already.txt")["ok"], false);
+        // Занятое имя из плана.
+        assert_eq!(engine.plan_rename(idx_a, "a.txt")["ok"], false);
+
+        // Валидное кириллическое имя уведомляет клиент событием COPYING.
+        engine.poll(100);
+        let ok = engine.plan_rename(idx_a, "отчёт_копия_2026.txt");
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert!(
+            engine
+                .poll(100)
+                .iter()
+                .any(|e| matches!(e, crate::engine::Event::Files { side: -1 }))
+        );
+        assert_eq!(engine.plan_state()["items"][idx_a]["name"], "a.txt");
+        assert_eq!(
+            engine.plan_state()["items"][idx_a]["new_name"],
+            "отчёт_копия_2026.txt"
+        );
+        assert_eq!(engine.plan_state()["ready"], true);
+
+        // Копирование в ту же папку: совпадение с исходником запрещено.
+        engine.plan_drop();
+        open_local(&engine, 1, src.path(), "ready");
+        let same = build_plan_from_all(&engine, 0, 1);
+        assert_eq!(same["items"][0]["conflict"], "same");
+        assert_eq!(same["items"][0]["can_replace"], false);
+        assert_eq!(
+            engine.plan_rename(0, same["items"][0]["name"].as_str().unwrap())["ok"],
+            false
+        );
+        // Автопереименование для Linux-имени с недопустимыми на Windows символами даёт валидное имя.
+        if cfg!(windows) {
+            let weird = RawName::from_bytes(b"bad:name?\xff.txt".to_vec()).unwrap();
+            let safe = auto_rename_base(HERE, &weird);
+            assert!(valid_on_dest(HERE, &safe).is_ok(), "{safe:?}");
+        }
+    }
+
+    #[test]
+    fn auto_rename_skips_occupied_pane_entries_and_failed_replace_preserves_choice() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("shared.txt"), b"from-a").unwrap();
+        std::fs::write(src.path().join("dir_clash"), b"file-a").unwrap();
+        std::fs::write(dst.path().join("shared.txt"), b"old-1").unwrap();
+        std::fs::write(dst.path().join("shared (2).txt"), b"old-2").unwrap();
+        std::fs::create_dir(dst.path().join("dir_clash")).unwrap();
+
+        open_local(&engine, 0, src.path(), "ready");
+        open_local(&engine, 1, dst.path(), "ready");
+
+        let plan = build_plan_from_all(&engine, 0, 1);
+        let idx_shared = plan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|i| i["name"] == "shared.txt")
+            .unwrap();
+        let idx_dir = plan["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|i| i["name"] == "dir_clash")
+            .unwrap();
+
+        // Автопереименование пропускает уже существующий в панели «shared (2).txt».
+        assert!(engine.plan_choose(idx_shared, "rename"));
+        assert_eq!(
+            engine.plan_state()["items"][idx_shared]["new_name"],
+            "shared (3).txt"
+        );
+
+        // Для конфликта с папкой replace возвращает false и НЕ портит ранее выбранный rename.
+        assert!(engine.plan_choose(idx_dir, "rename"));
+        assert_eq!(engine.plan_state()["ready"], true);
+        assert!(!engine.plan_choose(idx_dir, "replace"));
+        let still = engine.plan_state();
+        assert_eq!(still["ready"], true);
+        assert_eq!(still["items"][idx_dir]["choice"], "rename");
+    }
+
+    #[test]
+    fn ambiguous_names_and_preview_errors_are_reported_clearly() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        std::fs::write(dir.path().join("report.txt"), b"latin").unwrap();
+        std::fs::write(dir.path().join("r\u{0435}p\u{043e}rt.txt"), b"cyrillic").unwrap();
+        std::fs::write(dir.path().join("empty.txt"), b"").unwrap();
+        std::fs::write(dir.path().join("bin.dat"), [0u8, 1, 2, 255, 0, 9]).unwrap();
+
+        open_local(&engine, 0, dir.path(), "ready");
+        let view = engine.files_view(0, 0, 50);
+        let i_lat = row_index_by_display(&view, "report.txt");
+        let i_cyr = row_index_by_display(&view, "r\u{0435}p\u{043e}rt.txt");
+        assert_eq!(view["rows"][i_lat]["visually_ambiguous"], true);
+        assert_eq!(view["rows"][i_cyr]["visually_ambiguous"], true);
+        assert_ne!(view["rows"][i_lat]["key"], view["rows"][i_cyr]["key"]);
+        assert!(!view["rows"][i_lat]["tag"].as_str().unwrap().is_empty());
+        assert!(
+            !view["rows"][i_cyr]["name_hint"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Предпросмотр по hex-ключу различает двойников.
+        let key_cyr = view["rows"][i_cyr]["key"].as_str().unwrap();
+        engine.files_preview(0, key_cyr);
+        wait_until(5_000, || engine.files_text(0)["state"] == "ready");
+        assert_eq!(engine.files_text(0)["text"], "cyrillic");
+
+        // Пустой файл помечается empty=true.
+        let key_empty = view["rows"][row_index_by_display(&view, "empty.txt")]["key"]
+            .as_str()
+            .unwrap();
+        engine.files_preview(0, key_empty);
+        wait_until(5_000, || engine.files_text(0)["state"] == "ready");
+        assert_eq!(engine.files_text(0)["empty"], true);
+        assert_eq!(engine.files_text(0)["size"], 0);
+
+        // Бинарный файл содержит размер и hex-образец.
+        let key_bin = view["rows"][row_index_by_display(&view, "bin.dat")]["key"]
+            .as_str()
+            .unwrap();
+        engine.files_preview(0, key_bin);
+        wait_until(5_000, || engine.files_text(0)["state"] == "binary");
+        assert_eq!(engine.files_text(0)["size"], 6);
+        assert!(!engine.files_text(0)["hex"].as_str().unwrap().is_empty());
+
+        // Попытка предпросмотра каталога отдаёт ошибку и уведомляет панель.
+        engine.poll(100);
+        let key_dir = view["rows"][row_index_by_display(&view, "subdir")]["key"]
+            .as_str()
+            .unwrap();
+        engine.files_preview(0, key_dir);
+        let txt = engine.files_text(0);
+        assert_eq!(txt["state"], "error");
+        assert!(!txt["error"].as_str().unwrap().is_empty());
+        assert!(
+            engine
+                .poll(100)
+                .iter()
+                .any(|e| matches!(e, crate::engine::Event::Files { side: 0 }))
+        );
+    }
+
+    #[test]
+    fn uncertain_commit_is_reported_separately_and_never_auto_retries_or_cancels_blindly() {
+        use rootrunner_files::{
+            AdapterCommand, AdapterEvent, AdapterEventKind, ContentDigest, DestinationContext,
+            FileVersion, ReconcileReport,
+        };
+
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let src_att = AttemptId::new(ProfileId(1), 1);
+        let dst_att = AttemptId::new(ProfileId(2), 1);
+        let root_a = RootId::new("/").unwrap();
+        let root_b = RootId::new("/").unwrap();
+        let mut carrier = VirtualCarrier::new(CarrierId(1), CarrierLimits::default()).unwrap();
+        let name = RawName::from_str_checked("crit.bin").unwrap();
+        carrier
+            .load_explicit(
+                CarrierSource {
+                    profile: ProfileId(1),
+                    attempt: src_att,
+                    project: project(),
+                    root: root_a.clone(),
+                    labels: EndpointLabels::new("ops@srv-a:22", "ops", "", "/"),
+                },
+                vec![
+                    rootrunner_files::CarrierItem::new(
+                        RelPath::parse_relative("crit.bin").unwrap(),
+                        FileVersion::new(4, Some(100)),
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+        let dest = DestinationContext::new(
+            dst_att,
+            project(),
+            root_b.clone(),
+            RelPath::root(),
+            EndpointLabels::new("deploy@srv-b:22", "deploy", "", "/"),
+            Some(1024),
+            Default::default(),
+        );
+        let plan = TransferPlan::build(&carrier, dest).unwrap();
+        let mut queue = TransferQueue::from_plan(
+            TransferId(77),
+            CarrierId(1),
+            &plan,
+            TransferLimits::default(),
+        )
+        .unwrap();
+        queue.start();
+
+        // Проходим до выдачи CommitTempToFinal и теряем ответ сервера.
+        let digest = ContentDigest::sha256([7u8; 32]);
+        let prep = queue.pop_command().unwrap();
+        let job_id = prep.job_id();
+        queue.apply_event(AdapterEvent {
+            op: prep.op(),
+            job_id,
+            source_attempt: None,
+            dest_attempt: Some(dst_att),
+            kind: AdapterEventKind::TempPrepared {
+                confirmed_offset: 0,
+                resume_supported: true,
+            },
+        });
+        let chunk = queue.pop_command().unwrap();
+        queue.apply_event(AdapterEvent {
+            op: chunk.op(),
+            job_id,
+            source_attempt: Some(src_att),
+            dest_attempt: Some(dst_att),
+            kind: AdapterEventKind::ChunkTransferred {
+                offset: 0,
+                bytes_written: 4,
+                partial_digest: Some(digest.clone()),
+            },
+        });
+        let verify = queue.pop_command().unwrap();
+        queue.apply_event(AdapterEvent {
+            op: verify.op(),
+            job_id,
+            source_attempt: Some(src_att),
+            dest_attempt: Some(dst_att),
+            kind: AdapterEventKind::VerifiedBeforeCommit {
+                current_source_version: FileVersion::new(4, Some(100)),
+                source_digest: digest.clone(),
+                temp_size: 4,
+                temp_digest: digest.clone(),
+            },
+        });
+        let commit = queue.pop_command().unwrap();
+        assert!(matches!(commit, AdapterCommand::CommitTempToFinal { .. }));
+        queue.apply_event(AdapterEvent {
+            op: commit.op(),
+            job_id,
+            source_attempt: None,
+            dest_attempt: Some(dst_att),
+            kind: AdapterEventKind::CommitResponseLost,
+        });
+
+        let dummy = Store::local(AttemptId::new(ProfileId(HERE), 1));
+        held(&engine.shared.desk).copies.push(Copy {
+            id: 77,
+            queue,
+            courier: Arc::new(Courier::new(dummy.clone(), dummy)),
+            wake: Arc::new(Notify::new()),
+            source: 1,
+            dest: 2,
+            gone: false,
+            busy: false,
+        });
+
+        let view = &engine.transfers()[0];
+        assert_eq!(view["uncertain"], 1);
+        assert_eq!(view["stuck"], 1);
+        assert_eq!(view["can_cancel"], false);
+        assert_eq!(view["files"][0]["state"], "unsure");
+        assert_eq!(view["files"][0]["action"], "reconcile");
+        assert_eq!(view["files"][0]["can_cancel"], false);
+
+        // Отмена до сверки отклоняется; повторная запись сама не запускается.
+        engine.transfer_do(77, "cancel");
+        assert_eq!(engine.transfers()[0]["uncertain"], 1);
+        assert_eq!(
+            held(&engine.shared.desk).copies[0]
+                .queue
+                .pending_command_count(),
+            0
+        );
+
+        // Переподключение не запускает запись автоматически.
+        let dst_att2 = AttemptId::new(ProfileId(2), 2);
+        held(&engine.shared.desk).copies[0]
+            .queue
+            .rebind_dest_attempt(dst_att2)
+            .unwrap();
+        assert_eq!(
+            held(&engine.shared.desk).copies[0]
+                .queue
+                .pending_command_count(),
+            0
+        );
+        assert_eq!(engine.transfers()[0]["uncertain"], 1);
+
+        // Явный F8 («go») запускает ТОЛЬКО сверку ReconcileFinal, не коммит!
+        engine.transfer_do(77, "go");
+        let rec_cmd = held(&engine.shared.desk).copies[0]
+            .queue
+            .pop_command()
+            .expect("reconcile command expected");
+        assert!(matches!(rec_cmd, AdapterCommand::ReconcileFinal { .. }));
+
+        // Сверка сообщает, что временный файл цел, а назначение не тронуто.
+        held(&engine.shared.desk).copies[0]
+            .queue
+            .apply_event(AdapterEvent {
+                op: rec_cmd.op(),
+                job_id,
+                source_attempt: None,
+                dest_attempt: Some(dst_att2),
+                kind: AdapterEventKind::ReconcileReported(
+                    ReconcileReport::TempIntactFinalUntouched {
+                        temp_size: 4,
+                        temp_digest: digest,
+                    },
+                ),
+            });
+        let awaiting = &engine.transfers()[0];
+        assert_eq!(awaiting["uncertain"], 1);
+        assert_eq!(awaiting["files"][0]["action"], "confirm_commit");
+        assert_eq!(awaiting["files"][0]["can_cancel"], true);
+
+        // Только после второго явного F8 выдаётся CommitTempToFinal.
+        engine.transfer_do(77, "go");
+        let retry_cmd = held(&engine.shared.desk).copies[0]
+            .queue
+            .pop_command()
+            .expect("commit retry expected");
+        assert!(matches!(
+            retry_cmd,
+            AdapterCommand::CommitTempToFinal { .. }
+        ));
+        let _ = name;
     }
 }

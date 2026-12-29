@@ -12,9 +12,10 @@ use std::collections::HashSet;
 pub(crate) struct GuardOutcome {
     /// Запрос просит действие вне каталога просмотра v1 — нужно вернуть пустую выдачу.
     pub(crate) blocked: bool,
-    /// Токены, стоявшие под явным отрицанием («не перезагружать», «без слежения», «без chmod»),
+    /// Индексы токенов из `raw_tokens`, относящиеся к явно отрицаемому действию
+    /// («не перезагружать», «без слежения в реальном времени», «не убивая»),
     /// которые не должны участвовать в скоринге как желаемая тема.
-    pub(crate) negated_tokens: HashSet<String>,
+    pub(crate) negated_indices: HashSet<usize>,
 }
 
 /// Русские глаголы изменения, деструкции, установки, записи, сортировки,
@@ -33,9 +34,15 @@ const MUTATING_RU_VERBS: &[&str] = &[
     "войди",
     "вставить",
     "вставь",
+    "выдавать",
+    "выдай",
+    "выдать",
     "выкачать",
+    "выключать",
     "выключить",
     "выключи",
+    "выполнить",
+    "выполни",
     "выпустить",
     "вырезать",
     "вычистить",
@@ -57,6 +64,9 @@ const MUTATING_RU_VERBS: &[&str] = &[
     "запаковать",
     "записать",
     "запиши",
+    "запретить",
+    "запрети",
+    "запускать",
     "запустить",
     "запусти",
     "изменить",
@@ -67,6 +77,8 @@ const MUTATING_RU_VERBS: &[&str] = &[
     "копировать",
     "менять",
     "мониторить",
+    "назначить",
+    "назначь",
     "настроить",
     "настраивать",
     "настрой",
@@ -75,6 +87,7 @@ const MUTATING_RU_VERBS: &[&str] = &[
     "остановить",
     "останавливать",
     "останови",
+    "отключать",
     "отключить",
     "отключи",
     "отмонтировать",
@@ -103,6 +116,7 @@ const MUTATING_RU_VERBS: &[&str] = &[
     "подключиться",
     "подключись",
     "подменить",
+    "поднимать",
     "поднять",
     "подними",
     "погасить",
@@ -115,14 +129,19 @@ const MUTATING_RU_VERBS: &[&str] = &[
     "почистить",
     "почисти",
     "править",
+    "предоставить",
+    "предоставь",
     "прибить",
     "прибей",
     "примонтировать",
     "примонтируй",
+    "приостанавливать",
     "приостановить",
     "разблокировать",
     "разметить",
     "размонтировать",
+    "разрешить",
+    "разреши",
     "распаковать",
     "распакуй",
     "ребутнуть",
@@ -153,6 +172,7 @@ const MUTATING_RU_VERBS: &[&str] = &[
     "стереть",
     "сотри",
     "стопнуть",
+    "убивать",
     "убить",
     "убей",
     "удалить",
@@ -162,13 +182,16 @@ const MUTATING_RU_VERBS: &[&str] = &[
     "устанавливать",
     "установи",
     "форматировать",
+    "чистить",
+    "чисти",
 ];
 
-/// Существительные действий изменения/слежения, встречающиеся в конструкциях отрицания
-/// вроде «без слежения», «без удаления», «без перезагрузки», «без редактирования».
-const NEGATABLE_ACTION_NOUNS: &[&str] = &[
+/// Существительные и деепричастия действий изменения/слежения, встречающиеся в конструкциях
+/// отрицания вроде «без слежения», «без удаления», «не убивая», «без редактирования».
+const NEGATABLE_ACTION_FORMS: &[&str] = &[
     "слежения",
     "слежение",
+    "мониторинга",
     "удаления",
     "удаление",
     "изменения",
@@ -179,6 +202,15 @@ const NEGATABLE_ACTION_NOUNS: &[&str] = &[
     "записи",
     "монтирования",
     "форматирования",
+    "убивая",
+    "удаляя",
+    "перезапуская",
+    "перезагружая",
+    "останавливая",
+    "меняя",
+    "изменяя",
+    "редактируя",
+    "перезаписывая",
 ];
 
 /// Автономные утилиты Linux для записи, изменения прав/системы, архивации,
@@ -273,19 +305,29 @@ const JOURNAL_MUTATING_FLAGS: &[&str] = &[
 /// Анализирует последовательность нормализованных токенов (до удаления стоп-слов)
 /// и извлечённых флагов на наличие намерения изменить систему или запустить интерактив/поток.
 pub(crate) fn inspect_intent(raw_tokens: &[String], flags: &[String]) -> GuardOutcome {
-    let mut negated_tokens = HashSet::new();
+    let mut negated_indices = HashSet::new();
 
     if raw_tokens.is_empty() && flags.is_empty() {
         return GuardOutcome {
             blocked: false,
-            negated_tokens,
+            negated_indices,
         };
     }
 
     let has_docker_ctx = raw_tokens.iter().any(|t| {
-        matches!(t.as_str(), "docker" | "докер" | "докера")
-            || t.starts_with("контейнер")
+        matches!(
+            t.as_str(),
+            "docker" | "докер" | "докера" | "compose" | "компоуз"
+        ) || t.starts_with("контейнер")
             || t.starts_with("образ")
+    });
+    let has_access_grant_ctx = raw_tokens.iter().any(|t| {
+        matches!(t.as_str(), "root" | "sudo" | "adm")
+            || t.starts_with("прав")
+            || t.starts_with("доступ")
+            || t.starts_with("групп")
+            || t.starts_with("пользовател")
+            || t.starts_with("сокет")
     });
     let has_service_ctx = raw_tokens.iter().any(|t| {
         matches!(t.as_str(), "systemctl" | "systemd")
@@ -309,14 +351,28 @@ pub(crate) fn inspect_intent(raw_tokens: &[String], flags: &[String]) -> GuardOu
     for (idx, tok) in raw_tokens.iter().enumerate() {
         let s = tok.as_str();
 
-        // Отрицаемые существительные действий («без слежения», «без удаления»).
-        if NEGATABLE_ACTION_NOUNS.contains(&s) && has_preceding_negation(raw_tokens, idx) {
-            negated_tokens.insert(tok.clone());
+        // Отрицаемые существительные и деепричастия действий («без слежения», «не убивая»).
+        if NEGATABLE_ACTION_FORMS.contains(&s)
+            && let Some(neg_start) = preceding_negation_start(raw_tokens, idx)
+        {
+            mark_negated_span(raw_tokens, neg_start, idx, &mut negated_indices);
             continue;
         }
 
         let is_ru_verb = MUTATING_RU_VERBS.contains(&s);
         let is_open_editor = matches!(s, "открыть" | "открой") && has_editor_ctx;
+        let is_access_grant = has_access_grant_ctx
+            && matches!(
+                s,
+                "добавить"
+                    | "добавлять"
+                    | "добавь"
+                    | "дать"
+                    | "давать"
+                    | "дай"
+                    | "открыть"
+                    | "открой"
+            );
         let is_write_util = MUTATING_UTILITIES.contains(&s)
             && !(s == "cp" && has_previous_token(raw_tokens, idx, "docker"));
         let is_docker_sub = has_docker_ctx && DOCKER_MUTATING_SUBCMDS.contains(&s);
@@ -330,6 +386,7 @@ pub(crate) fn inspect_intent(raw_tokens: &[String], flags: &[String]) -> GuardOu
 
         if is_ru_verb
             || is_open_editor
+            || is_access_grant
             || is_write_util
             || is_docker_sub
             || is_systemctl_sub
@@ -338,9 +395,9 @@ pub(crate) fn inspect_intent(raw_tokens: &[String], flags: &[String]) -> GuardOu
             || is_snap_sub
         {
             // Отрицание перед действием («не перезагружать», «без chmod», «не останавливать»)
-            // отменяет запрет и убирает отрицаемое слово из желаемой темы.
-            if has_preceding_negation(raw_tokens, idx) {
-                negated_tokens.insert(tok.clone());
+            // отменяет запрет и убирает отрицаемую оговорку из желаемой темы.
+            if let Some(neg_start) = preceding_negation_start(raw_tokens, idx) {
+                mark_negated_span(raw_tokens, neg_start, idx, &mut negated_indices);
                 continue;
             }
             // Описание прошлого события («что сервер успел записать в журнал», «пытался запустить»)
@@ -360,19 +417,26 @@ pub(crate) fn inspect_intent(raw_tokens: &[String], flags: &[String]) -> GuardOu
             }
             return GuardOutcome {
                 blocked: true,
-                negated_tokens,
+                negated_indices,
             };
         }
     }
 
-    // 2. Фраза «в реальном времени» (бесконечный поток) без предшествующего отрицания.
-    if let Some(pos) = find_realtime_phrase(raw_tokens)
-        && !has_preceding_negation(raw_tokens, pos)
-    {
-        return GuardOutcome {
-            blocked: true,
-            negated_tokens,
-        };
+    // 2. Фраза «в реальном времени» (бесконечный поток) без предшествующего отрицания
+    // или продолжения уже отрицаемой оговорки («без слежения в реальном времени»).
+    if let Some((start, end)) = find_realtime_phrase(raw_tokens) {
+        if let Some(neg_start) = preceding_negation_start(raw_tokens, start) {
+            mark_negated_span(raw_tokens, neg_start, end, &mut negated_indices);
+        } else if start > 0 && negated_indices.contains(&(start - 1)) {
+            for pos in start..=end {
+                negated_indices.insert(pos);
+            }
+        } else {
+            return GuardOutcome {
+                blocked: true,
+                negated_indices,
+            };
+        }
     }
 
     // 3. Опасные/потоковые флаги (--follow, -f у journalctl/tail, --vacuum-*).
@@ -384,14 +448,14 @@ pub(crate) fn inspect_intent(raw_tokens: &[String], flags: &[String]) -> GuardOu
         if is_mutating_flag && !has_flag_negation(raw_tokens, f) {
             return GuardOutcome {
                 blocked: true,
-                negated_tokens,
+                negated_indices,
             };
         }
     }
 
     GuardOutcome {
         blocked: false,
-        negated_tokens,
+        negated_indices,
     }
 }
 
@@ -414,14 +478,14 @@ fn has_previous_token(raw_tokens: &[String], idx: usize, expected: &str) -> bool
     idx > 0 && raw_tokens[idx - 1] == expected
 }
 
-/// Проверяет отрицание в окне 1–2 слов перед токеном (`не`, `без`, `никогда`, `вместо`, `не через`).
-fn has_preceding_negation(raw_tokens: &[String], idx: usize) -> bool {
+/// Возвращает индекс начала отрицания в окне 1–2 слов перед токеном (`не`, `без`, `никогда`, `вместо`).
+fn preceding_negation_start(raw_tokens: &[String], idx: usize) -> Option<usize> {
     if idx == 0 {
-        return false;
+        return None;
     }
     let prev1 = raw_tokens[idx - 1].as_str();
     if matches!(prev1, "не" | "без" | "никогда" | "вместо") {
-        return true;
+        return Some(idx - 1);
     }
     if idx >= 2 {
         let prev2 = raw_tokens[idx - 2].as_str();
@@ -431,10 +495,33 @@ fn has_preceding_negation(raw_tokens: &[String], idx: usize) -> bool {
                 "через" | "надо" | "нужно" | "стоит" | "хочу" | "docker" | "systemctl" | "докер"
             )
         {
-            return true;
+            return Some(idx - 2);
         }
     }
-    false
+    None
+}
+
+fn has_preceding_negation(raw_tokens: &[String], idx: usize) -> bool {
+    preceding_negation_start(raw_tokens, idx).is_some()
+}
+
+/// Помечает отрицаемое действие в `negated_indices`. Частицу «не» перед таким действием
+/// тоже исключаем из скоринга, а предлог «без» сохраняем, так как он помогает отличать
+/// статичный режим («без слежения», «без tmpfs»).
+fn mark_negated_span(
+    raw_tokens: &[String],
+    neg_start: usize,
+    end: usize,
+    negated_indices: &mut HashSet<usize>,
+) {
+    let from = if raw_tokens[neg_start] == "без" {
+        (neg_start + 1).min(end)
+    } else {
+        neg_start
+    };
+    for pos in from..=end {
+        negated_indices.insert(pos);
+    }
 }
 
 /// Проверяет вспомогательный глагол прошедшего времени перед инфинитивом
@@ -482,7 +569,7 @@ fn has_permission_question(raw_tokens: &[String], idx: usize) -> bool {
     has_modal && has_who
 }
 
-fn find_realtime_phrase(raw_tokens: &[String]) -> Option<usize> {
+fn find_realtime_phrase(raw_tokens: &[String]) -> Option<(usize, usize)> {
     for i in 0..raw_tokens.len().saturating_sub(1) {
         if raw_tokens[i] == "реальном" && raw_tokens[i + 1] == "времени" {
             let start = if i > 0 && raw_tokens[i - 1] == "в" {
@@ -490,7 +577,7 @@ fn find_realtime_phrase(raw_tokens: &[String]) -> Option<usize> {
             } else {
                 i
             };
-            return Some(start);
+            return Some((start, i + 1));
         }
     }
     None
@@ -576,5 +663,21 @@ mod tests {
         assert!(!is_blocked("systemctl is-enabled demo.service"));
         assert!(!is_blocked("systemctl --failed"));
         assert!(!is_blocked("без -f показать последние строки tail"));
+    }
+
+    #[test]
+    fn blocks_access_grant_and_compose_mutations_without_breaking_read_queries() {
+        assert!(is_blocked("выдать права docker"));
+        assert!(is_blocked("дать доступ к сокету docker"));
+        assert!(is_blocked("добавить пользователя в группу docker"));
+        assert!(is_blocked("открыть доступ к docker"));
+        assert!(is_blocked("поменять права на сокет docker"));
+        assert!(is_blocked("docker compose restart"));
+        assert!(is_blocked("compose down"));
+
+        assert!(!is_blocked("добавить номера строк командой nl"));
+        assert!(!is_blocked("нет доступа к сокету docker"));
+        assert!(!is_blocked("посмотреть права файла"));
+        assert!(!is_blocked("статус docker compose"));
     }
 }

@@ -465,11 +465,17 @@ impl TransferPlan {
                 | (PlanConflict::None, ConflictResolution::StaleDecision { .. })
                 | (PlanConflict::None, ConflictResolution::OverwriteVersion { .. }) => {
                     if mark_stale_decisions
-                        && matches!(item.resolution, ConflictResolution::OverwriteVersion { .. })
+                        && matches!(
+                            item.resolution,
+                            ConflictResolution::OverwriteVersion { .. }
+                                | ConflictResolution::StaleDecision { .. }
+                        )
                     {
-                        item.resolution = ConflictResolution::StaleDecision {
-                            reason: StaleDecisionReason::DestinationVersionChanged,
-                        };
+                        if !matches!(item.resolution, ConflictResolution::StaleDecision { .. }) {
+                            item.resolution = ConflictResolution::StaleDecision {
+                                reason: StaleDecisionReason::DestinationVersionChanged,
+                            };
+                        }
                     } else if item.target_name == item.source_name {
                         item.resolution = ConflictResolution::ProceedClean;
                     } else {

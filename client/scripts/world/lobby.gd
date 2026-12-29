@@ -324,7 +324,11 @@ func _stairs() -> void:
 		rack.rotation.y = PI * 0.5
 		add_child(rack)
 		rack.setup("pit-%d" % k, "AB"[k] + "01", "web" if k else "compute", Color(0.055, 0.40, 0.44), 3 + k)
-		rack.set_state(Rack.RUNNING)
+		if feeds:
+			rack.observe(feeds.racks)
+			spots.append({"id": "rack:" + str(rack.name), "kind": "racks", "code": str(rack.name),
+				"point": rack.position - rack.basis.z * 0.62 + Vector3(0, 1.1, 0), "reach": 1.1,
+				"title": "Стойка " + str(rack.name), "note": "Контейнеры Docker" if k else "Службы systemd"})
 		for part in rack.get_children():
 			part.set_meta("zones", 2)
 	for item: Array in [[Vector3(PIT.position.x + 1.2, -0.05, PIT.get_center().y), Color(1.0, 0.95, 0.88), 0.55, 3.0], [Vector3(far - 1.75, PIT_FLOOR + 1.75, PIT.get_center().y), Color(0.74, 0.92, 1.0), 1.5, 3.6]]:

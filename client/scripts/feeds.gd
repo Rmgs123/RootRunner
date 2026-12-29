@@ -10,6 +10,7 @@ signal arranged
 signal rebuilt
 
 const Overview := preload("res://scripts/overview.gd")
+const RackMonitor := preload("res://scripts/rack_monitor.gd")
 const Terminal := preload("res://scripts/terminal.gd")
 const LiveTerminal := preload("res://scripts/live_terminal.gd")
 
@@ -21,6 +22,8 @@ const MOST := 24
 var record := {}
 var freshness := ""
 var overview := Overview.new()
+var racks := RackMonitor.new()
+var _watching := false
 ## Учебные или настоящие терминалы, вид ввода и вывода у них общий.
 var terminals: Array[RefCounted] = []
 ## Источник настоящих сведений. Назначается до open().
@@ -44,10 +47,26 @@ func open(entry: Dictionary, words: String) -> void:
 	freshness = words
 	if live():
 		core.world_changed.connect(_on_world)
+		core.racks_changed.connect(_on_racks)
 		core.lost.connect(_on_lost)
 		_on_world(record.id)
 	else:
 		overview.open()
+		if known():
+			racks.demo()
+			if status() == "stale":
+				racks.stale()
+
+
+func watch_racks() -> void:
+	if live() and not _watching:
+		_watching = true
+		core.api.watch_racks(record.id)
+
+
+func _on_racks(id: String) -> void:
+	if id == record.get("id", "") and _fresh and _watching:
+		racks.take(core.api.racks(id))
 
 
 func live() -> bool:
@@ -59,8 +78,11 @@ func _on_world(id: String) -> void:
 	if id != record.get("id", ""):
 		return
 	var world: Dictionary = core.api.world(id)
+	if _watching and not _fresh and world.fresh:
+		core.api.watch_racks(id)
 	_fresh = world.fresh
 	if not _fresh:
+		racks.stale()
 		_refresh()
 		return
 	var plan := func(item: Dictionary) -> Array: return [item.name, item.room, item.floor, item.active, item.stage]
@@ -79,6 +101,7 @@ func _on_world(id: String) -> void:
 func _on_lost(id: String) -> void:
 	if id == record.get("id", ""):
 		_fresh = false
+		racks.stale()
 		_refresh()
 
 

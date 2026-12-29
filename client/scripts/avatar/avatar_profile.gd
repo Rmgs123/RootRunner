@@ -55,6 +55,29 @@ func open(path: String) -> bool:
 	return true
 
 
+## Ещё один такой же персонаж. Сетка и текстуры общие, поза, лицо и место ног в материалах ткани — свои.
+func copy() -> RefCounted:
+	var out: RefCounted = get_script().new()
+	out.data = data
+	out.folder = folder
+	out.scene = scene.duplicate()
+	out.skeleton = out.scene.get_node(scene.get_path_to(skeleton))
+	for node in head_meshes:
+		out.head_meshes.append(out.scene.get_node(scene.get_path_to(node)))
+	for node in body_meshes:
+		out.body_meshes.append(out.scene.get_node(scene.get_path_to(node)))
+	if data.get("skirts", []):
+		for node: MeshInstance3D in out.body_meshes:
+			for k in node.mesh.get_surface_count():
+				var mat := node.get_surface_override_material(k)
+				if mat:
+					mat = mat.duplicate()
+					if mat.next_pass:
+						mat.next_pass = mat.next_pass.duplicate()
+					node.set_surface_override_material(k, mat)
+	return out
+
+
 func _fail(text: String) -> bool:
 	problem = text
 	if scene:
@@ -82,6 +105,8 @@ func _materials(node: MeshInstance3D) -> void:
 		for key: String in ["edge", "softness", "cutoff", "unlit_mix"]:
 			if rule.has(key):
 				mat.set_shader_parameter(key, rule[key])
+		if rule.get("inside", false):
+			mat.set_shader_parameter("inside", true)
 		if rule.has("shade_tint"):
 			mat.set_shader_parameter("shade_tint", Color(rule.shade_tint))
 		if rule.has("outline"):

@@ -11,7 +11,7 @@ use crate::text::{
     is_stopword, normalize, stem_ru, tokenize_normalized,
 };
 
-const UTILITY_WEIGHT: f64 = 1.5;
+const UTILITY_WEIGHT: f64 = 1.85;
 const KEYWORD_WEIGHT: f64 = 1.4;
 const TITLE_WEIGHT: f64 = 1.0;
 const FLAG_WEIGHT: f64 = 0.95;
@@ -22,6 +22,8 @@ const EXPECT_TEXT_WEIGHT: f64 = 0.35;
 const EXACT_KEYWORD_BONUS: f64 = 2.5;
 const BASE_CARD_BONUS: f64 = 0.25;
 const PRIMARY_PLACE_BONUS: f64 = 0.80;
+const NAMED_TARGET_BONUS: f64 = 0.80;
+const UNSEEN_TARGET_IDF: f64 = 0.90;
 
 const STEM_FACTOR: f64 = 0.85;
 const TYPO1_FACTOR: f64 = 0.65;
@@ -29,11 +31,13 @@ const TYPO2_FACTOR: f64 = 0.50;
 
 const MIN_SCORE: f64 = 4.5;
 const MIN_COVERAGE: f64 = 0.35;
+const SINGLE_TOKEN_MIN_SCORE: f64 = 2.6;
 
 // В контексте конкретного места 3D-мира (уже суженный набор карточек) допускается
 // чуть более мягкий порог для коротких контекстных запросов вроде «что запущено» или «порты».
 const PLACE_MIN_SCORE: f64 = 3.2;
 const PLACE_MIN_COVERAGE: f64 = 0.32;
+const PLACE_SINGLE_TOKEN_MIN_SCORE: f64 = 2.2;
 
 // Мягкий относительный порог для 2-й и следующих карточек после уверенного прохождения лидера.
 const SECONDARY_RATIO: f64 = 0.55;
@@ -142,6 +146,7 @@ impl FieldTokens {
 struct IndexedDoc {
     card_index: usize,
     is_base: bool,
+    has_named_target: bool,
     title: FieldTokens,
     keywords: FieldTokens,
     utility: FieldTokens,
@@ -159,6 +164,8 @@ pub(crate) struct SearchIndex {
     docs: Vec<IndexedDoc>,
     idf_stem: HashMap<String, f64>,
     idf_flag: HashMap<String, f64>,
+    known_ascii: HashSet<String>,
+    known_ascii_fuzzy: Vec<Vec<char>>,
     default_idf: f64,
 }
 
@@ -167,6 +174,7 @@ impl SearchIndex {
         let mut docs = Vec::with_capacity(cards.len());
         let mut df_stem: HashMap<String, usize> = HashMap::new();
         let mut df_flag: HashMap<String, usize> = HashMap::new();
+        let mut known_ascii: HashSet<String> = HashSet::new();
 
         for (card_index, card) in cards.iter().enumerate() {
             let title_raw: HashSet<String> = doc_content_tokens(&card.title).into_iter().collect();
@@ -202,6 +210,11 @@ impl SearchIndex {
                 &explanation,
                 &expect_text,
             ] {
+                for tok in &field.raw {
+                    if tok.is_ascii() {
+                        known_ascii.insert(tok.clone());
+                    }
+                }
                 for st in &field.stems {
                     doc_stems.insert(st.as_str());
                 }
@@ -213,9 +226,13 @@ impl SearchIndex {
                 *df_flag.entry(fl.clone()).or_insert(0) += 1;
             }
 
+            let has_named_target =
+                card.command.contains("demo.service") || card.command.contains("demo-web");
+
             docs.push(IndexedDoc {
                 card_index,
                 is_base: card_index < BASE_CARD_COUNT,
+                has_named_target,
                 title,
                 keywords,
                 utility,
@@ -238,11 +255,22 @@ impl SearchIndex {
             .into_iter()
             .map(|(fl, c)| (fl, ((n + 1.0) / (c as f64 + 1.0)).ln() + 1.0))
             .collect();
+        let known_ascii_fuzzy = known_ascii
+            .iter()
+            .filter_map(|tok| {
+                let chars: Vec<char> = tok.chars().collect();
+                (4..=MAX_FUZZY_CHARS)
+                    .contains(&chars.len())
+                    .then_some(chars)
+            })
+            .collect();
 
         Self {
             docs,
             idf_stem,
             idf_flag,
+            known_ascii,
+            known_ascii_fuzzy,
             default_idf,
         }
     }
@@ -279,11 +307,26 @@ impl SearchIndex {
             return Vec::new();
         }
 
-        // Оставляем только значимые токены, исключая стоп-слова и явно отрицаемые
-        // действия изменения/слежения («не перезагружать», «без слежения»).
+        // Оставляем только значимые токены, исключая стоп-слова, явно отрицаемые
+        // оговорки изменения/слежения («не перезагружать», «без слежения в реальном времени»)
+        // и однобуквенные дубли коротких флагов вроде `-u`, `-h`, `-a`, уже учтённых в `q_flags`.
         let filtered: Vec<String> = raw_tokens
             .into_iter()
-            .filter(|t| !is_stopword(t) && !guard.negated_tokens.contains(t))
+            .enumerate()
+            .filter_map(|(idx, t)| {
+                if is_stopword(&t)
+                    || guard.negated_indices.contains(&idx)
+                    || (t.len() == 1
+                        && t.is_ascii()
+                        && q_flags
+                            .iter()
+                            .any(|f| f.len() == 2 && f.starts_with('-') && f[1..] == t))
+                {
+                    None
+                } else {
+                    Some(t)
+                }
+            })
             .collect();
         let q_toks = unique_vec(expand_alnum_tokens(filtered), MAX_QUERY_TOKENS);
         if q_toks.is_empty() && q_flags.is_empty() {
@@ -292,13 +335,25 @@ impl SearchIndex {
 
         let mut prepared_tokens = Vec::with_capacity(q_toks.len());
         let mut total_idf = 0.0_f64;
+        let has_cyrillic_query = q_toks.iter().any(|t| has_cyrillic(t));
+        let mut has_unseen_target_name = false;
 
         for tok in q_toks {
             let st = stem_ru(&tok);
-            let t_idf = self.idf_stem.get(&st).copied().unwrap_or(self.default_idf);
             let chars: Vec<char> = tok.chars().collect();
             let st_chars: Vec<char> = st.chars().collect();
             let is_cyr = has_cyrillic(&tok);
+            let is_unseen_target = has_cyrillic_query
+                && !is_cyr
+                && chars.len() >= 3
+                && tok.bytes().any(|b| b.is_ascii_alphabetic())
+                && !self.is_known_ascii(&tok, &chars);
+            let t_idf = if is_unseen_target {
+                has_unseen_target_name = true;
+                UNSEEN_TARGET_IDF
+            } else {
+                self.idf_stem.get(&st).copied().unwrap_or(self.default_idf)
+            };
             total_idf += t_idf;
             prepared_tokens.push((tok, st, chars, st_chars, is_cyr, t_idf));
         }
@@ -314,7 +369,10 @@ impl SearchIndex {
             return Vec::new();
         }
 
-        let mut candidates: Vec<(f64, f64, usize)> = Vec::with_capacity(self.docs.len());
+        let is_single_token_query = prepared_tokens.len() == 1 && prepared_flags.is_empty();
+        // (score, coverage, card_index, has_token_match, strong_hit)
+        let mut candidates: Vec<(f64, f64, usize, bool, bool)> =
+            Vec::with_capacity(self.docs.len());
 
         for doc in &self.docs {
             if let Some((allowed_mask, _)) = place_filter
@@ -322,24 +380,26 @@ impl SearchIndex {
             {
                 continue;
             }
-            let mut score = 0.0_f64;
+            let mut token_score = 0.0_f64;
+            let mut flag_score = 0.0_f64;
             let mut matched_idf = 0.0_f64;
+            let mut strong_hit = false;
 
             for (q_tok, q_st, q_chars, q_st_chars, is_cyr, t_idf) in &prepared_tokens {
                 let mut best_weighted = 0.0_f64;
                 let mut best_factor = 0.0_f64;
 
                 let fields = [
-                    (&doc.utility, UTILITY_WEIGHT),
-                    (&doc.keywords, KEYWORD_WEIGHT),
-                    (&doc.title, TITLE_WEIGHT),
-                    (&doc.command, CMD_TOKEN_WEIGHT),
-                    (&doc.expect, EXPECT_WEIGHT),
-                    (&doc.explanation, EXPLANATION_WEIGHT),
-                    (&doc.expect_text, EXPECT_TEXT_WEIGHT),
+                    (&doc.utility, UTILITY_WEIGHT, true),
+                    (&doc.keywords, KEYWORD_WEIGHT, true),
+                    (&doc.title, TITLE_WEIGHT, true),
+                    (&doc.command, CMD_TOKEN_WEIGHT, false),
+                    (&doc.expect, EXPECT_WEIGHT, false),
+                    (&doc.explanation, EXPLANATION_WEIGHT, false),
+                    (&doc.expect_text, EXPECT_TEXT_WEIGHT, false),
                 ];
 
-                for (field, weight) in fields {
+                for (field, weight, is_primary_field) in fields {
                     // Поля идут по убыванию веса: если даже идеальное совпадение не улучшит
                     // ни взвешенный балл, ни долю покрытия, остальные поля можно не проверять.
                     if best_weighted >= weight && best_factor >= STEM_FACTOR {
@@ -350,6 +410,9 @@ impl SearchIndex {
                     let factor =
                         field.match_token(q_tok, q_st, q_chars, q_st_chars, *is_cyr, allow_fuzzy);
                     if factor > 0.0 {
+                        if is_primary_field && factor >= STEM_FACTOR {
+                            strong_hit = true;
+                        }
                         let weighted = factor * weight;
                         if weighted > best_weighted {
                             best_weighted = weighted;
@@ -361,7 +424,7 @@ impl SearchIndex {
                 }
 
                 if best_weighted > 0.0 {
-                    score += *t_idf * best_weighted;
+                    token_score += *t_idf * best_weighted;
                     let cov_factor = if best_factor >= STEM_FACTOR {
                         1.0
                     } else {
@@ -373,10 +436,13 @@ impl SearchIndex {
 
             for (fl, fl_idf) in &prepared_flags {
                 if doc.flags.contains(fl) {
-                    score += *fl_idf * FLAG_WEIGHT;
+                    flag_score += *fl_idf * FLAG_WEIGHT;
                     matched_idf += *fl_idf * 0.5;
                 }
             }
+
+            let mut score = token_score + flag_score;
+            let has_token_match = token_score > 0.0;
 
             if score > 0.0 {
                 if doc.kw_phrases.iter().any(|ph| ph == &q_norm) {
@@ -384,6 +450,9 @@ impl SearchIndex {
                 }
                 if doc.is_base {
                     score += BASE_CARD_BONUS;
+                }
+                if has_unseen_target_name && has_token_match && doc.has_named_target {
+                    score += NAMED_TARGET_BONUS;
                 }
                 if let Some((_, primary_mask)) = place_filter
                     && primary_mask.get(doc.card_index).copied().unwrap_or(false)
@@ -393,8 +462,13 @@ impl SearchIndex {
             }
 
             let coverage = matched_idf / total_idf;
-            if score >= SECONDARY_MIN_SCORE && coverage >= SECONDARY_MIN_COVERAGE {
-                candidates.push((score, coverage, doc.card_index));
+            let min_cand_score = if is_single_token_query && strong_hit && coverage >= 0.99 {
+                PLACE_SINGLE_TOKEN_MIN_SCORE
+            } else {
+                SECONDARY_MIN_SCORE
+            };
+            if score >= min_cand_score && coverage >= SECONDARY_MIN_COVERAGE {
+                candidates.push((score, coverage, doc.card_index, has_token_match, strong_hit));
             }
         }
 
@@ -402,32 +476,57 @@ impl SearchIndex {
             return Vec::new();
         }
 
+        // Если в запросе были слова помимо флагов и нашлись совпадения по словам,
+        // отсеиваем карточки, попавшие случайно только по общему короткому флагу (-h, -a, -u).
+        if !prepared_tokens.is_empty() && candidates.iter().any(|c| c.3) {
+            candidates.retain(|c| c.3);
+        }
+
         candidates.sort_by(|a, b| {
             let sa = (a.0 * 1_000_000.0).round() as i64;
             let sb = (b.0 * 1_000_000.0).round() as i64;
             Reverse(sa)
                 .cmp(&Reverse(sb))
+                .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| cards[a.2].id.cmp(&cards[b.2].id))
         });
 
-        let (min_score, min_coverage) = if place_filter.is_some() {
+        let (base_min_score, min_coverage) = if place_filter.is_some() {
             (PLACE_MIN_SCORE, PLACE_MIN_COVERAGE)
         } else {
             (MIN_SCORE, MIN_COVERAGE)
         };
 
-        let (top_score, top_cov, _) = candidates[0];
+        let (top_score, top_cov, _, _, top_strong) = candidates[0];
+        let min_score = if is_single_token_query && top_strong && top_cov >= 0.99 {
+            if place_filter.is_some() {
+                PLACE_SINGLE_TOKEN_MIN_SCORE
+            } else {
+                SINGLE_TOKEN_MIN_SCORE
+            }
+        } else {
+            base_min_score
+        };
+
         if top_score < min_score || top_cov < min_coverage {
             return Vec::new();
         }
 
-        let secondary_floor = (top_score * SECONDARY_RATIO).max(SECONDARY_MIN_SCORE);
+        let secondary_min = if is_single_token_query && top_strong && top_cov >= 0.99 {
+            min_score
+        } else {
+            SECONDARY_MIN_SCORE
+        };
+        let secondary_floor = (top_score * SECONDARY_RATIO).max(secondary_min);
         let mut out = Vec::with_capacity(limit.min(candidates.len()));
         out.push(candidates[0].2);
 
-        for &(score, coverage, card_index) in candidates.iter().skip(1) {
+        for &(score, coverage, card_index, _, strong) in candidates.iter().skip(1) {
             if out.len() >= limit {
                 break;
+            }
+            if is_single_token_query && !strong {
+                continue;
             }
             if (score >= min_score && coverage >= min_coverage)
                 || (score >= secondary_floor && coverage >= SECONDARY_MIN_COVERAGE)
@@ -437,6 +536,29 @@ impl SearchIndex {
         }
 
         out
+    }
+
+    fn is_known_ascii(&self, tok: &str, chars: &[char]) -> bool {
+        if self.known_ascii.contains(tok) || self.idf_stem.contains_key(tok) {
+            return true;
+        }
+        let len = chars.len();
+        if !(4..=MAX_FUZZY_CHARS).contains(&len) {
+            return false;
+        }
+        let first = chars[0];
+        for cand in &self.known_ascii_fuzzy {
+            if len.abs_diff(cand.len()) > 1 {
+                continue;
+            }
+            if len == 4 && first != cand[0] {
+                continue;
+            }
+            if damerau_levenshtein(chars, cand, 1) <= 1 {
+                return true;
+            }
+        }
+        false
     }
 }
 

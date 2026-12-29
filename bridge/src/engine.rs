@@ -18,7 +18,7 @@ use rootrunner_core::{
     ssh::{Error, Profile, Remote, SecretKind, Secrets, Terminal as Channel, inspect_host_key},
 };
 use rootrunner_terminal::{
-    Key, Limits, Modifiers, PastePlan, ScreenUpdate, Size, Terminal as Screen,
+    Key, Limits, Modifiers, PastePlan, ScreenUpdate, SessionState, Size, Terminal as Screen,
 };
 use serde_json::Value;
 use tokio::{
@@ -32,7 +32,7 @@ use crate::{
     desk::Desk,
     lines::{Lines, Seat},
     people::{Crowd, attend, mark},
-    store::{Refusal, Server, Store},
+    store::{Path as Route, Refusal, Server, Store},
     world::{World, follow},
 };
 
@@ -58,6 +58,15 @@ pub enum Event {
         id: u64,
         serial: i64,
         event: &'static str,
+        /// Узел, на котором вход остановился: 0 — сам сервер.
+        hop: usize,
+    },
+    /// Первые passed узлов пути из total ответили и приняли вход.
+    Node {
+        id: u64,
+        serial: i64,
+        passed: usize,
+        total: usize,
     },
     SecretRequired {
         id: u64,
@@ -90,6 +99,9 @@ pub enum Event {
     },
     /// Агент сообщил новое или замолчал.
     World {
+        id: u64,
+    },
+    Racks {
         id: u64,
     },
     /// Кто-то пришёл, ушёл или сдвинулся.
@@ -138,6 +150,7 @@ pub struct Term {
     /// Событие об изменении уже отправлено и ещё не прочитано.
     told: AtomicBool,
     reason: Mutex<&'static str>,
+    /// При совместном доступе первым всегда берём screen.
     paste: Mutex<Option<Vec<u8>>>,
     task: Mutex<Option<AbortHandle>>,
 }
@@ -158,13 +171,33 @@ impl Term {
         }
     }
 
-    fn send(&self, bytes: Vec<u8>) -> bool {
-        if bytes.is_empty() {
+    fn enqueue(&self, screen: &mut Screen, bytes: Vec<u8>, name: &str, out: &Out) -> bool {
+        if bytes.is_empty()
+            || screen.state() != SessionState::Active
+            || self.input.send(Input::Bytes(bytes)).is_err()
+        {
             return false;
         }
-        // Ввод возвращает к последним строкам, как в любом терминале.
-        held(&self.screen).scroll_to_bottom();
-        self.input.send(Input::Bytes(bytes)).is_ok()
+        // Эхо может быть выключено. Тогда сервер не пришлёт обновление сам.
+        if screen.scroll().offset > 0 {
+            screen.scroll_to_bottom();
+            self.tell(name, out);
+        }
+        true
+    }
+
+    fn feed(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut screen = self.screen();
+        let before = screen.modes();
+        screen.feed(bytes);
+        let after = screen.modes();
+        // Могла смениться программа или способ передачи многострочного текста.
+        if before.bracketed_paste != after.bracketed_paste
+            || before.alternate_screen != after.alternate_screen
+        {
+            *held(&self.paste) = None;
+        }
+        screen.take_responses()
     }
 }
 
@@ -174,10 +207,13 @@ pub(crate) struct Open {
     /// Канал файлов и домашняя папка. Открываются при первой просьбе.
     pub files: Arc<OnceCell<(Machine, String)>>,
     pub world: Arc<Mutex<World>>,
+    pub racks: Arc<Mutex<Value>>,
     pub crowd: Arc<Crowd>,
     lines: Arc<Lines>,
     /// Для нового входа после установки, чтобы не спрашивать пароль второй раз. Живёт вместе с соединением.
     secrets: Secrets,
+    /// Промежуточные записи, через которые вошли. Новый вход идёт тем же путём.
+    hops: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -193,6 +229,7 @@ pub(crate) struct Slot {
     watch: Option<AbortHandle>,
     /// Наблюдение за миром.
     follow: Option<AbortHandle>,
+    pub racks: Option<AbortHandle>,
     /// Канал участников.
     attend: Option<AbortHandle>,
     /// Работа с пакетом.
@@ -205,6 +242,7 @@ impl Drop for Slot {
             &self.busy,
             &self.watch,
             &self.follow,
+            &self.racks,
             &self.attend,
             &self.work,
         ];
@@ -212,6 +250,14 @@ impl Drop for Slot {
             task.abort();
         }
     }
+}
+
+struct Seen {
+    fingerprint: String,
+    /// Запись и её узел. У составленного пути переход принадлежит другой записи.
+    owner: (u64, usize),
+    host: String,
+    port: u16,
 }
 
 /// Общее состояние движка и его задач.
@@ -224,8 +270,8 @@ pub(crate) struct Shared {
     pub local: OnceCell<Machine>,
     /// О панели или копировании уже сообщено, клиент ещё не прочитал.
     told: [AtomicBool; 3],
-    /// Последний ключ, который показал сервер: (запись, узел) → отпечаток.
-    seen: Mutex<HashMap<(u64, usize), String>>,
+    /// Последний ключ, который показал сервер: (запись, узел пути) → отпечаток и узел, у которого его сохранить.
+    seen: Mutex<HashMap<(u64, usize), Seen>>,
     mark: u64,
 }
 
@@ -325,8 +371,12 @@ impl Engine {
         }
     }
 
-    fn server(&self, id: u64) -> Option<Server> {
-        held(&self.shared.store).as_ref()?.find(id).cloned()
+    /// Путь к записи через другие записи, см. store.rs.
+    pub fn route(&self, id: u64, hops: &[u64]) -> Result<Route, &'static str> {
+        held(&self.shared.store)
+            .as_ref()
+            .ok_or("profile")?
+            .path(id, hops)
     }
 
     fn edit<T>(&self, edit: impl FnOnce(&mut Store) -> T) -> Option<T> {
@@ -348,8 +398,8 @@ impl Engine {
         self.edit(|s| s.remove(id)).unwrap_or(false)
     }
 
-    pub fn ask_host_key(&self, id: u64, secrets: Secrets) {
-        let Some(server) = self.server(id) else {
+    pub fn ask_host_key(&self, id: u64, hops: &[u64], secrets: Secrets) {
+        let Ok(Route { server, from, .. }) = self.route(id, hops) else {
             return;
         };
         let shared = self.shared.clone();
@@ -360,7 +410,15 @@ impl Engine {
             let label = |hop| server.hop(hop).map(|n| n.label()).unwrap_or_default();
             shared.out.say(match answer {
                 Ok(Some(key)) => {
-                    held(&shared.seen).insert((id, key.hop), key.fingerprint.clone());
+                    if let (Some(node), Some(owner)) = (server.hop(key.hop), from.get(key.hop)) {
+                        let seen = Seen {
+                            fingerprint: key.fingerprint.clone(),
+                            owner: *owner,
+                            host: node.host.clone(),
+                            port: node.port,
+                        };
+                        held(&shared.seen).insert((id, key.hop), seen);
+                    }
                     let saved = key.saved.unwrap_or_default();
                     Event::HostKey {
                         id,
@@ -403,14 +461,21 @@ impl Engine {
 
     /// Сохраняет только тот отпечаток, который сервер показал последним.
     pub fn trust_host_key(&self, id: u64, hop: usize, fingerprint: &str) -> bool {
-        if held(&self.shared.seen)
-            .get(&(id, hop))
-            .is_none_or(|seen| seen != fingerprint)
-        {
-            return false;
-        }
-        self.edit(|s| s.trust(id, hop, fingerprint))
-            .unwrap_or(false)
+        let owner = match held(&self.shared.seen).get(&(id, hop)) {
+            Some(seen) if seen.fingerprint == fingerprint => {
+                (seen.owner, seen.host.clone(), seen.port)
+            }
+            _ => return false,
+        };
+        let ((id, hop), host, port) = owner;
+        self.edit(|s| {
+            // Запись могли поправить, пока пользователь сверял ключ: к новому адресу он не относится.
+            s.find(id)
+                .and_then(|server| server.hop(hop))
+                .is_some_and(|node| node.host == host && node.port == port)
+                && s.trust(id, hop, fingerprint)
+        })
+        .unwrap_or(false)
     }
 
     // --- Соединение
@@ -427,13 +492,17 @@ impl Engine {
         }
     }
 
-    pub fn connect(&self, id: u64, serial: i64, secrets: Secrets) {
-        let Some(server) = self.server(id) else {
-            return self.shared.out.say(Event::Link {
-                id,
-                serial,
-                event: "link_lost",
-            });
+    pub fn connect(&self, id: u64, hops: &[u64], serial: i64, secrets: Secrets) {
+        let Route { server, hops, .. } = match self.route(id, hops) {
+            Ok(route) => route,
+            Err(event) => {
+                return self.shared.out.say(Event::Link {
+                    id,
+                    serial,
+                    event,
+                    hop: 0,
+                });
+            }
         };
         let shared = self.shared.clone();
         // Прежнее соединение этой записи закрывается: второго входа под тем же номером нет.
@@ -441,7 +510,8 @@ impl Engine {
         let task = self.runtime.spawn(async move {
             match enter(&shared, &server, serial, secrets.clone()).await {
                 Ok((remote, attempt, event)) => {
-                    let open = Open::new(remote, attempt, server, shared.version.clone(), secrets);
+                    let version = shared.version.clone();
+                    let open = Open::new(remote, attempt, server, version, secrets, hops);
                     shared.opened(id, serial, open, event).await;
                 }
                 Err(refused) => {
@@ -453,6 +523,7 @@ impl Engine {
                             server.clone(),
                             shared.version.clone(),
                             secrets,
+                            hops,
                         );
                         held(&shared.slots).entry(id).or_default().stuck = Some(open);
                     }
@@ -469,7 +540,12 @@ impl Engine {
                             node,
                             what,
                         },
-                        None => Event::Link { id, serial, event },
+                        None => Event::Link {
+                            id,
+                            serial,
+                            event,
+                            hop,
+                        },
                     });
                 }
             }
@@ -483,10 +559,10 @@ impl Engine {
     /// Новый вход с теми же паролями: sshd показывает агента только новым соединениям.
     /// Оболочки закрываются вместе с прежним, для клиента это такой же обрыв.
     pub fn renew(&mut self, id: u64, serial: i64) {
-        let secrets = held(&self.shared.slots)
+        let (secrets, hops) = held(&self.shared.slots)
             .get(&id)
             .and_then(|slot| slot.open.as_ref().or(slot.stuck.as_ref()))
-            .map(|open| open.secrets.clone())
+            .map(|open| (open.secrets.clone(), open.hops.clone()))
             .unwrap_or_default();
         for (name, term) in &self.terms {
             if term.profile == id && held(&term.task).is_some() {
@@ -497,7 +573,7 @@ impl Engine {
             }
         }
         self.disconnect(id);
-        self.connect(id, serial, secrets);
+        self.connect(id, &hops, serial, secrets);
     }
 
     /// Отменяет вход или запрос ключа. О соединении, которое успело открыться, клиент ещё не знает: оно закрывается.
@@ -606,26 +682,35 @@ impl Engine {
         let Some(term) = self.term(name) else {
             return false;
         };
-        let bytes = held(&term.screen).encode_text(text);
-        bytes.is_ok_and(|b| term.send(b))
+        let mut screen = term.screen();
+        let bytes = screen.encode_text(text);
+        bytes.is_ok_and(|b| term.enqueue(&mut screen, b, name, &self.shared.out))
     }
 
     pub fn key(&self, name: &str, key: Key, modifiers: Modifiers) -> bool {
         let Some(term) = self.term(name) else {
             return false;
         };
-        let bytes = held(&term.screen).encode_key(key, modifiers);
-        bytes.is_ok_and(|b| term.send(b))
+        let mut screen = term.screen();
+        let bytes = screen.encode_key(key, modifiers);
+        bytes.is_ok_and(|b| term.enqueue(&mut screen, b, name, &self.shared.out))
     }
 
     /// Одна строка уходит сразу, всё остальное ждёт подтверждения.
     pub fn paste(&self, name: &str, text: &str) -> Option<PastePlan> {
         let term = self.term(name)?;
-        let plan = held(&term.screen).prepare_paste(text).ok()?;
+        let mut screen = term.screen();
+        // Каждый новый запрос заменяет предыдущий, даже если его отклонили.
+        let mut pending = held(&term.paste);
+        *pending = None;
+        if term.input.is_closed() {
+            return None;
+        }
+        let plan = screen.prepare_paste(text).ok()?;
         if plan.needs_confirmation {
-            *held(&term.paste) = Some(plan.bytes.clone());
-        } else {
-            term.send(plan.bytes.clone());
+            *pending = Some(plan.bytes.clone());
+        } else if !term.enqueue(&mut screen, plan.bytes.clone(), name, &self.shared.out) {
+            return None;
         }
         Some(plan)
     }
@@ -634,8 +719,9 @@ impl Engine {
         let Some(term) = self.term(name) else {
             return false;
         };
+        let mut screen = term.screen();
         let bytes = held(&term.paste).take();
-        yes && bytes.is_some_and(|b| term.send(b))
+        yes && bytes.is_some_and(|b| term.enqueue(&mut screen, b, name, &self.shared.out))
     }
 
     pub fn resize(&self, name: &str, size: Size) -> bool {
@@ -675,6 +761,7 @@ impl Open {
         server: Server,
         version: Version,
         secrets: Secrets,
+        hops: Vec<u64>,
     ) -> Self {
         let remote = Arc::new(RwLock::new(remote));
         let lines = Lines::new(remote.clone(), attempt, server, version, secrets.clone());
@@ -684,8 +771,10 @@ impl Open {
             lines: Arc::new(lines),
             files: Arc::default(),
             world: Arc::default(),
+            racks: Arc::default(),
             crowd: Arc::default(),
             secrets,
+            hops,
         }
     }
 }
@@ -727,7 +816,12 @@ impl Shared {
         };
         if !alive {
             let event = "link_lost";
-            return self.out.say(Event::Link { id, serial, event });
+            return self.out.say(Event::Link {
+                id,
+                serial,
+                event,
+                hop: 0,
+            });
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -738,7 +832,12 @@ impl Shared {
         {
             self.out.say(Event::Profiles);
         }
-        self.out.say(Event::Link { id, serial, event });
+        self.out.say(Event::Link {
+            id,
+            serial,
+            event,
+            hop: 0,
+        });
         tokio::spawn(self.clone().restore(id));
     }
 
@@ -772,22 +871,52 @@ async fn enter(
     let mut remote = Remote::new(profile, shared.version.clone());
     remote.set_secrets(secrets);
     let mut phases = remote.phases();
+    let mut nodes = remote.passed();
+    let mut last = remote.passed();
+    let total = server.via.len() + 1;
+    let step = |passed: usize| {
+        shared.out.say(Event::Node {
+            id,
+            serial,
+            passed,
+            total,
+        });
+    };
+    let mut told_nodes = 0;
     let told = async {
-        while phases.changed().await.is_ok() {
-            let event = match &*phases.borrow_and_update() {
-                Phase::CheckingAgent => "checking_agent",
-                Phase::AwaitingSnapshot => "awaiting_snapshot",
-                _ => continue,
-            };
-            shared.out.say(Event::Link { id, serial, event });
+        // Узлы раньше фаз: о готовности цели нельзя узнать прежде, чем о пути к ней.
+        loop {
+            tokio::select! {
+                biased;
+                Ok(()) = nodes.changed() => {
+                    let passed = *nodes.borrow_and_update();
+                    if passed > told_nodes {
+                        told_nodes = passed;
+                        step(passed);
+                    }
+                }
+                Ok(()) = phases.changed() => {
+                    let event = match &*phases.borrow_and_update() {
+                        Phase::CheckingAgent => "checking_agent",
+                        Phase::AwaitingSnapshot => "awaiting_snapshot",
+                        _ => continue,
+                    };
+                    shared.out.say(Event::Link { id, serial, event, hop: 0 });
+                }
+                else => std::future::pending::<()>().await,
+            }
         }
-        std::future::pending::<()>().await;
     };
     let done = tokio::select! {
         biased;
         () = told => unreachable!("наблюдение за фазами не заканчивается"),
         done = remote.connect() => done,
     };
+    // Отказ мог прийти тем же шагом, что и ответ узла перед ним.
+    let passed = *last.borrow_and_update();
+    if passed > told_nodes {
+        step(passed);
+    }
     let attempt = match done {
         Ok(attempt) => attempt,
         Err(error @ (Error::AgentVersion | Error::AgentUnavailable | Error::AgentDenied)) => {
@@ -827,6 +956,9 @@ async fn guard(shared: Weak<Shared>, id: u64, remote: Arc<RwLock<Remote>>, attem
         let open = slot.open.take();
         slot.watch = None;
         slot.follow = None;
+        if let Some(task) = slot.racks.take() {
+            task.abort();
+        }
         slot.attend = None;
         drop(slots);
         if let Some(open) = open {
@@ -875,11 +1007,7 @@ async fn shell(
                 data = channel.read() => match data {
                     Ok(Some(bytes)) => {
                         let Some(term) = term.upgrade() else { return };
-                        let answer = {
-                            let mut screen = held(&term.screen);
-                            screen.feed(&bytes);
-                            screen.take_responses()
-                        };
+                        let answer = term.feed(&bytes);
                         term.tell(&name, &out);
                         if !answer.is_empty() && channel.write(&answer).await.is_err() {
                             break "link_lost";
@@ -924,6 +1052,7 @@ async fn shell(
     };
     let Some(term) = term.upgrade() else { return };
     held(&term.screen).disconnect();
+    *held(&term.paste) = None;
     *held(&term.reason) = reason;
     *held(&term.task) = None;
     out.say(Event::TerminalEnd { term: name, reason });
@@ -942,6 +1071,7 @@ pub(crate) fn code(error: &Error) -> (usize, &'static str) {
         Error::UnsupportedLogin => (0, "unsupported_login"),
         Error::Authentication => (0, "authentication_failed"),
         Error::ForwardDenied => (0, "forward_denied"),
+        Error::ForwardFailed => (0, "forward_failed"),
         Error::DestinationLogin => (0, "destination_login"),
         Error::AgentUnavailable => (0, "agent_unavailable"),
         Error::AgentDenied => (0, "access_denied"),
@@ -960,5 +1090,98 @@ fn secret(error: &Error) -> Option<&'static str> {
             SecretKind::Passphrase => "passphrase",
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    fn setup() -> (Engine, mpsc::UnboundedReceiver<Input>) {
+        let mut engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let screen = Screen::new(
+            Size {
+                columns: 80,
+                rows: 24,
+            },
+            Limits::default(),
+        )
+        .unwrap();
+        let (input, inbox) = mpsc::unbounded_channel();
+        engine.terms.insert(
+            "one".into(),
+            Arc::new(Term {
+                profile: 1,
+                screen: Mutex::new(screen),
+                input,
+                told: AtomicBool::new(false),
+                reason: Mutex::new(""),
+                paste: Mutex::default(),
+                task: Mutex::default(),
+            }),
+        );
+        (engine, inbox)
+    }
+
+    #[test]
+    fn only_the_current_paste_can_be_confirmed_once() {
+        let (engine, mut input) = setup();
+        assert!(
+            engine
+                .paste("one", "first\nsecond")
+                .unwrap()
+                .needs_confirmation
+        );
+        assert!(input.try_recv().is_err());
+        assert!(!engine.paste("one", "now").unwrap().needs_confirmation);
+        assert!(matches!(input.try_recv(), Ok(Input::Bytes(bytes)) if bytes == b"now"));
+        assert!(!engine.confirm_paste("one", true));
+        assert!(input.try_recv().is_err());
+        engine.paste("one", "old\n").unwrap();
+        engine.paste("one", "new\n").unwrap();
+        assert!(engine.confirm_paste("one", true));
+        assert!(!engine.confirm_paste("one", true));
+        assert!(matches!(input.try_recv(), Ok(Input::Bytes(bytes)) if bytes == b"new\r"));
+        assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn old_bytes_are_never_sent_to_a_different_terminal_mode() {
+        let (engine, mut input) = setup();
+        for change in [b"\x1b[?2004h".as_slice(), b"\x1b[?1049h", b"\x1b[?2004l"] {
+            engine.paste("one", "line\n").unwrap();
+            engine.term("one").unwrap().feed(change);
+            assert!(!engine.confirm_paste("one", true));
+            assert!(input.try_recv().is_err());
+        }
+        engine.paste("one", "line\n").unwrap();
+        engine.term("one").unwrap().screen().disconnect();
+        assert!(!engine.confirm_paste("one", true));
+        assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn input_notifies_readers_even_if_the_program_does_not_echo() {
+        let (engine, _input) = setup();
+        let term = engine.term("one").unwrap();
+        term.feed(&b"line\r\n".repeat(40));
+        engine.scroll("one", 4);
+        assert_eq!(term.screen().scroll().offset, 4);
+        engine.poll(8);
+        assert!(engine.text("one", "x"));
+        assert_eq!(term.screen().scroll().offset, 0);
+        assert!(matches!(engine.poll(8).as_slice(), [Event::Terminal { term }] if term == "one"));
+        assert!(engine.text("one", "y"));
+        assert!(engine.poll(8).is_empty());
+    }
+
+    #[test]
+    fn refused_input_is_not_reported_as_accepted() {
+        let (engine, input) = setup();
+        engine.paste("one", "cancel\n").unwrap();
+        assert!(!engine.confirm_paste("one", false));
+        assert!(!engine.confirm_paste("one", true));
+        drop(input);
+        assert!(engine.paste("one", "closed").is_none());
     }
 }

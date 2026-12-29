@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Path as FilePath, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -64,7 +64,7 @@ impl Node {
         match self.auth {
             Auth::Password if self.key_file.is_empty() => Ok(()),
             Auth::Password => Err(("key_file", "При входе по паролю файл ключа не нужен")),
-            Auth::Key if Path::new(&self.key_file).is_absolute() => Ok(()),
+            Auth::Key if FilePath::new(&self.key_file).is_absolute() => Ok(()),
             Auth::Key => Err(("key_file", "Укажите полный путь к файлу ключа")),
             Auth::KeyOnJump if last && self.key_file.starts_with('/') => Ok(()),
             Auth::KeyOnJump => Err((
@@ -139,6 +139,17 @@ impl Server {
     }
 }
 
+/// Путь к серверу, собранный из сохранённых записей. Сами записи он не меняет.
+#[derive(Clone, Debug)]
+pub struct Path {
+    /// Запись цели с маршрутом этого пути. По ней идёт вход.
+    pub server: Server,
+    /// Выбранные промежуточные записи. Пусто — маршрут самой цели.
+    pub hops: Vec<u64>,
+    /// Узел пути → запись и её узел, откуда он взят. Место 0 — цель, дальше переходы по порядку.
+    pub from: Vec<(u64, usize)>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
@@ -163,7 +174,7 @@ pub struct Store {
 
 impl Store {
     /// Повреждённый файл не перезаписывается: пользователь может его починить или убрать сам.
-    pub fn open(dir: &Path) -> Result<Self, String> {
+    pub fn open(dir: &FilePath) -> Result<Self, String> {
         let mut store = Self {
             path: dir.join(FILE),
             next: 1,
@@ -222,6 +233,45 @@ impl Store {
 
     pub fn find(&self, id: u64) -> Option<&Server> {
         self.servers.iter().find(|s| s.id == id)
+    }
+
+    /// Путь к записи id через записи hops. Без hops это маршрут самой записи. До первой записи пути идут по её
+    /// собственному маршруту, до каждой следующей — от предыдущей, а сохранённый маршрут следующих не нужен.
+    pub fn path(&self, id: u64, hops: &[u64]) -> Result<Path, &'static str> {
+        let mut server = self.find(id).ok_or("profile")?.clone();
+        let own = |id: u64, via: usize| (1..=via).map(move |hop| (id, hop));
+        let mut from = vec![(id, 0)];
+        if let Some(first) = hops.first() {
+            if hops.contains(&id) || hops.iter().enumerate().any(|(k, h)| hops[..k].contains(h)) {
+                return Err("route_loop");
+            }
+            let first = self.find(*first).ok_or("profile")?;
+            server.via = first.via.clone();
+            from.extend(own(first.id, first.via.len()));
+            for hop in hops {
+                server
+                    .via
+                    .push(self.find(*hop).ok_or("profile")?.node.clone());
+                from.push((*hop, 0));
+            }
+        } else {
+            from.extend(own(id, server.via.len()));
+        }
+        if server.via.len() > MOST_HOPS {
+            return Err("route_long");
+        }
+        // Ключ на переходе хранится у последнего сервера перед целью, вести дальше таким входом нельзя.
+        if server.via.iter().any(|node| node.auth == Auth::KeyOnJump) {
+            return Err("route_key");
+        }
+        if server.node.auth == Auth::KeyOnJump && server.via.is_empty() {
+            return Err("profile");
+        }
+        Ok(Path {
+            server,
+            hops: hops.to_vec(),
+            from,
+        })
     }
 
     /// Новая запись при id = 0, иначе замена существующей.
@@ -510,6 +560,70 @@ mod tests {
         assert!(profile.get("host_key_sha256").is_none());
         bad.via.clear();
         assert_eq!(store.save(bad).unwrap_err().field, "key_file");
+    }
+
+    #[test]
+    fn a_path_is_built_from_records_and_never_changes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let mut office = server("office.example");
+        office.via = vec![node("vpn.example")];
+        let office = store.save(office).unwrap();
+        let relay = store.save(server("relay.example")).unwrap();
+        let mut base = server("base.example");
+        base.via = vec![node("old.example")];
+        let base = store.save(base).unwrap();
+        assert!(store.trust(office, 1, "SHA256:vpn") && store.trust(office, 0, "SHA256:office"));
+        let before = store.all().to_vec();
+        let hosts = |path: &Path| {
+            let via = path.server.via.iter().map(|n| n.host.clone());
+            via.chain([path.server.node.host.clone()])
+                .collect::<Vec<_>>()
+        };
+
+        let own = store.path(base, &[]).unwrap();
+        assert_eq!(hosts(&own), ["old.example", "base.example"]);
+        assert_eq!(own.from, [(base, 0), (base, 1)]);
+
+        // Свой маршрут есть только у первого сервера пути, у цели и остальных его заменяет выбранный.
+        let path = store.path(base, &[office, relay]).unwrap();
+        assert_eq!(
+            hosts(&path),
+            [
+                "vpn.example",
+                "office.example",
+                "relay.example",
+                "base.example"
+            ]
+        );
+        assert_eq!(path.from, [(base, 0), (office, 1), (office, 0), (relay, 0)]);
+        assert_eq!(path.server.via[0].fingerprint, "SHA256:vpn");
+        assert_eq!((path.server.id, path.hops), (base, vec![office, relay]));
+        assert_eq!(store.all(), before);
+
+        let refusal = |id, hops: &[u64]| store.path(id, hops).unwrap_err();
+        assert_eq!(refusal(base, &[base]), "route_loop");
+        assert_eq!(refusal(base, &[office, office]), "route_loop");
+        assert_eq!(refusal(base, &[99]), "profile");
+        assert_eq!(refusal(99, &[]), "profile");
+    }
+
+    #[test]
+    fn a_path_keeps_the_limits_of_a_saved_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let mut far = server("far.example");
+        far.via = (0..4).map(|k| node(&format!("jump-{k}.example"))).collect();
+        let far = store.save(far).unwrap();
+        let goal = store.save(server("goal.example")).unwrap();
+        assert_eq!(store.path(goal, &[far]).unwrap_err(), "route_long");
+        let mut inner = server("inner.example");
+        inner.via = vec![node("jump.example")];
+        inner.node.auth = Auth::KeyOnJump;
+        inner.node.key_file = "/home/demo/.ssh/id".into();
+        let inner = store.save(inner).unwrap();
+        assert_eq!(store.path(goal, &[inner]).unwrap_err(), "route_key");
+        assert!(store.path(inner, &[goal]).is_ok());
     }
 
     #[test]

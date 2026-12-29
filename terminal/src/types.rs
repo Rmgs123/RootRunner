@@ -211,6 +211,18 @@ pub struct Cell {
 }
 
 impl Cell {
+    fn style_from_vt100(cell: &vt100::Cell) -> CellStyle {
+        CellStyle {
+            fg: Color::from(cell.fgcolor()),
+            bg: Color::from(cell.bgcolor()),
+            bold: cell.bold(),
+            dim: cell.dim(),
+            italic: cell.italic(),
+            underline: cell.underline(),
+            inverse: cell.inverse(),
+        }
+    }
+
     pub(crate) fn from_vt100(cell: &vt100::Cell) -> Self {
         let width = if cell.is_wide_continuation() {
             0
@@ -219,23 +231,36 @@ impl Cell {
         } else {
             1
         };
+        let text = if cell.has_contents() {
+            cell.contents().to_string()
+        } else {
+            String::new()
+        };
         Self {
-            text: cell.contents().to_string(),
+            text,
             width,
-            style: CellStyle {
-                fg: Color::from(cell.fgcolor()),
-                bg: Color::from(cell.bgcolor()),
-                bold: cell.bold(),
-                dim: cell.dim(),
-                italic: cell.italic(),
-                underline: cell.underline(),
-                inverse: cell.inverse(),
-            },
+            style: Self::style_from_vt100(cell),
         }
     }
 
-    /// Проверяет совпадение ячейки с ячейкой `vt100` без выделения памяти.
-    pub(crate) fn matches_vt100(&self, other: &vt100::Cell) -> bool {
+    /// Очищенная ячейка на правой границе, если широкий символ из истории не помещается
+    /// целиком после сужения ширины (аналог `vt100::row::Row::set_truncated`).
+    pub(crate) fn cleared_from_vt100(cell: &vt100::Cell) -> Self {
+        Self {
+            text: String::new(),
+            width: 1,
+            style: Self::style_from_vt100(cell),
+        }
+    }
+
+    /// Проверяет совпадение ячейки с ячейкой `vt100` без выделения памяти (используется в debug-инвариантах).
+    #[cfg(debug_assertions)]
+    pub(crate) fn matches_vt100(&self, other: &vt100::Cell, truncate_wide_edge: bool) -> bool {
+        if truncate_wide_edge {
+            return self.width == 1
+                && self.text.is_empty()
+                && self.style == Self::style_from_vt100(other);
+        }
         let other_width = if other.is_wide_continuation() {
             0
         } else if other.is_wide() {
@@ -243,15 +268,50 @@ impl Cell {
         } else {
             1
         };
+        let other_text = if other.has_contents() {
+            other.contents()
+        } else {
+            ""
+        };
         self.width == other_width
-            && self.style.fg == Color::from(other.fgcolor())
-            && self.style.bg == Color::from(other.bgcolor())
-            && self.style.bold == other.bold()
-            && self.style.dim == other.dim()
-            && self.style.italic == other.italic()
-            && self.style.underline == other.underline()
-            && self.style.inverse == other.inverse()
-            && self.text == other.contents()
+            && self.style == Self::style_from_vt100(other)
+            && self.text == other_text
+    }
+
+    /// Обновляет ячейку на месте из `vt100::Cell`, переиспользуя буфер `String`.
+    /// Возвращает `true`, если хотя бы одно поле ячейки изменилось.
+    pub(crate) fn sync_from_vt100(
+        &mut self,
+        other: &vt100::Cell,
+        truncate_wide_edge: bool,
+    ) -> bool {
+        let new_style = Self::style_from_vt100(other);
+        let (new_width, new_text): (u8, &str) = if truncate_wide_edge {
+            (1, "")
+        } else {
+            let w = if other.is_wide_continuation() {
+                0
+            } else if other.is_wide() {
+                2
+            } else {
+                1
+            };
+            let t = if other.has_contents() {
+                other.contents()
+            } else {
+                ""
+            };
+            (w, t)
+        };
+
+        if self.width == new_width && self.style == new_style && self.text == new_text {
+            return false;
+        }
+        self.width = new_width;
+        self.style = new_style;
+        self.text.clear();
+        self.text.push_str(new_text);
+        true
     }
 }
 

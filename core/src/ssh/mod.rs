@@ -8,6 +8,7 @@ mod login;
 mod on_jump;
 mod people;
 mod profile;
+mod racks;
 mod route;
 mod shared;
 
@@ -24,6 +25,7 @@ pub use install::{Account, Facts, InstallError, InstallStep, Package, WORLD_DATA
 pub use login::Secrets;
 pub use people::Attendance;
 pub use profile::Profile;
+pub use racks::{RackReader, RackReport};
 use route::Link;
 pub use route::inspect_host_key;
 pub use shared::{WorldUpdate, WorldWatch};
@@ -136,6 +138,7 @@ pub struct Remote {
     link: Option<Arc<Link>>,
     shared: Option<Box<shared::Session>>,
     cached: Option<agent::Layout>,
+    passed: watch::Sender<usize>,
 }
 
 impl Remote {
@@ -147,6 +150,7 @@ impl Remote {
             link: None,
             shared: None,
             cached: None,
+            passed: watch::Sender::new(0),
         }
     }
 
@@ -159,6 +163,13 @@ impl Remote {
     /// is reported here without any call to `state`.
     pub fn phases(&self) -> watch::Receiver<Phase> {
         self.state.phases()
+    }
+
+    /// How many nodes of the route, counted from the desktop, have accepted a
+    /// login in the current attempt. The destination is the last one. It says
+    /// nothing about the agent: `phases` tells when the destination is ready.
+    pub fn passed(&self) -> watch::Receiver<usize> {
+        self.passed.subscribe()
     }
 
     /// Call on the transport worker before taking a view of the connection.
@@ -196,7 +207,11 @@ impl Remote {
     async fn establish(&mut self, attempt: Attempt) -> Result<Attempt, Error> {
         // Reports the interruption if this future is dropped halfway.
         let mut cancelled = Unfinished(Some(self.state.loss_reporter()));
-        let link = match Link::connect(&self.profile, &self.secrets).await {
+        self.passed.send_replace(0);
+        let passed = |count| {
+            self.passed.send_replace(count);
+        };
+        let link = match Link::connect(&self.profile, &self.secrets, &passed).await {
             Ok(link) => link,
             Err(error) => {
                 let reason = match &error {

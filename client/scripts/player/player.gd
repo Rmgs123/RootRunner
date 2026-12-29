@@ -6,6 +6,7 @@ const CameraRig := preload("res://scripts/player/camera_rig.gd")
 const Sitting := preload("res://scripts/player/sitting.gd")
 const Roster := preload("res://scripts/avatar/roster.gd")
 const People := preload("res://scripts/people.gd")
+const Footing := preload("res://scripts/world/footing.gd")
 
 signal control_changed(active: bool)
 signal view_changed(third: bool)
@@ -15,6 +16,8 @@ const RUN := 3.6
 ## От первого лица назад и вбок бегом не ходят: там Shift даёт быстрый шаг.
 const BRISK := 2.3
 const CREEP := 1.05
+## Самая большая скорость на лестнице. Быстрее ноги не успевали бы на каждую ступень.
+const STAIRS := {"walk": 0.95, "up": 2.1, "down": 1.5, "low": 0.70}
 const ACCELERATION := 8.0
 const BRAKING := 12.0
 const MOUSE := 0.0021
@@ -37,7 +40,13 @@ var active := false
 var hold := false
 
 var avatar := Avatar.new()
+## Для позы в общем мире. Папку гардероба сверяем при выборе модели, а не на каждой отправке.
+var model_name := ""
 var camera := CameraRig.new()
+## Ступени нынешней комнаты, пусто — пол везде ровный.
+var footing: Footing
+## Сколько персонаж уже не касается пола, секунды.
+var _aloft := 0.0
 
 var _previous := Vector3.ZERO
 var _current := Vector3.ZERO
@@ -81,6 +90,7 @@ func _ready() -> void:
 	avatar.name = "Avatar"
 	avatar.jacket = People.colour(People.saved().tint)
 	avatar.setup(Roster.first())
+	model_name = Roster.word(avatar.source)
 	add_child(camera)
 	camera.name = "Camera"
 	camera.current = true
@@ -103,6 +113,8 @@ func place(point: Vector3, new_yaw: float) -> void:
 	_current = point
 	_smooth_velocity = Vector3.ZERO
 	_spin = 0.0
+	_aloft = 0.0
+	avatar.motion.footing = footing
 	avatar.reset(point, new_yaw)
 
 
@@ -115,9 +127,12 @@ func wear(next: Avatar) -> void:
 	if next.get_parent():
 		next.get_parent().remove_child(next)
 	avatar = next
+	model_name = Roster.word(avatar.source)
 	add_child(next)
 	next.name = "Avatar"
+	next.express(old.mood)
 	_fit(HEIGHT)
+	next.motion.footing = footing
 	next.reset(global_position, body_yaw)
 	_idle = 0.0
 
@@ -270,6 +285,10 @@ func _physics_process(dt: float) -> void:
 		pace = CREEP
 	elif active and Input.is_action_pressed("move_fast"):
 		pace = RUN if camera.third or stick.y < -0.1 else BRISK
+	if footing and stick != Vector2.ZERO:
+		var flight := footing.climb(global_position, (Basis(Vector3.UP, yaw) * Vector3(stick.x, 0, stick.y)).normalized())
+		if flight:
+			pace = minf(pace, STAIRS.low if low() else (STAIRS.walk if pace <= WALK else (STAIRS.up if flight.up > 0.0 else STAIRS.down)))
 	var wish := Basis(Vector3.UP, yaw) * Vector3(stick.x, 0, stick.y) * pace
 	var flat := Vector3(velocity.x, 0, velocity.z)
 	flat = flat.move_toward(wish, (ACCELERATION if wish.length() > flat.length() - 0.01 else BRAKING) * dt)
@@ -279,7 +298,11 @@ func _physics_process(dt: float) -> void:
 	_previous = global_position
 	move_and_slide()
 	_current = global_position
+	_aloft = 0.0 if is_on_floor() else _aloft + dt
 	# У стены походка следует за фактическим сдвигом, а не за нажатой клавишей.
+	# На наклоне сдвиг по горизонтали короче и без преграды: если брать его за скорость, подъём сам себя тормозит.
+	if get_floor_normal().y < 0.999 and is_on_floor() and not is_on_wall():
+		return
 	var real := (_current - _previous) / dt
 	real.y = 0.0
 	velocity.x = real.x if absf(real.x) < absf(velocity.x) else velocity.x
@@ -299,6 +322,8 @@ func _process(dt: float) -> void:
 	_seat_pose(dt)
 	_pass_time(dt)
 	var still := sitting.busy() and not sitting.walking()
+	# Мелкий отрыв на стыке пола — ещё не падение.
+	avatar.motion.aloft = _aloft > 0.07 and not sitting.busy()
 	avatar.tick(dt, root, body_yaw, Vector3.ZERO if still else _smooth_velocity, yaw, pitch)
 	var sway := avatar.motion.bob
 	var sunk := avatar.motion.eye_shift

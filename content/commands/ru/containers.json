@@ -3,20 +3,20 @@
     "id": "containers.running",
     "title": "Какие контейнеры Docker сейчас запущены?",
     "command": "docker container ls",
-    "explanation": "Показывает таблицу только работающих в данный момент контейнеров (полная форма команды docker ps) с их идентификаторами, образами, временем работы, проброшенными портами и именами.",
-    "expect": "Таблица со столбцами CONTAINER ID, IMAGE, COMMAND, CREATED, STATUS, PORTS и NAMES. Если ничего не запущено, отобразится только строка заголовка.",
-    "requires": "Установленный Docker Engine и доступ к сокету Docker (участие пользователя в группе docker или rootless-режим Docker).",
-    "keywords": ["запущенные контейнеры", "работающие контейнеры", "активные контейнеры", "список контейнеров", "докер контейнеры", "docker ps", "docker container ls"],
+    "explanation": "Показывает таблицу работающих контейнеров (полная форма docker ps) с идентификаторами, образами, временем работы, статусом здоровья (healthy, unhealthy или health: starting при настроенном HEALTHCHECK), проброшенными портами и именами. Статус Up не гарантирует, что приложение внутри готово к работе.",
+    "expect": "Таблица со столбцами CONTAINER ID, IMAGE, COMMAND, CREATED, STATUS (например Up 4 days (healthy), Up 2 minutes (unhealthy) или Restarting), PORTS и NAMES. Пустая таблица означает отсутствие запущенных контейнеров; ошибка подключения или отказа в доступе говорит о недоступности демона либо отсутствии прав на сокет.",
+    "requires": "Установленный Docker Engine и действующий доступ к сокету Docker (группа docker или rootless Docker). Не выдавайте доступ к группе docker и не меняйте права на сокет ради быстрой диагностики (доступ к сокету равен правам root): при отказе сначала безопасно проверьте статус демона через systemctl is-active docker.service.",
+    "keywords": ["запущенные контейнеры", "работающие контейнеры", "здоровье контейнера", "healthy unhealthy healthcheck", "список контейнеров", "докер контейнеры", "docker ps", "docker container ls"],
     "source": "https://docs.docker.com/reference/cli/docker/container/ls/"
   },
   {
     "id": "containers.stopped",
     "title": "Какие контейнеры Docker остановились или завершились с ошибкой?",
     "command": "docker container ls -a --filter status=exited",
-    "explanation": "Ищет среди всех контейнеров (-a) только завершившие работу (--filter status=exited). В столбце STATUS виден код возврата, по которому легко отличить штатную остановку (0) от аварийного завершения.",
-    "expect": "Список остановленных контейнеров со статусом вида Exited (0) или Exited (1) и временем завершения. Чтобы увидеть также контейнеры в статусах created или dead, уберите --filter.",
-    "requires": "Установленный Docker Engine и доступ к сокету Docker (группа docker или rootless Docker).",
-    "keywords": ["остановленные контейнеры", "выключенные контейнеры", "упавшие контейнеры", "завершённые контейнеры", "exited контейнеры", "код выхода контейнера", "docker ps -a", "status=exited"],
+    "explanation": "Ищет среди всех контейнеров (-a) завершившие работу (--filter status=exited). В столбце STATUS виден код возврата, отличающий штатную остановку (0) от сбоя (например 1 или 137). Контейнеры в цикле повторного запуска проверяют через --filter status=restarting или docker container ls -a без фильтра.",
+    "expect": "Список остановленных контейнеров со статусом вида Exited (0) или Exited (1) и временем завершения. Чтобы увидеть также контейнеры в статусах restarting (повторный запуск), created или dead, уберите --filter.",
+    "requires": "Установленный Docker Engine и действующий доступ к сокету Docker (группа docker или rootless Docker). Не меняйте права на сокет ради быстрой диагностики: при недоступности демона сначала проверьте docker.service через systemctl.",
+    "keywords": ["остановленные контейнеры", "выключенные контейнеры", "упавшие контейнеры", "перезапускается контейнер restarting", "exited контейнеры", "код выхода контейнера", "docker ps -a", "status=exited"],
     "source": "https://docs.docker.com/reference/cli/docker/container/ls/"
   },
   {
@@ -25,7 +25,7 @@
     "command": "docker image ls",
     "explanation": "Выводит список локально сохранённых образов Docker (полная форма команды docker images) с названием репозитория, тегом, датой создания и размером. Промежуточные слои по умолчанию скрыты.",
     "expect": "Таблица со столбцами REPOSITORY, TAG, IMAGE ID, CREATED и SIZE — удобно оценить, какие образы и версии занимают место на диске.",
-    "requires": "Установленный Docker Engine и доступ к сокету Docker (группа docker или rootless Docker).",
+    "requires": "Установленный Docker Engine и действующий доступ к сокету Docker (группа docker или rootless Docker). Не выдавайте доступ к группе docker и не меняйте права на сокет ради быстрой диагностики (доступ к сокету равен правам root): при отказе сначала проверьте статус демона через systemctl is-active docker.service.",
     "keywords": ["образы docker", "докер образы", "список образов", "локальные образы", "скачанные образы", "размер образов", "docker images", "docker image ls"],
     "source": "https://docs.docker.com/reference/cli/docker/image/ls/"
   },
@@ -33,9 +33,9 @@
     "id": "containers.resource-snapshot",
     "title": "Сколько CPU и памяти потребляют запущенные контейнеры прямо сейчас?",
     "command": "docker container stats --no-stream",
-    "explanation": "Снимает однократный замер потребления ресурсов запущенными контейнерами: CPU, оперативной памяти, сетевого и дискового ввода-вывода. Флаг --no-stream отключает постоянное обновление и сразу завершает команду.",
-    "expect": "Таблица со столбцами NAME, CPU %, MEM USAGE / LIMIT, MEM %, NET I/O, BLOCK I/O и PIDS.",
-    "requires": "Установленный Docker Engine и доступ к сокету Docker (группа docker или rootless Docker).",
+    "explanation": "Снимает однократный замер потребления ресурсов запущенными контейнерами: CPU, оперативной памяти (в Linux Docker CLI вычитает освобождаемый файловый кеш), сетевого и дискового ввода-вывода. Флаг --no-stream отключает постоянное обновление и сразу завершает команду.",
+    "expect": "Таблица со столбцами NAME, CPU %, MEM USAGE / LIMIT, MEM %, NET I/O, BLOCK I/O и PIDS. Это разовый снимок на момент запуска: он устаревает сразу после вывода, а пустая таблица означает отсутствие запущенных контейнеров.",
+    "requires": "Установленный Docker Engine и действующий доступ к сокету Docker (группа docker или rootless Docker). Не выдавайте доступ к сокету ради диагностики; общую нагрузку хоста без доступа к Docker безопасно смотрят через ps и free -h.",
     "keywords": ["ресурсы контейнеров", "нагрузка контейнеров", "потребление контейнеров", "память docker", "cpu контейнеров", "статистика docker", "docker stats", "no-stream"],
     "source": "https://docs.docker.com/reference/cli/docker/container/stats/"
   },
@@ -43,9 +43,9 @@
     "id": "containers.published-ports",
     "title": "Какие порты хоста проброшены в контейнер?",
     "command": "docker container port demo-web",
-    "explanation": "Показывает все сопоставления внутренних портов выбранного контейнера с адресами и портами хоста (полная форма команды docker port).",
-    "expect": "Строки вида 80/tcp -> 0.0.0.0:8080 (внутренний порт и протокол контейнера слева, адрес и порт на хосте справа). Если порты не опубликованы, вывод будет пустым.",
-    "requires": "Установленный Docker Engine и доступ к сокету Docker (группа docker или rootless Docker). Замените demo-web на имя или ID нужного контейнера.",
+    "explanation": "Показывает все сопоставления внутренних портов выбранного контейнера с адресами и портами хоста (полная форма команды docker port). Наличие проброса не доказывает, что приложение внутри отвечает или прошло проверку здоровья.",
+    "expect": "Строки вида 80/tcp -> 0.0.0.0:8080 (внутренний порт и протокол контейнера слева, адрес и порт на хосте справа). Пустой вывод бывает при отсутствии опубликованных портов, режиме host или остановленном контейнере.",
+    "requires": "Установленный Docker Engine и действующий доступ к сокету Docker (не меняйте права на сокет ради быстрой диагностики). Замените demo-web на имя или ID нужного контейнера.",
     "keywords": ["порты контейнера", "опубликованные порты", "проброс портов", "маппинг портов", "наружные порты docker", "какой порт у контейнера", "docker port"],
     "source": "https://docs.docker.com/reference/cli/docker/container/port/"
   },
@@ -53,10 +53,10 @@
     "id": "containers.compose-projects",
     "title": "Какие проекты Docker Compose есть на сервере?",
     "command": "docker compose ls -a",
-    "explanation": "Выводит список проектов, управляемых плагином Docker Compose v2: имя стека, число запущенных и остановленных контейнеров и путь к файлам конфигурации. Флаг -a включает и остановленные проекты.",
-    "expect": "Таблица со столбцами NAME, STATUS (например running(2) или exited(1)) и CONFIG FILES.",
-    "requires": "Установленный Docker Engine, плагин Compose v2 (docker-compose-plugin, команда docker compose без дефиса) и доступ к сокету Docker.",
-    "keywords": ["проекты compose", "список compose", "docker compose", "компоуз", "стеки docker", "запущенные стеки", "docker compose ls"],
+    "explanation": "Выводит список проектов, управляемых плагином Docker Compose v2: имя стека, число запущенных, перезапускающихся или остановленных контейнеров и путь к файлам конфигурации. Флаг -a включает остановленные проекты; счётчик running(N) не проверяет здоровье приложения внутри.",
+    "expect": "Таблица со столбцами NAME, STATUS (например running(2), exited(1), restarting(1) или paused(1)) и CONFIG FILES. Пустой вывод означает отсутствие проектов с метками Compose, а ошибка сокета указывает на недоступность демона или нехватку прав.",
+    "requires": "Установленный Docker Engine, плагин Compose v2 (docker-compose-plugin, команда docker compose без дефиса) и действующий доступ к сокету Docker. Не выдавайте права на Docker ради быстрой диагностики — сначала проверьте статус docker.service через systemctl.",
+    "keywords": ["проекты compose", "список compose", "статус compose", "docker compose", "компоуз", "стеки docker", "запущенные стеки", "docker compose ls"],
     "source": "https://docs.docker.com/reference/cli/docker/compose/ls/"
   }
 ]

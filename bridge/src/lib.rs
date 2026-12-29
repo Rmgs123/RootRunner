@@ -5,6 +5,7 @@ mod desk;
 mod engine;
 mod lines;
 mod people;
+mod racks;
 mod screen;
 mod store;
 mod world;
@@ -52,6 +53,10 @@ struct RootRunnerCore {
 
 fn number(id: &GString) -> u64 {
     id.to_string().parse().unwrap_or(0)
+}
+
+fn numbers(ids: &PackedStringArray) -> Vec<u64> {
+    ids.as_slice().iter().map(number).collect()
 }
 
 fn name(id: u64) -> GString {
@@ -119,6 +124,8 @@ fn presence(data: &VarDictionary) -> Presence {
                 sat: flag(&stance, "sat"),
                 act: text(&stance, "act"),
                 acts: integer(&stance, "acts").unwrap_or(0) as u32,
+                model: text(&stance, "model"),
+                mood: text(&stance, "mood"),
             }
         });
     Presence {
@@ -142,6 +149,7 @@ fn person_out(person: &Person) -> VarDictionary {
         stance = vdict! {
             "at" => Vector3::new(x, y, z), "yaw" => angle(s.yaw), "look" => Vector2::new(angle(s.look[0]), angle(s.look[1])),
             "low" => s.low, "typing" => s.typing, "seat" => s.seat.map_or(-1, i64::from), "sat" => s.sat, "act" => s.act.as_str(), "acts" => i64::from(s.acts),
+            "model" => s.model.as_str(), "mood" => s.mood.as_str(),
         };
     }
     out.set("stance", &stance);
@@ -205,8 +213,21 @@ fn event_out(event: Event) -> VarDictionary {
             "kind" => "host_key", "id" => &name(id), "hop" => hop as i64, "node" => node.as_str(), "algorithm" => algorithm.as_str(),
             "fingerprint" => fingerprint.as_str(), "saved" => saved.as_str(), "error" => error, "what" => what
         },
-        Event::Link { id, serial, event } => {
-            vdict! { "kind" => "link", "id" => &name(id), "serial" => serial, "event" => event }
+        Event::Link {
+            id,
+            serial,
+            event,
+            hop,
+        } => {
+            vdict! { "kind" => "link", "id" => &name(id), "serial" => serial, "event" => event, "hop" => hop as i64 }
+        }
+        Event::Node {
+            id,
+            serial,
+            passed,
+            total,
+        } => {
+            vdict! { "kind" => "node", "id" => &name(id), "serial" => serial, "passed" => passed as i64, "total" => total as i64 }
         }
         Event::SecretRequired {
             id,
@@ -235,6 +256,7 @@ fn event_out(event: Event) -> VarDictionary {
             out
         }
         Event::World { id } => vdict! { "kind" => "world", "id" => &name(id) },
+        Event::Racks { id } => vdict! { "kind" => "racks", "id" => &name(id) },
         Event::Project {
             id,
             name: project,
@@ -450,9 +472,14 @@ impl RootRunnerCore {
     }
 
     #[func]
-    fn ask_host_key(&mut self, id: GString, secrets: VarDictionary) {
+    fn ask_host_key(
+        &mut self,
+        id: GString,
+        secrets: VarDictionary,
+        #[opt(default = &PackedStringArray::new())] hops: PackedStringArray,
+    ) {
         if let Some(engine) = &self.engine {
-            engine.ask_host_key(number(&id), secrets_in(&secrets));
+            engine.ask_host_key(number(&id), &numbers(&hops), secrets_in(&secrets));
         }
     }
 
@@ -469,11 +496,42 @@ impl RootRunnerCore {
 
     // --- Соединение
 
+    /// Узлы пути по порядку, последний — цель. Сети и правок здесь нет.
     #[func]
-    fn connect_to(&mut self, id: GString, serial: i64, secrets: VarDictionary) {
+    fn plan_route(&self, id: GString, hops: PackedStringArray) -> VarDictionary {
+        let found = self
+            .engine
+            .as_ref()
+            .ok_or("profile")
+            .and_then(|e| e.route(number(&id), &numbers(&hops)));
+        let route = match found {
+            Ok(route) => route,
+            Err(error) => return vdict! { "error" => error, "nodes" => &VarArray::new() },
+        };
+        let count = route.server.via.len();
+        let nodes: VarArray = (1..=count)
+            .chain([0])
+            .filter_map(|hop| {
+                let (node, owner) = (route.server.hop(hop)?, route.from.get(hop)?);
+                // Переход из чужого маршрута сам записью не является.
+                let record = if owner.1 == 0 { name(owner.0) } else { GString::new() };
+                Some(vdict! { "hop" => hop as i64, "record" => &record, "host" => node.host.as_str(), "address" => node.label().as_str() }.to_variant())
+            })
+            .collect();
+        vdict! { "error" => "", "nodes" => &nodes }
+    }
+
+    #[func]
+    fn connect_to(
+        &mut self,
+        id: GString,
+        serial: i64,
+        secrets: VarDictionary,
+        #[opt(default = &PackedStringArray::new())] hops: PackedStringArray,
+    ) {
         if let Some(engine) = &mut self.engine {
             engine.disconnect(number(&id));
-            engine.connect(number(&id), serial, secrets_in(&secrets));
+            engine.connect(number(&id), &numbers(&hops), serial, secrets_in(&secrets));
         }
     }
 
@@ -660,6 +718,18 @@ impl RootRunnerCore {
     }
 
     #[func]
+    fn watch_racks(&self, id: GString) {
+        if let Some(engine) = &self.engine {
+            engine.watch_racks(number(&id));
+        }
+    }
+
+    #[func]
+    fn racks(&self, id: GString) -> Variant {
+        self.ask(|e| e.racks(number(&id)))
+    }
+
+    #[func]
     fn save_project(&self, id: GString, data: VarDictionary) {
         if let Some(engine) = &self.engine {
             let edit = ProjectEdit {
@@ -825,6 +895,11 @@ impl RootRunnerCore {
         self.engine
             .as_ref()
             .is_some_and(|e| e.plan_choose(index.max(0) as usize, &choice.to_string()))
+    }
+
+    #[func]
+    fn plan_rename(&self, index: i64, new_name: GString) -> Variant {
+        self.ask(|e| e.plan_rename(index.max(0) as usize, &new_name.to_string()))
     }
 
     #[func]

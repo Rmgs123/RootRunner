@@ -7,13 +7,16 @@ signal graphics(level: String)
 signal hints(on: bool)
 ## Имя и цвет куртки, которые видят другие участники.
 signal looks(name: String, tint: int)
+## Клавиши изменились.
+signal rebound
 
 const Graphics := preload("res://scripts/graphics.gd")
 const Roster := preload("res://scripts/avatar/roster.gd")
 const People := preload("res://scripts/people.gd")
-## Предмет, название, пояснение, работает ли уже.
-const THINGS := [["tablet", "Планшет", "Терминал этого сервера в руках. В личной серверной — список серверов. Клавиша T", true], ["handbook", "Справочник", "Команды Linux с пояснениями. Рядом с открытым терминалом — клавиша F1", true],
-	["flash", "Флешка", "Перенос файлов. В учебном режиме не работает: настоящих серверов нет", false], ["settings", "Настройки", "Графика, подсказки, персонаж, версии", true]]
+const KeyPage := preload("res://scripts/key_page.gd")
+## Предмет, название, пояснение, работает ли уже. {действие} заменяется его клавишей.
+const THINGS := [["tablet", "Планшет", "Терминал этого сервера в руках. В личной серверной — список серверов. Клавиша {tablet}", true], ["handbook", "Справочник", "Команды Linux с пояснениями. Рядом с открытым терминалом — клавиша {toggle_hints}", true],
+	["flash", "Флешка", "Перенос файлов. В учебном режиме не работает: настоящих серверов нет", false], ["settings", "Настройки", "Графика, клавиши, подсказки, персонаж, версии", true]]
 const TILE := Vector2(210, 190)
 
 var core: RefCounted
@@ -24,6 +27,9 @@ var _grid := HBoxContainer.new()
 var _tiles: Array[Button] = []
 var _note: Label
 var _settings := VBoxContainer.new()
+var _keys := KeyPage.new()
+var _to_keys: Button
+var _marks := {}
 var _levels := {}
 var _hint_switch: Button
 var _name: LineEdit
@@ -95,7 +101,7 @@ func setup(who: Node, source: RefCounted) -> void:
 	column.add_child(_grid)
 	for thing: Array in THINGS.duplicate(true):
 		if thing[0] == "flash" and core.live:
-			thing[2] = "Файлы этого компьютера и серверов рядом, перенос между ними. Клавиша F"
+			thing[2] = "Файлы этого компьютера и серверов рядом, перенос между ними. Клавиша {files}"
 			thing[3] = true
 		var tile := button(_grid, "", _take.bind(thing))
 		tile.custom_minimum_size = TILE
@@ -118,6 +124,8 @@ func setup(who: Node, source: RefCounted) -> void:
 		_tiles.append(tile)
 	_note = line(column, 17, SOFT)
 	_build_settings()
+	column.add_child(_keys)
+	_keys.changed.connect(func() -> void: rebound.emit())
 	_foot = _text("", 15, SOFT)
 	column.add_child(_foot)
 
@@ -132,13 +140,17 @@ func _build_settings() -> void:
 		one.toggle_mode = true
 		one.button_group = group
 		_levels[level] = one
-	strip.add_child(_text("F2", 15, DIM))
+	_marks.cycle_graphics = _text("", 15, DIM)
+	strip.add_child(_marks.cycle_graphics)
+	strip = _setting("Клавиши")
+	_to_keys = button(strip, "Посмотреть и изменить", _page.bind("keys"))
 	strip = _setting("Подсказки")
 	_hint_switch = button(strip, "", func() -> void:
 		hints_on = not hints_on
 		hints.emit(hints_on)
 		_refresh())
-	strip.add_child(_text("F1", 15, DIM))
+	_marks.toggle_hints = _text("", 15, DIM)
+	strip.add_child(_marks.toggle_hints)
 	_build_looks()
 	_folder = line(_setting("Персонаж"), 16, SOFT)
 	_folder.size_flags_horizontal = SIZE_EXPAND_FILL
@@ -172,7 +184,7 @@ func _build_looks() -> void:
 				face.border_color = CHOSEN
 			one.add_theme_stylebox_override(state, face)
 		_jackets.append(one)
-	line(_setting(""), 15, DIM, "Другие видят вас нейтральной фигурой в этой куртке. Учётную запись показывает сервер, модель персонажа никуда не отправляется.").size_flags_horizontal = SIZE_EXPAND_FILL
+	line(_setting(""), 15, DIM, "Другие видят вашу модель и её эмоции. По сети идёт только название модели: у кого её нет, тот видит нейтральную фигуру в этой куртке. Учётную запись показывает сервер.").size_flags_horizontal = SIZE_EXPAND_FILL
 
 
 func _setting(title: String) -> HBoxContainer:
@@ -184,17 +196,21 @@ func _setting(title: String) -> HBoxContainer:
 
 
 func _opened() -> void:
-	_page(false)
+	_page()
 
 
-func _page(settings: bool) -> void:
-	_title.text = "Настройки" if settings else "Инвентарь"
-	_grid.visible = not settings
-	_note.visible = not settings
+## Пустое имя — предметы, settings — настройки, keys — клавиши.
+func _page(name := "") -> void:
+	var settings := name == "settings"
+	_title.text = {"": "Инвентарь", "settings": "Настройки", "keys": "Клавиши"}[name]
+	_grid.visible = name.is_empty()
+	_note.visible = name.is_empty()
 	_settings.visible = settings
-	_foot.text = "Tab и стрелки  выбрать      Enter  изменить      Esc  назад" if settings else "← →  выбрать      Enter  взять      Esc  закрыть"
+	_keys.visible = name == "keys"
+	_keys.refresh()
+	_foot.text = "Tab и стрелки  выбрать      Enter  изменить      Esc  назад" if name else "← →  выбрать      Enter  взять      Esc  закрыть"
 	_refresh()
-	((_levels[Graphics.level] if settings else _tiles[0]) as Button).grab_focus()
+	((_levels[Graphics.level] if settings else (_keys.first() if name else _tiles[0])) as Button).grab_focus()
 
 
 func _refresh() -> void:
@@ -204,12 +220,16 @@ func _refresh() -> void:
 	if not _name.has_focus():
 		_name.text = me.name
 	_jackets[_tint].set_pressed_no_signal(true)
+	for action: String in _marks:
+		_marks[action].text = Keys.name_of(action)
 	_hint_switch.text = "Показаны" if hints_on else "Скрыты"
 	_folder.text = "Выбирают в гардеробе личной серверной. Папка с моделями:\n%s" % plain(Roster.folder())
 
 
 func _tell(thing: Array) -> void:
 	_note.text = thing[2]
+	for item: Array in Keys.LIST:
+		_note.text = _note.text.replace("{%s}" % item[0], Keys.name_of(item[0]))
 	_note.add_theme_color_override("font_color", SOFT if thing[3] else AMBER)
 
 
@@ -217,15 +237,18 @@ func _take(thing: Array) -> void:
 	if not thing[3]:
 		_tell(thing)
 	elif thing[0] == "settings":
-		_page(true)
+		_page("settings")
 	else:
 		open(false)
 		opened.emit(thing[0])
 
 
 func _back() -> void:
-	if _settings.visible:
-		_page(false)
+	if _keys.visible:
+		_page("settings")
+		_to_keys.grab_focus()
+	elif _settings.visible:
+		_page()
 		_tiles[-1].grab_focus()
 	else:
 		open(false)

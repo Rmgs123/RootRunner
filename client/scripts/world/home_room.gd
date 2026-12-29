@@ -4,6 +4,7 @@ extends "res://scripts/world/room.gd"
 
 const Gear := preload("res://scripts/world/gear.gd")
 const Link := preload("res://scripts/link.gd")
+const Keys := preload("res://scripts/keys.gd")
 const Portal := preload("res://scripts/world/portal.gd")
 const Rack := preload("res://scripts/world/rack.gd")
 const Workstation := preload("res://scripts/world/workstation.gd")
@@ -124,23 +125,7 @@ func _process(_dt: float) -> void:
 
 
 func _write_screen() -> void:
-	desk.screens[0].write("Сохранённые серверы" + ("" if core and core.live else " · демо"), server_rows() + [["", Color.WHITE], ["Tab или E — открыть список", Color(0.36, 0.95, 0.66)]])
-
-
-## Список серверов строками для экрана на столе и для планшета.
-func server_rows() -> Array:
-	var rows := []
-	if hub.problem:
-		rows = [["Список не загружен: " + hub.problem, Color(1.0, 0.55, 0.35)]]
-	elif hub.profiles.is_empty():
-		rows = [["Серверов пока нет. Нажмите E, затем A.", Color(0.72, 0.80, 0.88)]]
-	var listed: Array[Dictionary] = hub.listed()
-	for k in mini(listed.size(), 8):
-		var chosen: bool = listed[k].id == hub.selected
-		rows.append([("> " if chosen else "  ") + listed[k].name, Color(1.0, 0.86, 0.62) if chosen else Color(0.72, 0.80, 0.88)])
-	if listed.size() > 8:
-		rows.append(["  ещё %d в списке" % (listed.size() - 8), Color(0.55, 0.62, 0.70)])
-	return rows
+	desk.screens[0].write("Сохранённые серверы" + ("" if core and core.live else " · демо"), server_rows() + [["", Color.WHITE], ["%s или %s — открыть список" % [Keys.name_of("server_list"), Keys.name_of("interact")], Color(0.36, 0.95, 0.66)]])
 
 
 func crossed(point: Vector3) -> Dictionary:

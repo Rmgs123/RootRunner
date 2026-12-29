@@ -1,6 +1,7 @@
 extends Camera3D
 ## Одна камера на оба вида. Переход — это движение вдоль одной линии, поворот взгляда не меняется.
 
+const Avatar := preload("res://scripts/avatar/avatar.gd")
 const DISTANCE_MIN := 1.3
 const DISTANCE_MAX := 3.6
 const SHOULDER := 0.34
@@ -19,6 +20,7 @@ var _shape := SphereShape3D.new()
 func _ready() -> void:
 	top_level = true
 	near = 0.035
+	cull_mask &= ~Avatar.PORTRAIT
 	far = 60.0
 	fov = 72.0
 	_shape.radius = PROBE

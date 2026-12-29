@@ -1,16 +1,21 @@
 extends Node3D
 ## Общий мир: рассказывает другим, где вы и чем заняты, и показывает тех, кто в той же комнате.
-## Команды, вывод терминалов, имена файлов и другие ваши серверы сюда не попадают.
+## Команды, вывод терминалов, имена файлов и другие ваши серверы сюда не попадают. О модели уходит только её название.
 
 const Figure := preload("res://scripts/world/figure.gd")
 const People := preload("res://scripts/people.gd")
 const Link := preload("res://scripts/link.gd")
 const Graphics := preload("res://scripts/graphics.gd")
 const Sitting := preload("res://scripts/player/sitting.gd")
+const Models := preload("res://scripts/avatar/models.gd")
 
 const PACE := 0.1
 ## Сколько фигур рисуется сразу. Остальные есть в списке.
 const MOST := {"low": 6, "medium": 10, "high": 16}
+## Скольким за кадр пересчитывается ткань, остальные ждут очереди. Это самая дорогая часть персонажа.
+const CLOTH := {"low": 2, "medium": 3, "high": 4}
+## Чаще этого, в секундах, фигура модель не меняет.
+const CHANGE := 0.5
 ## Насколько мимо человека можно смотреть и всё ещё видеть, кто это.
 const AIM := 0.35
 const SIGHT := 9.0
@@ -30,8 +35,9 @@ var terminal := false
 
 ## Номер → фигура.
 var figures := {}
-## Кому фигура ещё нужна. Сборка тела заметна на кадре, поэтому на ходу появляется по одной.
+## Кому нужна фигура или другая модель. Сборка тела заметна на кадре, поэтому на ходу появляется по одной.
 var _coming := {}
+var _models := Models.new()
 var _room: Node3D
 var _server := ""
 var _place := ""
@@ -57,6 +63,7 @@ func setup(source: RefCounted, links: RefCounted, who: Node) -> void:
 	core.lost.connect(func(id: String) -> void:
 		if id == _server:
 			_state = "lost"
+			_coming.clear()
 			for one: Figure in figures.values():
 				one.person.quiet = true)
 
@@ -82,14 +89,15 @@ func enter(room: Node3D, server: String, place: String) -> void:
 		_met = null
 		_state = ""
 		_silent = 0.0
+		_models.forget()
 	_room = room
 	_server = server
 	_place = place
 	_wait = 0.0
 	_read()
-	# Переход ещё закрыт затемнением.
-	while _coming:
-		_come()
+	# Переход ещё закрыт затемнением. Непрочитанные модели подойдут сами.
+	while _come():
+		pass
 
 
 func look(name: String, tint: int) -> void:
@@ -145,6 +153,10 @@ func _read() -> void:
 		elif figures.has(id):
 			figures[id].leaving = false
 			figures[id].hear(here[id])
+			if figures[id].model != here[id].stance.model:
+				_coming[id] = here[id]
+			else:
+				_coming.erase(id)
 		else:
 			_coming[id] = here[id]
 	for id: int in _coming.keys():
@@ -155,13 +167,37 @@ func _read() -> void:
 			figures[id].leaving = true
 
 
-func _come() -> void:
-	var id: int = _coming.keys()[0]
-	var one := Figure.new()
-	add_child(one)
-	one.setup(_coming[id], _room)
-	figures[id] = one
-	_coming.erase(id)
+## Показывает одного из ожидающих, чья модель уже прочитана. false — пока некого.
+func _come() -> bool:
+	for id: int in _coming:
+		var model: String = _coming[id].stance.model
+		if (figures.has(id) and figures[id].worn < CHANGE) or not _models.ready(model):
+			continue
+		if figures.has(id):
+			figures[id].change(_models.take(model))
+		else:
+			var one := Figure.new()
+			add_child(one)
+			one.setup(_coming[id], _room, _models.take(model))
+			figures[id] = one
+		_coming.erase(id)
+		return true
+	return false
+
+
+## Ткань в этом кадре получают те, кому она нужнее всего. Без очереди восемь человек в юбках занимали бы весь кадр.
+func _share_cloth() -> void:
+	var waiting: Array[Figure] = []
+	for one: Figure in figures.values():
+		if one.avatar.motion.skirt.patient():
+			one.debt += one.urgency(player.camera)
+			waiting.append(one)
+	waiting.sort_custom(func(a: Figure, b: Figure) -> bool: return a.debt > b.debt)
+	for k in waiting.size():
+		var now: bool = k < CLOTH[Graphics.level]
+		waiting[k].avatar.motion.dress = now
+		if now:
+			waiting[k].debt = 0.0
 
 
 ## Двое сели одновременно: место остаётся за тем, кто вошёл раньше.
@@ -190,12 +226,14 @@ func _process(dt: float) -> void:
 		_come()
 	if _state == "lost":
 		_silent += dt
-		if _silent >= MEMORY and figures:
+		if _silent >= MEMORY and (figures or _coming):
+			_coming.clear()
 			_room.taken.clear()
 			for one: Figure in figures.values():
 				one.leaving = true
 	var eye: Vector3 = player.camera.global_position
 	var chosen := _aimed()
+	_share_cloth()
 	for id: int in figures.keys():
 		var one: Figure = figures[id]
 		one.tell(id == chosen)
@@ -248,4 +286,9 @@ func stance() -> Dictionary:
 	if sitting.busy() and sitting.stage != Sitting.AWAY:
 		number = (sitting.seat.id as String).get_slice(":", 1).to_int()
 	return {"at": _room.to_local(player.global_position), "yaw": wrapf(player.body_yaw, -PI, PI), "look": Vector2(wrapf(player.yaw, -PI, PI), player.pitch), "low": motion.low, "typing": motion.typing,
-		"seat": number, "sat": sitting.stage in [Sitting.DOWN, Sitting.SEATED], "act": motion.act, "acts": _acts}
+		"seat": number, "sat": sitting.stage in [Sitting.DOWN, Sitting.SEATED], "act": motion.act, "acts": _acts,
+		"model": player.model_name, "mood": player.avatar.mood if player.model_name else ""}
+
+
+func _exit_tree() -> void:
+	_models.forget()

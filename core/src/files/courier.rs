@@ -50,8 +50,6 @@ struct Job {
     foreign: bool,
     /// Size of the planned version of the source.
     total: Option<u64>,
-    /// Permissions that a new file gets on that server.
-    mode: Option<u32>,
     /// Verified beginning of the temporary file.
     prefix: Option<(u64, Sha256)>,
     pump: Option<Pump>,
@@ -251,10 +249,13 @@ impl Courier {
                     .join(temp_name.clone())
                     .map_err(|_| (Destination, Fault::BadName))?;
                 let confirmed_offset = match resume_offset {
-                    None => {
-                        at(Destination, create(&root, *dest_attempt, &path, job).await)?;
-                        0
-                    }
+                    None => match create(&root, *dest_attempt, &path, job).await {
+                        Ok(()) => 0,
+                        Err(Fault::Io) if root.free(dest_dir).await == Some(0) => {
+                            return Err((Destination, Fault::NoSpace));
+                        }
+                        Err(fault) => return Err((Destination, fault)),
+                    },
                     Some(offset) => at(
                         Destination,
                         resume(&root, *dest_attempt, &path, *offset, job).await,
@@ -314,7 +315,8 @@ impl Courier {
                     Err((Destination, Fault::Io)) => {
                         // Version 3 has no status for a full disk.
                         let dir = temp_path.parent().unwrap_or_else(RelPath::root);
-                        let full = to.free(&dir).await.is_some_and(|free| free < 1024 * 1024);
+                        let need = (*len).max(1024 * 1024);
+                        let full = to.free(&dir).await.is_some_and(|free| free < need);
                         let fault = if full { Fault::NoSpace } else { Fault::Io };
                         Err((Destination, fault))
                     }
@@ -371,13 +373,29 @@ impl Courier {
                 );
                 let named = at(Source, named)?.ok_or((Source, Fault::Missing))?;
                 let named = at(Source, named.regular())?.version();
-                let opened = at(Source, opened)?.version();
+                let opened = at(Source, opened)?;
+                if let Some(mode) = opened.mode {
+                    job.source_mode = Some(job.source_mode.unwrap_or(mode) & mode);
+                }
+                let opened = opened.version();
                 let current = if expected_source_version.matches(&named) {
                     opened
                 } else {
                     named
                 };
-                at(Destination, synced)?;
+                if let Err(fault) = synced {
+                    let fault = if fault == Fault::Io {
+                        let dir = temp_path.parent().unwrap_or_else(RelPath::root);
+                        if to.free(&dir).await.is_some_and(|free| free < 1024 * 1024) {
+                            Fault::NoSpace
+                        } else {
+                            Fault::Io
+                        }
+                    } else {
+                        fault
+                    };
+                    return Err((Destination, fault));
+                }
                 let named = at(Destination, temp_named)?.ok_or((Destination, Fault::Io))?;
                 let opened = at(Destination, temp_opened)?;
                 if !same_file(&named, &opened) {
@@ -580,6 +598,28 @@ async fn remove_temp(root: &Root, path: &RelPath) -> Result<(), Fault> {
     }
 }
 
+/// A remote temporary file must be private before writing, including on resume.
+/// Never add a bit that creation on this server already masked out.
+async fn ensure_private(file: &OpenFile, meta: &Meta) -> Result<(), Fault> {
+    if !file.is_remote() {
+        return Ok(());
+    }
+    let mode = meta.mode.ok_or(Fault::Denied)?;
+    if mode & !0o600 != 0 {
+        let private = mode & 0o600;
+        file.set_mode(private, None).await?;
+        if file
+            .meta()
+            .await?
+            .mode
+            .is_none_or(|cur| cur & !private != 0)
+        {
+            return Err(Fault::Denied);
+        }
+    }
+    Ok(())
+}
+
 /// An empty private file under a name that was free.
 async fn create(
     root: &Root,
@@ -604,13 +644,8 @@ async fn create(
         }
     };
     job.ours = true;
-    // Sent together, but the server answers in this order.
-    let (usual, private) = tokio::join!(biased; file.meta(), file.set_mode(0o600, None));
-    job.mode = usual?.mode;
-    match private {
-        // Some file systems have no permissions at all.
-        Ok(()) | Err(Fault::Denied | Fault::Unsupported | Fault::Io) => {}
-        Err(fault) => return Err(fault),
+    if file.is_remote() {
+        ensure_private(&file, &file.meta().await?).await?;
     }
     job.prefix = Some((0, Sha256::new()));
     job.temp = Some((attempt, file));
@@ -703,7 +738,8 @@ async fn open_temp(
         return Ok(file.clone());
     }
     job.stop().await;
-    let (file, _) = root.open_checked(path, Open::Existing).await?;
+    let (file, meta) = root.open_checked(path, Open::Existing).await?;
+    ensure_private(&file, &meta).await?;
     job.ours = true;
     job.temp = Some((attempt, file.clone()));
     Ok(file)
@@ -725,22 +761,36 @@ async fn commit(
             hash(&file, size).await?.finalize().into()
         }
     };
-    let (mode, owner) = match (look(root, target).await?, replaced) {
+    match (look(root, target).await?, replaced) {
+        // A directory's read bits say nothing about the SFTP server's umask.
+        // Keep the actual creation mode instead of chmod'ing new files.
         (None, None) => {
-            let usual = job.mode.unwrap_or(0o644);
-            // A private file does not become readable by being copied.
-            (usual & (job.source_mode.unwrap_or(0o777) | 0o600), None)
+            if file.is_remote() {
+                ensure_private(&file, &file.meta().await?).await?;
+            }
         }
         (Some(old), Some(expected))
             if old.kind == Kind::Regular && expected.matches(&old.version()) =>
         {
-            (old.mode.unwrap_or(0o644), old.owner)
+            // Keep existing permissions, but never widen a private source onto a broader target.
+            let dest_mode = old.mode.unwrap_or(0o600);
+            let src_cap = job.source_mode.unwrap_or(0o777) | 0o700;
+            let mode = dest_mode & src_cap;
+            if file.is_remote() {
+                let owner = old.owner.ok_or(Fault::Denied)?;
+                let result = file.set_mode(mode, Some(owner)).await;
+                let error = match result {
+                    Ok(()) => Fault::Denied,
+                    Err(fault @ (Fault::Denied | Fault::Unsupported | Fault::Io)) => fault,
+                    Err(fault) => return Err(fault),
+                };
+                let applied = file.meta().await?;
+                if applied.owner != Some(owner) || applied.mode.is_none_or(|cur| cur & !mode != 0) {
+                    return Err(error);
+                }
+            }
         }
         _ => return Err(Fault::Exists),
-    };
-    match file.set_mode(mode, owner).await {
-        Ok(()) | Err(Fault::Denied | Fault::Unsupported | Fault::Io) => {}
-        Err(fault) => return Err(fault),
     }
     let rename = async {
         match replaced {

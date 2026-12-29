@@ -112,13 +112,21 @@ pub async fn inspect_host_key(
     profile: &Profile,
     secrets: &Secrets,
 ) -> Result<Option<Presented>, Error> {
-    match walk(profile, secrets, true).await? {
+    match walk(profile, secrets, true, &|_| ()).await? {
         Walk::Stopped(key) => Ok(Some(key)),
         Walk::Matched | Walk::Reached(_) => Ok(None),
     }
 }
 
-async fn walk(profile: &Profile, secrets: &Secrets, keys_only: bool) -> Result<Walk, Error> {
+/// Reports how many nodes in a row, counted from the desktop, accepted a login.
+type Passed<'a> = &'a (dyn Fn(usize) + Sync);
+
+async fn walk(
+    profile: &Profile,
+    secrets: &Secrets,
+    keys_only: bool,
+    passed: Passed<'_>,
+) -> Result<Walk, Error> {
     let lost = Arc::new(Notify::new());
     let count = profile.via.len();
     let mut jumps: Vec<Client> = Vec::with_capacity(count);
@@ -147,7 +155,12 @@ async fn walk(profile: &Profile, secrets: &Secrets, keys_only: bool) -> Result<W
                     })
             })
             .await
-            .map_err(|error| at_hop(step, error))?;
+            // A refusal or a break belongs to the previous server. Silence
+            // and a failed dial belong to the one it was trying to reach.
+            .map_err(|error| match error {
+                Error::ForwardFailed | Error::Timeout => at_hop(hop, error),
+                _ => at_hop(step, error),
+            })?;
             bounded(greet(channel.into_stream(), node, &lost)).await
         } else {
             bounded(async {
@@ -175,6 +188,7 @@ async fn walk(profile: &Profile, secrets: &Secrets, keys_only: bool) -> Result<W
         bounded(authenticate(&mut client, node, hop, secrets))
             .await
             .map_err(|error| at_hop(hop, error))?;
+        passed(step + 1);
         let mut master = None;
         if hop == count
             && let Identity::OnJump(path) = &profile.target.identity
@@ -203,6 +217,7 @@ async fn walk(profile: &Profile, secrets: &Secrets, keys_only: bool) -> Result<W
             }
             let alive = Alive(lost.clone());
             master = Some(bounded(Master::start(channel, target, path, alive)).await?);
+            passed(count + 1);
         }
         if hop == 0 || master.is_some() {
             return Ok(Walk::Reached(Box::new(Link {
@@ -220,14 +235,18 @@ async fn walk(profile: &Profile, secrets: &Secrets, keys_only: bool) -> Result<W
 }
 
 impl Link {
-    pub(super) async fn connect(profile: &Profile, secrets: &Secrets) -> Result<Self, Error> {
+    pub(super) async fn connect(
+        profile: &Profile,
+        secrets: &Secrets,
+        passed: Passed<'_>,
+    ) -> Result<Self, Error> {
         // A missing pin anywhere in the profile stops even the first TCP dial.
         for hop in (1..=profile.via.len()).chain([0]) {
             if profile.node(hop).pin.is_none() {
                 return Err(at_hop(hop, Error::UnknownHostKey));
             }
         }
-        match walk(profile, secrets, false).await? {
+        match walk(profile, secrets, false, passed).await? {
             Walk::Reached(link) => Ok(*link),
             Walk::Stopped(key) => Err(at_hop(key.hop, Error::ChangedHostKey)),
             Walk::Matched => Err(Error::Transport),

@@ -79,7 +79,7 @@ func _process(_dt: float) -> void:
 		if core.api.transfers().any(func(item: Dictionary) -> bool: return item.failed > 0):
 			# Не всё скопировалось: человек должен это увидеть, а не найти потом.
 			open(false)
-			player.get_parent().hud.say("Скопировано не всё. Подробности — в окне «Файлы», клавиша F", 6.0)
+			player.get_parent().hud.say("Скопировано не всё. Подробности — в окне «Файлы», клавиша %s" % Keys.name_of("files"), 6.0)
 		else:
 			leave.emit()
 	else:
@@ -94,7 +94,7 @@ func _write() -> void:
 	for item: Dictionary in left:
 		said.append("%s → %s: %s" % [plain(item.from), plain(item.to), "%d%%" % int(100.0 * float(item.done) / maxf(float(item.total), 1.0)) if not item.files or item.active else plain(item.files[0].note)])
 	if stuck:
-		said.append("Само оно не продолжится: решение — в окне «Файлы», клавиша F.")
+		said.append("Само оно не продолжится: решение — в окне «Файлы», клавиша %s." % Keys.name_of("files"))
 	elif not _since:
 		said.append("Если остановить, недописанные файлы будут убраны, а уже готовые останутся.")
 	_what.text = "\n".join(said)

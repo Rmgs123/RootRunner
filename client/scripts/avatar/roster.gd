@@ -7,6 +7,12 @@ const NEUTRAL := {"id": "", "title": "Нейтральный", "skins": [{"id": 
 
 ## Проверки подставляют свой файл, чтобы не трогать выбор пользователя.
 static var path := "user://character.cfg"
+## Искать ли папку characters рядом с программой. Проверки обходятся нейтральным персонажем.
+static var nearby := true
+
+
+## Название модели для других участников: персонаж/скин. Только простые знаки, поэтому выйти из папки персонажей по нему нельзя.
+static var _plain := RegEx.create_from_string("^[A-Za-z0-9_-]{1,48}/[A-Za-z0-9_-]{1,48}\\z")
 
 
 static func _config() -> ConfigFile:
@@ -28,7 +34,8 @@ static func _full(where: String) -> String:
 	return ProjectSettings.globalize_path("res://").path_join("..").path_join(where).simplify_path()
 
 
-## Папка из --characters запоминается. Без неё берётся прошлая, затем папка настроек клиента.
+## Папка из --characters запоминается. Без неё берётся прошлая, затем characters рядом с программой, затем папка настроек клиента.
+## Прошлая, которой больше нет, не мешает найти новую: программу могли распаковать в другое место.
 static func folder() -> String:
 	var given := _full(_argument("--characters"))
 	var file := _config()
@@ -37,13 +44,20 @@ static func folder() -> String:
 			file.set_value("character", "folder", given)
 			file.save(path)
 		return given
-	return file.get_value("character", "folder", ProjectSettings.globalize_path("user://characters"))
+	var own := ProjectSettings.globalize_path("user://characters")
+	var beside := OS.get_executable_path().get_base_dir().path_join("characters") if OS.has_feature("template") else _full("characters")
+	for where: String in [file.get_value("character", "folder", ""), beside if nearby else "", own]:
+		if where and DirAccess.dir_exists_absolute(where):
+			return where
+	return own
 
 
 ## Все персонажи со скинами по алфавиту, нейтральный последним. Испорченный профиль пропускается.
 static func list() -> Array[Dictionary]:
 	var found := {}
 	var home := folder()
+	if not DirAccess.dir_exists_absolute(home):
+		return [NEUTRAL]
 	for who in DirAccess.get_directories_at(home):
 		for look in DirAccess.get_directories_at(home.path_join(who)):
 			var file := home.path_join(who).path_join(look).path_join("profile.json")
@@ -65,6 +79,26 @@ static func list() -> Array[Dictionary]:
 	out.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return a.title.naturalnocasecmp_to(b.title) < 0)
 	out.append(NEUTRAL)
 	return out
+
+
+## Только профиль из гардероба. У отдельного --character имена родительских папок могут быть личными.
+static func word(profile: String) -> String:
+	if profile.is_empty():
+		return ""
+	var full := _full(profile.replace("\\", "/")).simplify_path()
+	var root := folder().replace("\\", "/").simplify_path().trim_suffix("/") + "/"
+	if not full.begins_with(root) or not full.ends_with("/profile.json"):
+		return ""
+	var out := full.trim_prefix(root).trim_suffix("/profile.json")
+	return out if _plain.search(out) else ""
+
+
+## Профиль этой модели на своём компьютере, пусто — её здесь нет.
+static func find(name: String, library := "") -> String:
+	if _plain.search(name) == null:
+		return ""
+	var file := (library if library else folder()).path_join(name).path_join("profile.json")
+	return file if FileAccess.file_exists(file) else ""
 
 
 ## Прошлый выбор: [персонаж, скин].

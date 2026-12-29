@@ -163,12 +163,24 @@ impl RawName {
     }
 
     /// Visual skeleton for detecting homoglyphs (Latin vs Cyrillic look-alikes),
-    /// combining-mark differences, and leading/trailing whitespace ambiguity.
+    /// combining-mark differences, Unicode spaces, fullwidth forms, and
+    /// leading/trailing whitespace ambiguity.
     pub(crate) fn visual_skeleton(&self) -> String {
         let display = self.display_text();
+        Self::visual_skeleton_from_display(&display)
+    }
+
+    pub(crate) fn visual_skeleton_from_display(display: &str) -> String {
         let trimmed = display.trim();
         let mut out = String::with_capacity(trimmed.len());
         for ch in trimmed.chars() {
+            if matches!(ch, '\u{0300}'..='\u{036F}' | '\u{3099}' | '\u{309A}') {
+                continue;
+            }
+            if ch.is_whitespace() {
+                out.push(' ');
+                continue;
+            }
             let mapped = match ch {
                 // Common Cyrillic-to-Latin visual confusables
                 'А' => 'A',
@@ -193,16 +205,123 @@ impl RawName {
                 'І' => 'I',
                 'ј' => 'j',
                 'Ј' => 'J',
+                'ѕ' => 's',
+                'Ѕ' => 'S',
+                'һ' => 'h',
+                // Precomposed Cyrillic & Latin NFC -> base forms (matches NFD)
+                'й' => 'и',
+                'Й' => 'И',
                 'ё' => 'e',
                 'Ё' => 'E',
-                '\u{0301}' | '\u{0300}' | '\u{0308}' => continue,
-                'é' => 'e',
-                'É' => 'E',
+                'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+                'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'A',
+                'é' | 'è' | 'ê' | 'ë' => 'e',
+                'É' | 'È' | 'Ê' | 'Ë' => 'E',
+                'í' | 'ì' | 'î' | 'ï' => 'i',
+                'Í' | 'Ì' | 'Î' | 'Ï' => 'I',
+                'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+                'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' => 'O',
+                'ú' | 'ù' | 'û' | 'ü' => 'u',
+                'Ú' | 'Ù' | 'Û' | 'Ü' => 'U',
+                'ñ' => 'n',
+                'Ñ' => 'N',
+                'ç' => 'c',
+                'Ç' => 'C',
+                // Fullwidth ASCII forms (common CJK look-alikes)
+                '\u{FF01}'..='\u{FF5E}' => {
+                    char::from_u32((ch as u32) - 0xFF00 + 0x20).unwrap_or(ch)
+                }
                 other => other,
             };
             out.push(mapped);
         }
         out
+    }
+
+    /// Single-pass metadata extraction for `FilePane` storage, appending the
+    /// bounded lowercase sort key directly into `sort_buf` to avoid per-entry
+    /// heap allocations for ordinary ASCII filenames.
+    pub(crate) fn analyze_into_buf(&self, sort_buf: &mut String) -> PaneNameMeta {
+        let bytes = self.bytes.as_slice();
+        let start = sort_buf.len();
+        if bytes.len() <= MAX_DISPLAY_CHARS {
+            let mut all_printable_ascii = true;
+            let mut has_upper_ascii = false;
+            for &b in bytes {
+                if !(0x20..=0x7E).contains(&b) {
+                    all_printable_ascii = false;
+                    break;
+                }
+                if b.is_ascii_uppercase() {
+                    has_upper_ascii = true;
+                }
+            }
+            if all_printable_ascii {
+                let s = std::str::from_utf8(bytes).expect("printable ASCII is always valid UTF-8");
+                let display_override = if has_upper_ascii {
+                    for b in bytes.iter().take(MAX_SORT_KEY_CHARS) {
+                        sort_buf.push(b.to_ascii_lowercase() as char);
+                    }
+                    Some(s.to_owned())
+                } else {
+                    sort_buf.push_str(&s[..bytes.len().min(MAX_SORT_KEY_CHARS)]);
+                    (bytes.len() > MAX_SORT_KEY_CHARS).then(|| s.to_owned())
+                };
+                let is_plain_skeleton = bytes.first() != Some(&b' ') && bytes.last() != Some(&b' ');
+                return PaneNameMeta {
+                    sort_off: start,
+                    sort_len: sort_buf.len() - start,
+                    display_override,
+                    is_hidden: bytes.first() == Some(&b'.'),
+                    is_valid_utf8: true,
+                    has_control_chars: false,
+                    is_plain_skeleton,
+                };
+            }
+        }
+
+        let is_valid_utf8 = self.is_valid_utf8();
+        let has_control_chars = self.has_control_chars();
+        let display_name = self.display_text();
+        push_bounded_sort_key_from_display(&display_name, sort_buf);
+        let sort_len = sort_buf.len() - start;
+        let display_override =
+            (&sort_buf[start..start + sort_len] != display_name.as_str()).then_some(display_name);
+        PaneNameMeta {
+            sort_off: start,
+            sort_len,
+            display_override,
+            is_hidden: self.is_hidden(),
+            is_valid_utf8,
+            has_control_chars,
+            is_plain_skeleton: false,
+        }
+    }
+}
+
+pub(crate) struct PaneNameMeta {
+    pub sort_off: usize,
+    pub sort_len: usize,
+    pub display_override: Option<String>,
+    pub is_hidden: bool,
+    pub is_valid_utf8: bool,
+    pub has_control_chars: bool,
+    pub is_plain_skeleton: bool,
+}
+
+fn push_bounded_sort_key_from_display(display: &str, out: &mut String) {
+    let mut count = 0usize;
+    for ch in display.chars() {
+        if count >= MAX_SORT_KEY_CHARS {
+            break;
+        }
+        for lower in ch.to_lowercase() {
+            if count >= MAX_SORT_KEY_CHARS {
+                break;
+            }
+            out.push(lower);
+            count += 1;
+        }
     }
 }
 
@@ -351,7 +470,15 @@ fn is_unsafe_display_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
-            '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
         )
 }
 

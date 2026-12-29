@@ -35,6 +35,7 @@ var _items: Array[Dictionary] = []
 var _marks: Array[PanelContainer] = []
 var _at := 0
 var _topic := ""
+var _place := ""
 var _shown := {}
 
 
@@ -79,14 +80,15 @@ func _ready() -> void:
 	get_viewport().size_changed.connect(_fit)
 
 
-func show_book(beside_screen := false) -> void:
+func show_book(beside_screen := false, place := "", query := "") -> void:
+	_place = place
 	docked = beside_screen
 	_shade.visible = not docked
 	_split.vertical = docked
 	_fit()
 	_topic = ""
 	_shown = {}
-	_find.text = ""
+	_find.text = query
 	_look()
 	open(true)
 	_take(true)
@@ -120,7 +122,7 @@ func _leaving() -> void:
 
 
 func _say(words := "") -> void:
-	_foot.text = words if words else ("F1  вернуться к справочнику" if not keys else ("↑ ↓  выбрать    Enter  вставить    F1  закрыть" if docked else "↑ ↓  выбрать    Enter  открыть или вставить    Tab  кнопки    Esc  закрыть"))
+	_foot.text = words if words else (Keys.name_of("toggle_hints") + "  вернуться к справочнику" if not keys else ("↑ ↓  выбрать    Enter  вставить    %s  закрыть" % Keys.name_of("toggle_hints") if docked else "↑ ↓  выбрать    Enter  открыть или вставить    Tab  кнопки    Esc  закрыть"))
 	_foot.add_theme_color_override("font_color", DONE if words else SOFT)
 	var some: bool = can_insert.call()
 	_insert.disabled = _shown.is_empty() or not some
@@ -133,7 +135,7 @@ func _look() -> void:
 	var query := _find.text.strip_edges()
 	var found: Array[Dictionary] = []
 	if query:
-		for hit: Dictionary in core.api.guide_search(query, "", LIMIT):
+		for hit: Dictionary in core.api.guide_search(query, _place, LIMIT):
 			found.append({"kind": "card", "id": hit.id, "title": hit.title, "command": hit.command})
 	else:
 		for topic: Dictionary in core.api.guide_topics():

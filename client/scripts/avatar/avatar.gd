@@ -4,11 +4,14 @@ extends Node3D
 const NeutralBody := preload("res://scripts/avatar/neutral_body.gd")
 const Profile := preload("res://scripts/avatar/avatar_profile.gd")
 const Motion := preload("res://scripts/avatar/motion.gd")
+const Faces := preload("res://scripts/avatar/faces.gd")
 const Graphics := preload("res://scripts/graphics.gd")
 const FEET := preload("res://shaders/feet_shadow.gdshader")
 const TOON := preload("res://shaders/avatar_toon.gdshader")
 ## Отдельный слой: свет падает из любой комнаты, в снимок отражений персонаж не попадает.
 const LAYER := 1 << 19
+## То, что скрыто от своих глаз, но нужно портрету: камера игрока этот слой не видит.
+const PORTRAIT := 1 << 18
 
 var motion := Motion.new()
 ## Точка между глазами в пространстве модели (лицо +Z).
@@ -21,20 +24,29 @@ var jacket := NeutralBody.JACKET
 ## Файл профиля, пусто у нейтрального.
 var source := ""
 var problem := ""
+## Кто-то смотрит на персонажа отдельной камерой: скрытое от игрока остаётся видно ей.
+var portrait := false
 
 var _model: Node3D
 var _skeleton: Skeleton3D
 var _head: Array[MeshInstance3D] = []
 var _body: Array[MeshInstance3D] = []
+## Только сетки, все видимые поверхности которых получили шейдер из профиля.
+var _dissolve: Array[MeshInstance3D] = []
 var _springs: SpringBoneSimulator3D
 var _contact: MeshInstance3D
-var _blink_shapes := []
-## Остальные выражения лица: имя → текущее значение и формы.
-var _faces := {}
+var _flat_shade := false
+## Выбранная эмоция, пусто — спокойное лицо.
+var mood := ""
+var _mood_left := 0.0
+## Части лица: имя → {value, shown, shapes}. Из них складываются эмоции.
+var _parts := {}
 ## Материалы с тканью: им каждый кадр передаётся место ног.
 var _cloth: Array[ShaderMaterial] = []
 var _blink_wait := 2.0
 var _blink_time := -1.0
+## Насколько веки сейчас сомкнуты морганием.
+var _lids := 0.0
 
 
 ## Читает профиль с диска. Пустой путь — нейтральный персонаж.
@@ -63,10 +75,10 @@ func wear(profile: Profile, profile_path := "") -> void:
 			label = profile.data.get("title", "локальный")
 			motion.tuning.merge(profile.data.get("tuning", {}), true)
 			var looks: Dictionary = profile.data.get("expressions", {})
-			_blink_shapes = _shapes(looks.get("blink", []))
 			for name: String in looks:
-				if name != "blink":
-					_faces[name] = {"value": 0.0, "shapes": _shapes(looks[name])}
+				var shapes := _shapes(looks[name])
+				if shapes:
+					_parts[name] = {"value": 0.0, "shown": 0.0, "shapes": shapes}
 		else:
 			problem = profile.problem
 			push_warning("Персонаж не загружен: %s. Используется нейтральный." % problem)
@@ -85,6 +97,8 @@ func wear(profile: Profile, profile_path := "") -> void:
 	for node in _head + _body:
 		node.extra_cull_margin = 0.5
 		node.layers = LAYER
+		if source and _can_dissolve(node):
+			_dissolve.append(node)
 	_add_contact()
 	var left := _skeleton.find_bone(names.get("LeftEye", "LeftEye"))
 	var right := _skeleton.find_bone(names.get("RightEye", "RightEye"))
@@ -105,10 +119,21 @@ func paint(colour: Color) -> void:
 		other.skeleton.free()
 
 
+## Профиль может оставить исходные материалы GLB. Они не читают параметр gone.
+func _can_dissolve(node: MeshInstance3D) -> bool:
+	for k in node.mesh.get_surface_count():
+		if node.get_surface_override_material(k) == null:
+			return false
+	return true
+
+
 ## 0 — обычный вид, 1 — фигуры не видно.
 func fade(value: float) -> void:
 	for node in _head + _body:
-		node.transparency = value
+		if node in _dissolve:
+			node.set_instance_shader_parameter("gone", value)
+		else:
+			node.transparency = value
 	_contact.transparency = value
 
 
@@ -123,8 +148,10 @@ func tick(dt: float, root: Vector3, yaw: float, velocity: Vector3, look_yaw: flo
 	global_transform = Transform3D(Basis(Vector3.UP, yaw + PI), root)
 	motion.update(dt, root, yaw, velocity, look_yaw, look_pitch)
 	_lay_cloth()
-	_emote(dt)
 	_blink(dt)
+	_emote(dt)
+	# Пятно плоское, над ступенями оно висело бы в воздухе.
+	_contact.visible = _flat_shade and not motion.on_steps()
 	if _contact.visible:
 		var feet := motion.footprints()
 		_contact.material_override.set_shader_parameter("left_foot", feet[0])
@@ -152,7 +179,7 @@ func _find_cloth() -> void:
 static func _two_sided() -> Shader:
 	if _lined == null:
 		_lined = Shader.new()
-		_lined.code = TOON.code.replace("cull_back", "cull_disabled").replace("void fragment() {", "void fragment() {\n\tif (!FRONT_FACING && (COLOR.r < 0.5 || COLOR.b > 0.5)) {\n\t\tdiscard;\n\t}")
+		_lined.code = TOON.code.replace("cull_back", "cull_disabled").replace("void fragment() {", "void fragment() {\n\tif (!FRONT_FACING && !inside && (COLOR.r < 0.5 || COLOR.b > 0.5)) {\n\t\tdiscard;\n\t}")
 	return _lined
 
 
@@ -200,17 +227,51 @@ func _lay_cloth() -> void:
 		mat.set_shader_parameter("leg_size", legs[2])
 
 
-## Мимика жеста. Плавно, поверх неё работает моргание.
+## Какие эмоции умеет это лицо. У нейтрального персонажа лица нет, список пуст.
+func moods() -> Array[String]:
+	var out: Array[String] = []
+	for item: Array in Faces.LIST:
+		if Faces.mix(item[0], _parts):
+			out.append(item[0])
+	return out
+
+
+## Середина лица в мире: сюда смотрит портрет.
+func face() -> Vector3:
+	return motion.eye_at(eye)
+
+
+## Эмоция держится, пока не выбрана другая. Пустое имя — спокойное лицо. stay — не гаснуть и короткой.
+func express(name: String, stay := false) -> bool:
+	if name and Faces.mix(name, _parts).is_empty():
+		return false
+	mood = name
+	_mood_left = INF if stay else Faces.TIME.get(name, INF)
+	return true
+
+
+## Лицо плавно переходит к эмоции. При моргании глаза уходят от неё к сомкнутым векам и возвращаются.
 func _emote(dt: float) -> void:
-	var want: String = Motion.Acts.FACE.get(motion.act, "")
-	for name: String in _faces:
-		var face: Dictionary = _faces[name]
-		var goal := 1.0 if name == want else 0.0
-		if is_equal_approx(face.value, goal):
-			continue
-		face.value = move_toward(face.value, goal, dt / 0.22)
-		for item: Array in face.shapes:
-			item[0].set_blend_shape_value(item[1], smoothstep(0.0, 1.0, face.value))
+	if _parts.is_empty():
+		return
+	_mood_left -= dt
+	if _mood_left <= 0.0:
+		mood = ""
+	var want := Faces.mix(mood if mood else Motion.Acts.FACE.get(motion.act, ""), _parts)
+	var lids := _lids
+	for name: String in _parts:
+		var part: Dictionary = _parts[name]
+		var goal: float = want.get(name, 0.0)
+		part.value = goal if absf(goal - part.value) < 0.003 else lerpf(part.value, goal, 1.0 - exp(-dt * Faces.PACE))
+		var value: float = part.value
+		if name == "blink":
+			value = maxf(value, lids)
+		elif name.begins_with("eyes"):
+			value *= 1.0 - lids
+		if value != part.shown:
+			part.shown = value
+			for item: Array in part.shapes:
+				item[0].set_blend_shape_value(item[1], value)
 
 
 ## Мягкое пятно под стопами заменяет карту теней на лёгком и среднем уровне.
@@ -231,7 +292,8 @@ func _add_contact() -> void:
 
 
 func apply_graphics(settings: Dictionary) -> void:
-	_contact.visible = not settings.shadows
+	_flat_shade = not settings.shadows
+	_contact.visible = _flat_shade
 
 
 ## Вид из глаз прячет только голову, прижатая к стене камера — всю фигуру. Тень остаётся.
@@ -242,16 +304,21 @@ func set_shown(head: bool, body := true) -> void:
 		_show(node, body)
 
 
-static func _show(node: GeometryInstance3D, value: bool) -> void:
-	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if value else GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+func _show(node: GeometryInstance3D, value: bool) -> void:
+	node.layers = PORTRAIT if portrait and not value else LAYER
+	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if value or portrait else GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
 
 
 func is_head_visible() -> bool:
-	return _head[0].cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	return _seen(_head[0])
 
 
 func is_body_visible() -> bool:
-	return _body[0].cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	return _seen(_body[0])
+
+
+static func _seen(node: GeometryInstance3D) -> bool:
+	return node.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_ON and node.layers & LAYER != 0
 
 
 func _shapes(names: Array) -> Array:
@@ -265,18 +332,18 @@ func _shapes(names: Array) -> Array:
 
 
 func _blink(dt: float) -> void:
-	if _blink_shapes.is_empty() or motion.act == "stretch":
-		return
 	if _blink_time < 0.0:
 		_blink_wait -= dt
-		if _blink_wait > 0.0:
+		if _blink_wait > 0.0 or not _parts.has("blink"):
 			return
-		_blink_time = 0.0
 		_blink_wait = randf_range(2.2, 5.5)
+		# Закрытым глазам моргать нечем.
+		for name: String in Faces.SHUT:
+			if _parts.has(name) and _parts[name].value > 0.4:
+				return
+		_blink_time = 0.0
 	_blink_time += dt
-	var value := smoothstep(0.0, 0.06, _blink_time) * (1.0 - smoothstep(0.09, 0.20, _blink_time))
+	_lids = smoothstep(0.0, 0.06, _blink_time) * (1.0 - smoothstep(0.09, 0.20, _blink_time))
 	if _blink_time > 0.2:
 		_blink_time = -1.0
-		value = 0.0
-	for item: Array in _blink_shapes:
-		item[0].set_blend_shape_value(item[1], value)
+		_lids = 0.0

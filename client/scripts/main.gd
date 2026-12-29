@@ -3,19 +3,25 @@ extends Node3D
 ## В сцене одновременно один мир. Комната меняется только после удачного подключения, само подключение ведёт link.gd.
 
 const Graphics := preload("res://scripts/graphics.gd")
+const Keys := preload("res://scripts/keys.gd")
 const Hub := preload("res://scripts/hub.gd")
 const Link := preload("res://scripts/link.gd")
+const Route := preload("res://scripts/route.gd")
 const HomeRoom := preload("res://scripts/world/home_room.gd")
 const Lobby := preload("res://scripts/world/lobby.gd")
 const ServerRoom := preload("res://scripts/world/server_room.gd")
 const ProjectRoom := preload("res://scripts/world/project_room.gd")
 const DarkRoom := preload("res://scripts/world/dark_room.gd")
+const Hangar := preload("res://scripts/world/hangar.gd")
+const HomePlan := preload("res://scripts/home_plan.gd")
 const Tablet := preload("res://scripts/world/tablet.gd")
 const Core := preload("res://scripts/core.gd")
 const Feeds := preload("res://scripts/feeds.gd")
 const Crowd := preload("res://scripts/crowd.gd")
 const People := preload("res://scripts/people.gd")
 
+## Home. Прежняя маленькая комната открывается только ключом --place home.
+const HANGAR := Hangar.HANGAR
 const HOME := HomeRoom.HOME
 const LOBBY := HomeRoom.LOBBY
 const SERVER := HomeRoom.SERVER
@@ -24,7 +30,11 @@ const PROJECT := HomeRoom.PROJECT
 const DARK := DarkRoom.DARK
 ## Место → сцена, имя узла и подпись под адресом.
 const PLACES := {HOME: [HomeRoom, "Home", "Личная серверная"], LOBBY: [Lobby, "Lobby", "вестибюль"], SERVER: [ServerRoom, "ServerRoom", "инженерный этаж"],
-	PROJECT: [ProjectRoom, "ProjectRoom", "комната проекта"], DARK: [DarkRoom, "Dark", "RootRunner не установлен"]}
+	PROJECT: [ProjectRoom, "ProjectRoom", "комната проекта"], DARK: [DarkRoom, "Dark", "RootRunner не установлен"],
+	HANGAR: [Hangar, "Hangar", "Home"]}
+
+## Набор вымышленных серверов Home. У прежней комнаты в учебном режиме свой.
+const HOME_LIST := "res://data/demo_home.json"
 
 ## Окно без фокуса рисуется реже: клиент подолгу живёт рядом с другой работой.
 var background_fps := 20
@@ -33,9 +43,15 @@ var background_fps := 20
 var demo := "--demo" in OS.get_cmdline_user_args()
 ## Папка со списком серверов. Другую задаёт ключ --data: для проверок и для списка на своём носителе.
 var data := _folder()
+## С какого места начать.
+var first := _argument("--place", HANGAR)
 var core := Core.new()
 var hub := Hub.new()
 var link := Link.new()
+## Путь, выбранный на главном терминале Home. Живёт дольше комнаты: после возврата портал остаётся открытым.
+var route := Route.new()
+## Что стоит на домашних экранах и в своих порталах.
+var plan := HomePlan.new()
 ## Текущая комната и её вид.
 var room: Node3D
 var place := ""
@@ -45,6 +61,15 @@ var target := ""
 var project := ""
 
 var _moving := false
+## Дом, из которого ушли к серверу: туда и возвращаются.
+var _base := HANGAR
+## Экран дома, для которого открывается соединение, и свой портал, у которого его ждут: [место, запись].
+var _wait_screen := []
+var _wait_portal := []
+## Показанный исход проверки пути: сообщение о нём появляется один раз.
+var _told := []
+## Набор вымышленных серверов, который сейчас открыт.
+var _roster := Hub.DEMO
 ## Сервер, вход на который готов, а переход ещё нет: его ответ мог прийти во время другого перехода.
 var _due := ""
 ## Серверы, связь с которыми оборвалась: после возврата игрок остаётся там, где стоял.
@@ -61,8 +86,8 @@ var _tablet := Tablet.new()
 var crowd := Crowd.new()
 ## Только что сохранённая запись: выбирается, как только появится в списке.
 var _saved := ""
-## Форма открыта из списка серверов и вернётся в него.
-var _from_list := false
+## Откуда открыта форма записи: туда она и вернётся.
+var _from: Control
 
 @onready var player: CharacterBody3D = $Player
 @onready var hud: CanvasLayer = $Hud
@@ -71,16 +96,22 @@ var _from_list := false
 
 
 func _ready() -> void:
+	Keys.restore()
 	Graphics.apply(Graphics.first_level(), get_viewport(), _environment)
 	get_window().size_changed.connect(func() -> void: Graphics.fit(get_viewport()))
+	var args := OS.get_cmdline_user_args()
 	core.open(demo, data)
 	for part: Object in [hub, link, hud]:
 		if "core" in part:
 			part.set("core", core)
+	route.hub = hub
+	route.link = link
+	plan.open(ProjectSettings.globalize_path(data).path_join("home.cfg") if core.live else "")
 	hub.open()
+	hub.changed.connect(route.prune)
 	if not core.live or not "core" in hub:
 		core.profiles_changed.connect(_show_records)
-	hud.bind(player, hub, link)
+	hud.bind(player, hub, link, route)
 	add_child(_tablet)
 	_tablet.setup(player)
 	add_child(crowd)
@@ -96,17 +127,25 @@ func _ready() -> void:
 	hud.list.entered.connect(enter)
 	hud.list.left.connect(leave)
 	link.ready.connect(_arrive)
+	route.changed.connect(_route_news)
 	link.broken.connect(func(id: String) -> void: _broken[id] = true)
+	hud.wheel.picked.connect(func(name: String) -> void: _picked(hud.wheel.action, name))
+	hud.wheel.other.connect(wheel)
 	hud.places.picked.connect(func(item: Dictionary) -> void: act(item))
 	hud.list.edited.connect(func(id: String) -> void:
 		_edit(id)
-		_from_list = true)
+		_from = hud.list)
+	hud.route.add.connect(func() -> void:
+		_edit()
+		_from = hud.route)
+	hud.route.manage.connect(func() -> void: hud.list.open(true))
+	hud.screen.swap.connect(func(screen: String) -> void: _choose(HomePlan.SCREEN, screen))
 	hud.list.removed.connect(_remove)
 	hud.form.saved.connect(_keep)
 	hud.form.closed.connect(func() -> void:
-		if _from_list:
-			hud.list.open(true)
-		_from_list = false)
+		if _from:
+			_from.open(true)
+		_from = null)
 	hud.install.installed.connect(link.installed)
 	hud.install.removed.connect(func(id: String) -> void:
 		if core.live:
@@ -123,7 +162,7 @@ func _ready() -> void:
 	hud.inventory.graphics.connect(func(level: String) -> void:
 		set_graphics(level)
 		Graphics.save())
-	hud.handbook.can_insert = func() -> bool: return target != "" and (not hud.screen.visible or _typing_into() != null)
+	hud.handbook.can_insert = func() -> bool: return _typing_into() != null or (target != "" and not hud.screen.visible)
 	hud.handbook.insert.connect(_insert)
 	# Крестик окна сначала спрашивает, не идёт ли копирование.
 	get_tree().auto_accept_quit = false
@@ -132,21 +171,22 @@ func _ready() -> void:
 		layer.visibility_changed.connect(func() -> void:
 			if not hud.screen.visible and not hud.list.visible:
 				_tablet.put())
-	var args := OS.get_cmdline_user_args()
-	var at := args.find("--place")
-	var first := args[at + 1] if at >= 0 and at + 1 < args.size() else HOME
 	var forced := args.find("--outcome")
 	if forced >= 0 and forced + 1 < args.size():
 		link.forced = args[forced + 1]
 	if first in [LOBBY, PROJECT, DARK]:
 		link.sessions[hub.selected] = Link.BASIC if first == DARK else Link.SHARED
-	open(first if PLACES.has(first) else HOME, hub.selected if first in [LOBBY, PROJECT, DARK] else "")
+	open(first if PLACES.has(first) else HANGAR, hub.selected if first in [LOBBY, PROJECT, DARK] else "")
+
+
+static func _argument(name: String, other: String) -> String:
+	var args := OS.get_cmdline_user_args()
+	var at := args.find(name)
+	return args[at + 1] if at >= 0 and at + 1 < args.size() else other
 
 
 static func _folder() -> String:
-	var args := OS.get_cmdline_user_args()
-	var at := args.find("--data")
-	return args[at + 1] if at >= 0 and at + 1 < args.size() else "user://"
+	return _argument("--data", "user://")
 
 
 ## Экраны и терминалы сервера. Создаются один раз на запуск клиента.
@@ -166,6 +206,9 @@ func feeds_of(id: String) -> Feeds:
 ## Сразу ставит игрока в нужную комнату. id — запись, чей мир открыт, spawn — точка входа.
 ## У комнаты проекта ещё имя проекта. Если такого нет, открывается первый, а без проектов — вестибюль.
 func open(where: String, id := "", spawn := "start", project_name := "") -> void:
+	if where in [HOME, HANGAR]:
+		_base = where
+		_adopt(HOME_LIST if where == HANGAR else Hub.DEMO)
 	if where == PROJECT:
 		var feeds := feeds_of(id)
 		if feeds.known() and feeds.overview.projects and feeds.overview.find(project_name).is_empty():
@@ -177,7 +220,7 @@ func open(where: String, id := "", spawn := "start", project_name := "") -> void
 		remove_child(room)
 		room.free()
 	place = where
-	target = "" if where == HOME else id
+	target = "" if where in [HOME, HANGAR] else id
 	var record: Dictionary = hub.find(target)
 	room = PLACES[where][0].new()
 	room.name = PLACES[where][1]
@@ -186,9 +229,16 @@ func open(where: String, id := "", spawn := "start", project_name := "") -> void
 	room.link = link
 	if "core" in room:
 		room.core = core
+	if "route" in room:
+		room.route = route
+		room.plan = plan
+		room.sources = _feeds
+		room.feeds_of = feeds_of
 	room.project = project
-	if where != HOME:
+	if not where in [HOME, HANGAR]:
 		room.feeds = feeds_of(target)
+		if where == SERVER and link.sessions.get(target) == Link.SHARED:
+			room.feeds.watch_racks()
 	add_child(room)
 	_environment.ambient_light_color = room.ambient
 	var haze: Variant = room.get("haze")
@@ -207,13 +257,14 @@ func open(where: String, id := "", spawn := "start", project_name := "") -> void
 	_environment.set_deferred("sdfgi_enabled", _bounce())
 	var entry: Array = room.spawns.get(spawn, room.spawns.start)
 	player.pitch = 0.0
+	player.footing = room.get("footing")
 	player.place(entry[0], entry[1])
 	crowd.enter(room, target, Crowd.word(where, project))
 	_spot = ""
 	_touch = ""
 	hud.prompt({})
-	if where == HOME:
-		hud.where(PLACES[HOME][2], "" if core.live else "серверы вымышленные, подключения учебные")
+	if where in [HOME, HANGAR]:
+		hud.where(PLACES[where][2], "" if core.live else "серверы вымышленные, подключения учебные")
 	elif record:
 		var alone: bool = link.sessions.get(id) == Link.BASIC and where != DARK
 		hud.where("%s   %s" % [record.name, record.address], (PLACES[where][2] + (" " + project if project else "")) + (" · агента нет, общий мир недоступен" if alone else "")
@@ -232,10 +283,160 @@ func enter(id: String) -> void:
 	if _moving or hub.find(id).is_empty():
 		return
 	hub.select(id)
+	# В Home к серверу ведёт портал: список выбирает цель, дальше нужен проверенный путь.
+	if place == HANGAR:
+		route.pick(id)
+		hud.route.show_route()
+		return
 	link.request(id)
 
 
+## Другой набор вымышленных серверов. С настоящими записями ничего не делает.
+func _adopt(path: String) -> void:
+	if core.live or path == _roster:
+		return
+	_roster = path
+	route.cancel()
+	route.hops.clear()
+	route.goal = ""
+	core.api.adopt(path)
+	hub.open(path)
+
+
+## Шаг через раскрытый портал: персонаж попадает на конечный сервер пути. В учебном режиме соединения за ним нет.
+func through() -> void:
+	var id := route.target()
+	if _moving or route.phase != Route.OPEN or hub.find(id).is_empty():
+		return
+	if not core.live:
+		link.sessions[id] = Link.SHARED
+		link.ways[id] = route.chain.slice(0, -1)
+		link.changed.emit()
+	pass_to(id)
+
+
+## Проход к серверу из дома. Если открыты и другие соединения, сначала решают, что с ними делать.
+func pass_to(id: String) -> void:
+	if _moving or not link.sessions.has(id) or hub.find(id).is_empty():
+		return
+	var rest := _others(id)
+	if rest.is_empty():
+		travel(id)
+		return
+	var names := ", ".join(rest.map(func(one: String) -> String: return hub.find(one).get("name", "")))
+	var items: Array[Dictionary] = [{"kind": "pass", "record": id, "keep": true, "sign": "✓", "title": "Оставить работать", "note": "Терминалы продолжат: " + names},
+		{"kind": "pass", "record": id, "keep": false, "sign": "×", "title": "Закрыть все", "note": "Отключит: %s. Их терминалы завершатся" % names}]
+	hud.places.show_items("Дома открыты другие серверы", items)
+
+
+func _others(id: String) -> Array:
+	return link.sessions.keys().filter(func(one: String) -> bool: return one != id)
+
+
+## Домашний экран. Подключённый открывается вблизи, остальные спрашивают, что на них показать.
+func _at_screen(screen: String) -> void:
+	var id := plan.at(HomePlan.SCREEN, screen)
+	var record: Dictionary = hub.find(id)
+	if link.sessions.has(id) and record:
+		var feeds := feeds_of(id)
+		if feeds.terminal(feeds.on(screen)) == null and feeds.on(screen) == Feeds.OFF:
+			feeds.show(screen, feeds.start("shell"))
+		hud.screen.show_screen(feeds, screen, true)
+		return
+	if record.is_empty():
+		_choose(HomePlan.SCREEN, screen)
+		return
+	var items: Array[Dictionary] = [{"kind": "wire", "screen": screen, "record": id, "sign": "→", "title": "Подключить " + record.name, "note": "%s · %s" % [record.address, record.route]}]
+	if room.shows(screen):
+		items.append({"kind": "last", "screen": screen, "record": id, "sign": "…", "title": "Последние строки", "note": "Терминал остановлен, вывод можно прочитать"})
+	items.append_array(_place_items(HomePlan.SCREEN, screen))
+	hud.places.show_items("Экран: " + record.name, items)
+
+
+## Свой портал. Шаг в проём или «Войти» подключают, E предлагает и сменить сервер.
+func _at_portal(spot: Dictionary) -> void:
+	var slot := str(spot.slot)
+	var id := plan.at(HomePlan.PORTAL, slot)
+	var record: Dictionary = hub.find(id)
+	if record.is_empty():
+		_choose(HomePlan.PORTAL, slot)
+	elif not spot.get("touch", false):
+		var items: Array[Dictionary] = [{"kind": "own", "slot": spot.slot, "touch": true, "sign": "→", "title": "Войти: " + record.name, "note": "%s · %s" % [record.address, record.route]}]
+		items.append_array(_place_items(HomePlan.PORTAL, slot))
+		hud.places.show_items("Свой портал", items)
+	elif link.sessions.has(id):
+		pass_to(id)
+	else:
+		_wait_portal = [spot.slot, id]
+		link.request(id)
+
+
+func _place_items(what: String, slot: String) -> Array[Dictionary]:
+	return [{"kind": "choose", "what": what, "slot": slot, "sign": "⇄", "title": "Другой сервер", "note": "Нынешнее соединение останется открытым"},
+		{"kind": "put", "what": what, "slot": slot, "record": "", "sign": "×", "title": "Освободить место", "note": "Запись сервера и соединение не изменятся"}]
+
+
+## Какой сервер поставить на это место.
+func _choose(what: String, slot: String) -> void:
+	var items: Array[Dictionary] = []
+	for record in hub.listed():
+		items.append({"kind": "put", "what": what, "slot": slot, "record": record.id, "sign": "●" if link.sessions.has(record.id) else "", "title": record.name if record.name else "Без названия",
+			"note": record.address + (" · подключено" if link.sessions.has(record.id) else "")})
+	items.append({"kind": "add", "sign": "+", "title": "Добавить сервер", "note": "Новая запись появится в этом списке"})
+	hud.places.show_items("Что показать на экране" if what == HomePlan.SCREEN else "Куда ведёт портал", items)
+
+
+func _put(spot: Dictionary) -> void:
+	plan.put(spot.what, spot.slot, spot.record)
+	if spot.what == HomePlan.SCREEN and spot.record:
+		_wire(spot.slot, spot.record)
+
+
+## Соединение для домашнего экрана. Уже открытое используется то же самое.
+func _wire(screen: String, id: String) -> void:
+	if link.sessions.has(id):
+		_at_screen(screen)
+		return
+	_wait_screen = [screen, id]
+	link.request(id)
+
+
+## Вход закончен, а персонаж дома. Портал пути раскрывается сам, экран получает терминал.
+func _at_home(id: String) -> void:
+	if _broken.erase(id) and _feeds.has(id):
+		_feeds[id].revive()
+	var screen: String = _wait_screen[0] if _wait_screen and _wait_screen[1] == id else ""
+	var portal: int = _wait_portal[0] if _wait_portal and _wait_portal[1] == id else -1
+	_wait_screen = []
+	_wait_portal = []
+	if portal >= 0 and room.portals[portal].global_position.distance_to(player.global_position) < 2.2 and not hud.busy():
+		pass_to(id)
+	elif screen:
+		if hud.busy():
+			var feeds := feeds_of(id)
+			feeds.show(screen, feeds.start("shell"))
+		else:
+			_at_screen(screen)
+	room.refresh()
+
+
+func _route_news() -> void:
+	var news := [route.serial, route.phase]
+	if news == _told:
+		return
+	_told = news
+	# О неудаче настоящего входа подробно говорит панель подключения.
+	if place == HANGAR and (route.phase == Route.OPEN or (route.phase == Route.FAILED and not core.live)) and not hud.route.visible:
+		hud.say(route.summary(), 3.0)
+	elif place == HANGAR and route.phase == Route.FAILED:
+		# «Путь проверен» не должно висеть рядом с отказом.
+		hud.say("", 0.0)
+
+
 func _arrive(id: String) -> void:
+	if place == HANGAR:
+		_at_home(id)
+		return
 	# В тёмной комнате после установки вместо обычного перехода загорается свет.
 	if place == DARK and target == id and link.sessions.get(id) == Link.SHARED:
 		return
@@ -243,25 +444,36 @@ func _arrive(id: String) -> void:
 		feeds_of(id).revive()
 		hud.say("Связь восстановлена", 2.0)
 		return
-	for layer: Control in [hud.list, hud.places, hud.screen, hud.install, hud.files]:
+	for layer: Control in [hud.list, hud.places, hud.route, hud.screen, hud.install, hud.files, hud.racks]:
 		layer.open(false)
 	_due = id
 
 
 ## Явное отключение: терминалы этого сервера закрываются вместе с ним.
 func leave(id: String) -> void:
-	link.close(id)
-	_feeds.erase(id)
+	_drop(id)
 	hud.say("Отключено: %s" % hub.find(id).get("name", ""))
 	if target == id:
 		travel()
 
 
-## К серверу или домой. Пустой id ведёт домой, к порталу, через который вошли.
+func _drop(id: String) -> void:
+	if route.target() == id:
+		route.cancel()
+	_feeds.erase(id)
+	link.close(id)
+	if place == HANGAR:
+		room.refresh()
+
+
+## К серверу или домой. Пустой id ведёт в тот дом, откуда вышли, к порталу.
 func travel(id := "") -> void:
-	if id.is_empty() and place != HOME:
-		await go(HOME, "", target if target else "start")
+	if id.is_empty():
+		if not place in [HOME, HANGAR]:
+			await go(_base, "", target if _base == HOME else "gate")
 	elif not hub.find(id).is_empty():
+		if _base == HANGAR:
+			route.adopt(id)
 		await go(DARK if link.sessions.get(id) == Link.BASIC else LOBBY, id, "start")
 
 
@@ -302,8 +514,8 @@ func _remove(id: String) -> void:
 		return
 	if link.target == id:
 		link.cancel()
-	link.close(id)
-	_feeds.erase(id)
+	plan.forget(id)
+	_drop(id)
 	hud.say("Удалено: %s" % title)
 	if target == id:
 		hud.list.open(false)
@@ -327,7 +539,7 @@ func tablet() -> void:
 		# Терминал планшета закрыли вручную: достаётся новый.
 		if feeds.on(Tablet.ID) == Feeds.OFF:
 			feeds.show(Tablet.ID, feeds.start("shell"))
-	_tablet.take(feeds, [] if feeds or place != HOME else room.server_rows())
+	_tablet.take(feeds, [] if feeds else room.server_rows())
 	await get_tree().create_timer(0.34).timeout
 	player.hold = false
 	_moving = false
@@ -408,7 +620,7 @@ func _light_up() -> void:
 func places() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
 	var feeds := feeds_of(target)
-	var home := {"kind": "home", "title": "Домой", "note": "Личная серверная, выбор сервера", "sign": "⌂"}
+	var home := {"kind": "home", "title": "Домой", "note": "Home, выбор сервера", "sign": "⌂"}
 	if place == DARK:
 		return [{"kind": "go", "place": DARK, "spawn": "start", "sign": "1", "title": "Терминал", "note": "Остальные комнаты откроются, когда RootRunner установлен", "here": true},
 			{"kind": "install", "sign": "+", "title": "Установить RootRunner", "note": "Включит свет и откроет мир этого сервера"}, home]
@@ -423,6 +635,7 @@ func places() -> Array[Dictionary]:
 		out[k].order = k
 	out.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return a.floor > b.floor if a.floor != b.floor else a.order < b.order)
 	if link.sessions.get(target) == Link.SHARED:
+		out.append({"kind": "racks", "sign": "A/B", "title": "Службы и контейнеры", "note": "Состояние, нагрузка и события на стойках"})
 		out.append({"kind": "people", "sign": "P", "title": "Кто здесь", "note": "Участники на этом сервере, приглашение и доступ"})
 	if core.live:
 		if feeds.editable:
@@ -463,6 +676,27 @@ func act(spot: Dictionary) -> void:
 			hud.places.show_items("Куда ехать", places())
 		"screen":
 			hud.screen.show_screen(room.feeds, spot.screen)
+		"route":
+			hud.route.show_route()
+		"gate":
+			through()
+		"own":
+			_at_portal(spot)
+		"desk":
+			_at_screen(spot.screen)
+		"wire":
+			_wire(spot.screen, spot.record)
+		"last":
+			hud.screen.show_screen(feeds_of(spot.record), spot.screen, true)
+		"choose":
+			_choose(spot.what, spot.slot)
+		"put":
+			_put(spot)
+		"pass":
+			if not spot.keep:
+				for one: String in _others(spot.record):
+					_drop(one)
+			travel(spot.record)
 		"list":
 			hud.list.open(true)
 		"add":
@@ -473,14 +707,17 @@ func act(spot: Dictionary) -> void:
 			hud.project.show_project(hub.find(target), feeds_of(target).overview.find(spot.get("name", "")))
 		"people":
 			people()
+		"racks":
+			var feeds := feeds_of(target)
+			if link.sessions.get(target) == Link.SHARED:
+				feeds.watch_racks()
+			hud.racks.show_for(feeds, spot.get("code", ""))
 		"wardrobe":
 			hud.wardrobe.show_stand(room.stand)
 		"seat":
 			player.sit(spot.seat)
 		"stand":
 			player.stand()
-		"gesture":
-			player.gesture(spot.gesture)
 
 
 ## Список участников есть только у общего мира.
@@ -491,13 +728,37 @@ func people() -> void:
 		hud.say("Список участников есть в мире сервера, где установлен RootRunner", 3.0)
 
 
-## Список жестов. Сидя и на ходу остаются только подходящие.
+## Колесо действий или эмоций. У нейтрального персонажа вместо лица визор, поэтому эмоций у него нет.
+func wheel(kind: String) -> void:
+	var body: Node3D = player.avatar
+	if kind == "gestures":
+		hud.wheel.show_wheel(kind, "Действия", gestures(), "Выберите")
+		return
+	var list: Array[Dictionary] = []
+	for name: String in body.moods():
+		list.append({"name": name, "title": body.Faces.title(name).replace(" ", "\n"), "here": name == body.mood})
+	if list:
+		hud.wheel.show_wheel(kind, "Эмоции", list, "Спокойное лицо", body)
+	else:
+		hud.say("У этой модели нет мимики" if body.source else "У нейтрального персонажа нет лица. Эмоции есть у своих моделей, их выбирают в гардеробе", 4.0)
+
+
+func _picked(kind: String, name: String) -> void:
+	if kind == "moods":
+		player.avatar.express(name)
+		hud.say(player.avatar.Faces.title(name) if name else "Спокойное лицо")
+	elif name and not player.gesture(name):
+		hud.say("Сначала остановитесь и встаньте")
+
+
+## Действия персонажа. Сидя и в приседе доступны только подходящие.
 func gestures() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
-	var acts: Array = player.avatar.motion.Acts.LIST
-	for k in acts.size():
-		if not player.sitting.busy() or acts[k][0] in player.avatar.motion.Acts.LIGHT:
-			out.append({"kind": "gesture", "gesture": acts[k][0], "sign": str(k + 1), "title": acts[k][1], "note": "Держится, пока стоите на месте" if player.avatar.motion.Acts.TIME[acts[k][0]] == 0.0 else "Клавиша %d в любое время" % (k + 1)})
+	var acts: GDScript = player.avatar.motion.Acts
+	var still: bool = not player.sitting.busy() and not player.low()
+	for item: Array in acts.LIST:
+		out.append({"name": item[0], "title": item[1], "off": "" if still or item[0] in acts.LIGHT else "Сначала встаньте",
+			"note": "Держится, пока\nстоите на месте" if acts.TIME[item[0]] == 0.0 else "Быстро: клавиша %d" % (out.size() + 1)})
 	return out
 
 
@@ -507,6 +768,7 @@ func _process(dt: float) -> void:
 		feeds.tick(dt)
 	_keep_up(dt)
 	link.tick(dt)
+	route.tick(dt)
 	player.avatar.motion.typing = hud.screen.typing()
 	crowd.terminal = _typing_into() != null
 	if _saved and not hub.find(_saved).is_empty():
@@ -555,9 +817,9 @@ func _spot_now() -> Dictionary:
 	var seat: Dictionary = room.seat_near(player.global_position, player.yaw)
 	if spot:
 		if seat:
-			spot.note += " · C  сесть"
+			spot.note += " · %s  сесть" % Keys.name_of("sit")
 		return spot
-	return {"id": seat.id, "kind": "seat", "seat": seat, "title": seat.title, "note": "E или C"} if seat else {}
+	return {"id": seat.id, "kind": "seat", "seat": seat, "title": seat.title, "note": "%s или %s" % [Keys.name_of("interact"), Keys.name_of("sit")]} if seat else {}
 
 
 ## Лёгкий уровень рисует точка в точку, пока видеокарта успевает. Если три секунды подряд меньше 40 кадров, картинка чуть мельчает.
@@ -589,7 +851,7 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif player.active and event.is_action_pressed("interact"):
 		act(_spot_now())
 	elif player.active and event.is_action_pressed("places"):
-		if place == HOME:
+		if place in [HOME, HANGAR]:
 			hud.list.open(true)
 		else:
 			hud.places.show_items("Куда пойти", places())
@@ -611,8 +873,8 @@ func _unhandled_input(event: InputEvent) -> void:
 			player.stand()
 		else:
 			player.sit(room.seat_near(player.global_position, player.yaw, false))
-	elif player.active and event.is_action_pressed("gestures"):
-		hud.places.show_items("Жесты", gestures())
+	elif player.active and (event.is_action_pressed("gestures") or event.is_action_pressed("moods")):
+		wheel("gestures" if event.is_action_pressed("gestures") else "moods")
 		get_viewport().set_input_as_handled()
 	elif player.active and event is InputEventKey and event.pressed and not event.echo and event.physical_keycode >= KEY_1 and event.physical_keycode <= KEY_9:
 		var acts: Array = player.avatar.motion.Acts.LIST

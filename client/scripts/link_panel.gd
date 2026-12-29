@@ -103,6 +103,7 @@ func setup(source: Link, records: RefCounted) -> void:
 	_fix = Base.button(row, "", func() -> void: repair.emit(), false)
 	_close = Base.button(row, "", func() -> void: link.cancel(), false)
 	link.changed.connect(refresh)
+	link.stepped.connect(refresh)
 
 
 func refresh() -> void:
@@ -111,7 +112,7 @@ func refresh() -> void:
 		return
 	var record: Dictionary = hub.find(link.target)
 	_name.text = record.name if record.get("name") else "Без названия"
-	_address.text = "%s\n%s" % [record.get("address", ""), record.get("route", "")]
+	_address.text = "%s\n%s" % [record.get("address", ""), _way(record)]
 	var refused := link.refused()
 	_title.visible = refused
 	_text.visible = refused
@@ -134,6 +135,11 @@ func refresh() -> void:
 	_fix.visible = link.repairable()
 	_fix.text = "U   " + {"version_mismatch": "обновить агент", "access_denied": "у меня есть sudo"}.get(link.reason, "починить агент")
 	_close.text = "Esc   закрыть" if refused else "Esc   отменить"
+
+
+## Каким путём идёт вход: выбранным на главном терминале или собственным маршрутом записи.
+func _way(record: Dictionary) -> String:
+	return "через " + " → ".join(link.hops.map(func(id: String) -> String: return hub.find(id).get("name", "без названия"))) if link.hops else str(record.get("route", ""))
 
 
 ## Отказ из-за ключа сервера: его можно узнать и сверить прямо отсюда.

@@ -176,10 +176,30 @@ impl Tree {
 
     pub(super) async fn check_dir(&self, dir: &RelPath) -> Result<(), Fault> {
         let path = self.path(dir);
-        if self.sftp.canonical(&path).await? == path {
-            Ok(())
-        } else {
-            Err(Fault::Symlink)
+        match self.sftp.canonical(&path).await {
+            Ok(real) if real == path => Ok(()),
+            Ok(_) => Err(Fault::Symlink),
+            Err(Fault::Missing) => {
+                // OpenSSH `realpath` returns NO_SUCH_FILE for dangling symlinks too.
+                let mut cur = RelPath::root();
+                for seg in dir.segments() {
+                    cur = cur.join(seg.clone()).map_err(|_| Fault::BadName)?;
+                    match self.stat(&cur).await? {
+                        Some(Meta {
+                            kind: Kind::Symlink,
+                            ..
+                        }) => return Err(Fault::Symlink),
+                        Some(Meta {
+                            kind: Kind::Directory,
+                            ..
+                        }) => {}
+                        Some(_) => return Err(Fault::NotDirectory),
+                        None => return Err(Fault::Missing),
+                    }
+                }
+                Err(Fault::Missing)
+            }
+            Err(fault) => Err(fault),
         }
     }
 
@@ -196,18 +216,19 @@ impl Tree {
     }
 
     pub(super) async fn open(&self, path: &RelPath, how: Open) -> Result<File, Fault> {
-        let flags = match how {
-            Open::Read => OpenFlags::READ,
-            Open::Existing => OpenFlags::READ | OpenFlags::WRITE,
-            Open::New => {
-                OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE
-            }
+        let (flags, attrs) = match how {
+            Open::Read => (OpenFlags::READ, FileAttributes::empty()),
+            Open::Existing => (OpenFlags::READ | OpenFlags::WRITE, FileAttributes::empty()),
+            Open::New => (
+                OpenFlags::READ | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                FileAttributes {
+                    permissions: Some(0o600),
+                    ..FileAttributes::empty()
+                },
+            ),
         };
         let session = self.session();
-        let result = session
-            .raw
-            .open(self.path(path), flags, FileAttributes::empty())
-            .await;
+        let result = session.raw.open(self.path(path), flags, attrs).await;
         match session.check(result).await {
             Ok(opened) => Ok(File(Arc::new(Handle {
                 sftp: self.sftp.clone(),
@@ -380,15 +401,19 @@ impl File {
     }
 
     pub(super) async fn set_mode(&self, mode: u32, owner: Option<(u32, u32)>) -> Result<(), Fault> {
-        if let Some((uid, gid)) = owner {
-            // Only root may give files away. The content matters more.
-            let _ = self
-                .set(FileAttributes {
-                    uid: Some(uid),
-                    gid: Some(gid),
-                    ..FileAttributes::empty()
-                })
-                .await;
+        if let Some((uid, gid)) = owner
+            && self.meta().await?.owner != owner
+        {
+            self.set(FileAttributes {
+                uid: Some(uid),
+                gid: Some(gid),
+                ..FileAttributes::empty()
+            })
+            .await?;
+            // Do not enable group access until the server confirms the intended group.
+            if self.meta().await?.owner != owner {
+                return Err(Fault::Denied);
+            }
         }
         self.set(FileAttributes {
             permissions: Some(mode & 0o777),

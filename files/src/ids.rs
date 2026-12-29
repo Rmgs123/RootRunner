@@ -184,7 +184,7 @@ impl fmt::Debug for ProjectRoot {
 }
 
 /// Entry kind reported by the SFTP/server listing adapter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntryKind {
     Directory,
     RegularFile,
@@ -194,6 +194,20 @@ pub enum EntryKind {
     },
     /// Sockets, FIFOs, device nodes, or unrecognized server entry types.
     Unknown,
+}
+
+impl fmt::Debug for EntryKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Directory => f.write_str("Directory"),
+            Self::RegularFile => f.write_str("RegularFile"),
+            Self::Symlink { target_display } => f
+                .debug_struct("Symlink")
+                .field("has_target", &target_display.is_some())
+                .finish(),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
 }
 
 impl EntryKind {
@@ -361,7 +375,15 @@ pub(crate) fn sanitize_label(input: &str, max_chars: usize) -> String {
         if ch.is_control()
             || matches!(
                 ch,
-                '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
             )
         {
             out.push(' ');

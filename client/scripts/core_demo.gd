@@ -23,6 +23,8 @@ var password := ""
 var shown_key := HOST_KEY
 var root := true
 var trouble := []
+## На чём остановить вход: [сколько узлов ответит, причина]. Пусто — вход идёт до конца.
+var halt := []
 
 var _tries := {}
 ## Записи, на которых пакет уже стоит.
@@ -35,7 +37,14 @@ var _later: Array[Array] = []
 
 
 func open(_dir: String) -> String:
-	var data: Variant = JSON.parse_string(FileAccess.get_file_as_string(SERVERS))
+	adopt(SERVERS)
+	return ""
+
+
+## Другой набор вымышленных серверов вместо прежнего.
+func adopt(path: String) -> void:
+	_saved.clear()
+	var data: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
 	if data is Dictionary:
 		for item: Dictionary in data.profiles:
 			var place := (item.address as String).get_slice("@", 1)
@@ -43,7 +52,6 @@ func open(_dir: String) -> String:
 			_saved.append({"id": item.id, "name": item.name, "host": place.get_slice(":", 0), "port": int(place.get_slice(":", 1)), "user": (item.address as String).get_slice("@", 0), "auth": "key",
 				"key_file": "C:/keys/demo", "fingerprint": HOST_KEY, "checked_at": 0, "address": item.address, "route": item.route,
 				"via": [{"host": jump, "port": 22, "user": "demo", "auth": "key", "key_file": "C:/keys/demo", "fingerprint": HOST_KEY}] if jump else []})
-	return ""
 
 
 func release() -> String:
@@ -120,7 +128,25 @@ func _find(id: String) -> Dictionary:
 	return {}
 
 
-func ask_host_key(id: String, secrets: Dictionary) -> void:
+## Путь из записей, как в библиотеке: первый сервер идёт своим маршрутом, дальше только выбранные.
+func plan_route(id: String, hops := PackedStringArray()) -> Dictionary:
+	var out := []
+	for k in hops.size() + 1:
+		var record := _find(hops[k] if k < hops.size() else id)
+		if record.is_empty():
+			return {"error": "profile", "nodes": []}
+		if k == 0:
+			for node: Dictionary in record.via:
+				out.append({"record": "", "host": node.host, "address": "%s@%s:%d" % [node.user, node.host, node.port]})
+		out.append({"record": record.id, "host": record.host, "address": record.address})
+	for k in out.size():
+		out[k].hop = k + 1 if k < out.size() - 1 else 0
+		if out.slice(0, k).any(func(node: Dictionary) -> bool: return node.address == out[k].address):
+			return {"error": "route_loop", "nodes": []}
+	return {"error": "route_long", "nodes": []} if out.size() > 5 else {"error": "", "nodes": out}
+
+
+func ask_host_key(id: String, secrets: Dictionary, _hops := PackedStringArray()) -> void:
 	var record := _find(id)
 	if gate and secrets.get(1, "") != gate:
 		_say({"kind": "host_key", "id": id, "hop": 1, "node": "gate@jump.example.invalid:22", "algorithm": "", "fingerprint": "", "saved": "",
@@ -140,7 +166,7 @@ func trust_host_key(id: String, _hop: int, fingerprint: String) -> bool:
 	return true
 
 
-func connect_to(id: String, serial: int, secrets: Dictionary) -> void:
+func connect_to(id: String, serial: int, secrets: Dictionary, hops := PackedStringArray()) -> void:
 	cancel(id)
 	var record := _find(id)
 	var say := func(event: String, after: float, more := {}) -> void:
@@ -156,6 +182,18 @@ func connect_to(id: String, serial: int, secrets: Dictionary) -> void:
 		else:
 			say.call("secret_required", 0.3, {"hop": 0, "node": record.address, "what": "password"})
 		return
+	var way := plan_route(id, hops)
+	if way.error:
+		say.call(way.error, 0.0)
+		return
+	var total: int = way.nodes.size()
+	for k in (halt[0] if halt else total):
+		_say({"kind": "node", "id": id, "serial": serial, "passed": k + 1, "total": total}, 1.05 * (k + 1) / total)
+	if halt:
+		# Не пустил дальше тот, кто ответил последним. В остальных случаях причина в следующем узле.
+		var at: int = halt[0] + int(halt[1] != "forward_denied")
+		say.call(halt[1], 1.1, {"hop": at if at < total else 0})
+		return
 	var plan: Array = OUTCOMES.get(id, ["basic" if id.begins_with("demo-") else "shared"])
 	var goal: String = "shared" if _ready_on.has(id) else plan[mini(_tries.get(id, 0), plan.size() - 1)]
 	_tries[id] = _tries.get(id, 0) + 1
@@ -170,7 +208,7 @@ func connect_to(id: String, serial: int, secrets: Dictionary) -> void:
 
 ## Отменяет только вход этой записи, остальные события идут дальше.
 func cancel(id: String) -> void:
-	_later = _later.filter(func(item: Array) -> bool: return item[1].id != id if item[1].kind in ["link", "host_key"] else true)
+	_later = _later.filter(func(item: Array) -> bool: return item[1].id != id if item[1].kind in ["link", "node", "host_key"] else true)
 
 
 func disconnect_from(_id: String) -> void:
@@ -226,7 +264,7 @@ var said := {}
 var crowd_state := "fresh"
 var neighbours: Array[Dictionary] = [
 	{"id": 7, "account": "anna", "you": false, "quiet": false, "name": "Анна", "tint": 1, "place": "lobby", "terminal": false,
-		"stance": {"at": Vector3(-0.9, 0, 4.6), "yaw": 2.7, "look": Vector2(2.7, 0), "low": false, "typing": false, "seat": -1, "sat": false, "act": "", "acts": 0}},
+		"stance": {"at": Vector3(-0.9, 0, 4.6), "yaw": 2.7, "look": Vector2(2.7, 0), "low": false, "typing": false, "seat": -1, "sat": false, "act": "", "acts": 0, "model": "", "mood": ""}},
 	{"id": 9, "account": "deploy", "you": false, "quiet": false, "name": "Олег", "tint": 4, "place": "server", "terminal": true, "stance": {}}]
 var staff: Array[Dictionary] = [{"uid": 1000, "name": "demo", "role": "editor", "you": true}, {"uid": 1001, "name": "anna", "role": "editor", "you": false},
 	{"uid": 1002, "name": "deploy", "role": "viewer", "you": false}, {"uid": 1003, "name": "maria", "role": "", "you": false}]

@@ -78,13 +78,13 @@ func sink() -> void:
 
 
 ## Посадка передаётся позе. Кресло под столом сдвинуто, поэтому место берётся каждый кадр.
-func pose(motion: RefCounted, floor_y: float) -> void:
+func pose(motion: RefCounted, ground: float) -> void:
 	if not busy() or down <= 0.0:
 		motion.seat = {}
 		motion.seated = 0.0
 		return
 	motion.seated = down
-	motion.seat = {"height": seat.at.y - floor_y - (0.035 if seat.soft else 0.0), "back": seat.back, "soft": seat.soft, "half": seat.half, "wide": seat.get("wide", false),
+	motion.seat = {"height": seat.at.y - ground - (0.035 if seat.soft else 0.0), "back": seat.back, "soft": seat.soft, "half": seat.half, "wide": seat.get("wide", false),
 		"frame": frame() * Transform3D(Basis(Vector3.UP, PI), Vector3.ZERO)}
 	if seat.has("keys"):
 		motion.seat.keys = seat.keys
@@ -129,13 +129,18 @@ func yaw() -> float:
 	return seat.yaw + float(seat.get("turn", 0.0)) * ease_in_out(settle)
 
 
+## Высота пола под сиденьем: на втором уровне она не нулевая.
+func floor_y() -> float:
+	return seat.get("floor", 0.0)
+
+
 ## Место таза: глубоко, но колени за краем сиденья. У длинноногих это ближе к спинке.
 func _root() -> Vector3:
 	var half: Vector2 = seat.half
 	var deep := minf(half.y - 0.13 if seat.back else 0.04, _reach - half.y - _calf)
 	var at := frame()
 	var point := at * Vector3(0, 0, deep)
-	return Vector3(point.x, 0.0, point.z)
+	return Vector3(point.x, floor_y(), point.z)
 
 
 func _stand() -> Vector3:
@@ -293,7 +298,7 @@ func _roll_chair(dt: float) -> void:
 	var chair: Node3D = seat.get("chair")
 	if chair == null:
 		return
-	var here: Transform3D = (chair.get_parent() as Node3D).global_transform.affine_inverse() * frame().translated(Vector3(0, -seat.at.y, 0))
+	var here: Transform3D = (chair.get_parent() as Node3D).global_transform.affine_inverse() * frame().translated(Vector3(0, floor_y() - seat.at.y, 0))
 	if stage == GO or stage == TURN:
 		chair.transform = chair.transform.interpolate_with(here, 1.0 - exp(-dt * (10.0 if stage == TURN else 5.0)))
 	elif stage == AWAY:

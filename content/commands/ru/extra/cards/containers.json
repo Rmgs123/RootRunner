@@ -15,7 +15,7 @@
     "command": "docker system df",
     "explanation": "Выводит сводку дискового пространства, занятого объектами Docker: образами (Images), контейнерами (Containers), локальными томами (Local Volumes) и кешем сборок (Build Cache), включая долю, которую можно освободить (RECLAIMABLE).",
     "expect": "Таблица из четырёх строк со столбцами TYPE, TOTAL, ACTIVE, SIZE и RECLAIMABLE.",
-    "requires": "Установленный Docker Engine и доступ к сокету Docker (группа docker или rootless Docker).",
+    "requires": "Установленный Docker Engine и действующий доступ к сокету Docker (группа docker или rootless Docker). Не выдавайте доступ к группе docker и не меняйте права на сокет ради быстрой диагностики (доступ к сокету равен правам root): при отказе сначала проверьте статус демона через systemctl is-active docker.service.",
     "keywords": ["место docker", "сколько занимает docker", "диск docker", "размер кеша и томов", "docker system df"],
     "source": "https://docs.docker.com/reference/cli/docker/system/df/"
   },
@@ -25,7 +25,7 @@
     "command": "docker container ls --filter status=paused",
     "explanation": "Отбирает среди контейнеров только замороженные в состоянии паузы (--filter status=paused), процессы которых временно приостановлены через cgroups.",
     "expect": "Таблица контейнеров со статусом вида Up 3 days (Paused) или только строка заголовков, если приостановленных контейнеров нет.",
-    "requires": "Установленный Docker Engine и доступ к сокету Docker (группа docker или rootless Docker).",
+    "requires": "Установленный Docker Engine и действующий доступ к сокету Docker (группа docker или rootless Docker). Не выдавайте доступ к группе docker и не меняйте права на сокет ради быстрой диагностики (доступ к сокету равен правам root): при отказе сначала проверьте статус демона через systemctl is-active docker.service.",
     "keywords": ["контейнеры на паузе", "приостановленные контейнеры", "замороженные контейнеры", "status=paused", "docker paused"],
     "source": "https://docs.docker.com/reference/cli/docker/container/ls/"
   }

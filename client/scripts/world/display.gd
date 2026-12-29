@@ -70,13 +70,30 @@ func setup(name_id: String, area: Vector2, across: int, columns: int, rim := 0.0
 
 
 func bind(feeds: Feeds) -> void:
+	if feeds == _feeds and not _page.note:
+		return
+	_leave()
 	_feeds = feeds
 	_page.feeds = feeds
-	feeds.changed.connect(func(feed: String) -> void:
-		if feed == _page.feed:
-			_dirty = true)
+	_page.note = {}
+	feeds.changed.connect(_on_feed)
 	feeds.arranged.connect(refresh)
 	refresh()
+
+
+## Экран дома переходит от одного сервера к другому, прежний он больше не слушает.
+func _leave() -> void:
+	if _feeds:
+		_feeds.changed.disconnect(_on_feed)
+		_feeds.arranged.disconnect(refresh)
+	_feeds = null
+	_page.feeds = null
+	_page.feed = ""
+
+
+func _on_feed(feed: String) -> void:
+	if feed == _page.feed:
+		_dirty = true
 
 
 ## Сведения или раскладка изменились.
@@ -91,6 +108,7 @@ func feed() -> String:
 
 ## Надпись без источника: экран дома показывает список серверов.
 func write(title: String, rows: Array) -> void:
+	_leave()
 	_page.note = {"title": title, "rows": rows}
 	_dirty = true
 

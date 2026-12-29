@@ -20,6 +20,7 @@ const STOPWORDS: &[&str] = &[
     "во",
     "вообще",
     "вот",
+    "все",
     "всей",
     "всем",
     "всю",
@@ -31,6 +32,10 @@ const STOPWORDS: &[&str] = &[
     "деле",
     "для",
     "до",
+    "его",
+    "ее",
+    "ей",
+    "ему",
     "если",
     "еще",
     "же",
@@ -39,7 +44,10 @@ const STOPWORDS: &[&str] = &[
     "и",
     "из",
     "или",
+    "им",
     "именно",
+    "ими",
+    "их",
     "к",
     "как",
     "какая",
@@ -71,6 +79,14 @@ const STOPWORDS: &[&str] = &[
     "мы",
     "на",
     "над",
+    "надо",
+    "него",
+    "нее",
+    "ней",
+    "нем",
+    "ним",
+    "ними",
+    "них",
     "но",
     "нужно",
     "нужного",
@@ -80,6 +96,10 @@ const STOPWORDS: &[&str] = &[
     "нужный",
     "о",
     "об",
+    "он",
+    "она",
+    "они",
+    "оно",
     "от",
     "очень",
     "по",
@@ -117,6 +137,7 @@ const STOPWORDS: &[&str] = &[
     "увидеть",
     "уже",
     "узнать",
+    "хочу",
     "через",
     "что",
     "чтобы",
@@ -319,9 +340,16 @@ fn split_alpha_prefix(tok: &str) -> Option<String> {
 /// Лёгкий суффиксный стеммер русских окончаний (оставляет корень длиной не менее 3 символов).
 /// Сначала при необходимости снимает возвратный постфикс `-ся`/`-сь`, затем одно окончание.
 pub(crate) fn stem_ru(token: &str) -> String {
+    // Орфографическое двоечтение заимствования «кэш» / «кеш» (3 символа, ниже порога fuzzy).
+    let canonical = if let Some(rest) = token.strip_prefix("кэш") {
+        format!("кеш{rest}")
+    } else {
+        token.to_string()
+    };
+    let token = canonical.as_str();
     let char_len = token.chars().count();
     if char_len < 4 || !has_cyrillic(token) {
-        return token.to_string();
+        return canonical;
     }
     let base = if let Some(stripped) = token
         .strip_suffix("ся")
@@ -332,14 +360,33 @@ pub(crate) fn stem_ru(token: &str) -> String {
     } else {
         token
     };
+    for &suffix in &["ает", "яет", "ают", "яют"] {
+        if let Some(prefix) = base.strip_suffix(suffix)
+            && prefix.chars().count() >= 4
+        {
+            return normalize_participle_stem(prefix);
+        }
+    }
     for &suffix in RU_SUFFIXES {
         if let Some(prefix) = base.strip_suffix(suffix)
             && prefix.chars().count() >= 3
         {
-            return prefix.to_string();
+            return normalize_participle_stem(prefix);
         }
     }
-    base.to_string()
+    normalize_participle_stem(base)
+}
+
+/// Убирает удвоение «нн» в основе полных страдательных причастий
+/// («запущенные» -> «запущен», «остановленные» -> «остановлен», «отключенные» -> «отключен»),
+/// чтобы они совпадали с краткими формами («запущено», «остановлен», «отключена»).
+fn normalize_participle_stem(stem: &str) -> String {
+    if let Some(single_n) = stem.strip_suffix("нн")
+        && single_n.chars().count() >= 4
+    {
+        return format!("{single_n}н");
+    }
+    stem.to_string()
 }
 
 /// Ограниченное расстояние Дамерау–Левенштейна по срезам символов без аллокаций в куче.
@@ -463,9 +510,15 @@ pub(crate) fn extract_command_parts(
         if part.starts_with("./")
             || matches!(
                 part,
-                "1234" | "20" | "50" | "100" | "'timeout'" | "demo-web" | "demo.service"
+                "1234" | "20" | "50" | "100" | "'timeout'" | "demo-web"
             )
         {
+            continue;
+        }
+        if part == "demo.service" {
+            // Сохраняем суффикс `service` (не вымышленное имя `demo`), чтобы запросы
+            // с именем юнита вида `billing.service` связывались с карточками служб.
+            other_tokens.insert("service".to_string());
             continue;
         }
         if part.starts_with("--")
@@ -474,9 +527,7 @@ pub(crate) fn extract_command_parts(
             || part.starts_with("/etc/")
         {
             for tok in tokenize(part) {
-                if tok.len() >= 2
-                    && !matches!(tok.as_str(), "no" | "pager" | "demo" | "service" | "etc")
-                {
+                if tok.len() >= 2 && !matches!(tok.as_str(), "no" | "pager" | "demo" | "etc") {
                     other_tokens.insert(tok);
                 }
             }
@@ -668,5 +719,10 @@ mod tests {
     fn stem_ru_handles_reflexive_verbs() {
         assert_eq!(stem_ru("перезагружался"), stem_ru("перезагружали"));
         assert_eq!(stem_ru("остановился"), stem_ru("остановились"));
+        assert_eq!(stem_ru("запускается"), stem_ru("запуск"));
+        assert_eq!(stem_ru("перезапускается"), stem_ru("перезапуск"));
+        assert_eq!(stem_ru("запущенные"), stem_ru("запущено"));
+        assert_eq!(stem_ru("остановленные"), stem_ru("остановлен"));
+        assert_eq!(stem_ru("отключенные"), stem_ru("отключена"));
     }
 }

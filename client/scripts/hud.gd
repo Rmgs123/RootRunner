@@ -1,12 +1,11 @@
 extends CanvasLayer
 ## Подсказки управления и состояние. Не перехватывает ввод и не мешает обзору.
 
-const HINTS := [["W A S D", "идти"], ["Shift", "бег"], ["Мышь или стрелки", "смотреть"], ["V", "первое или третье лицо"],
-	["Колесо", "отдалить камеру"], ["Tab", "список серверов"], ["E", "действие рядом, экран вблизи"], ["C", "сесть или встать"], ["Ctrl", "присесть: нажать или держать"], ["G или 1–9", "жесты"], ["M", "куда пойти"], ["H", "домой"], ["T", "планшет с терминалом"], ["Esc", "вернуть курсор"],
-	["P", "кто на сервере"], ["F2", "графика"], ["F1", "скрыть подсказки"]]
-
 const ServerList := preload("res://scripts/server_list.gd")
 const Choice := preload("res://scripts/choice.gd")
+const Wheel := preload("res://scripts/wheel.gd")
+const Keys := preload("res://scripts/keys.gd")
+const RoutePanel := preload("res://scripts/route_panel.gd")
 const ScreenView := preload("res://scripts/screen_view.gd")
 const LinkPanel := preload("res://scripts/link_panel.gd")
 const Wardrobe := preload("res://scripts/wardrobe.gd")
@@ -20,6 +19,7 @@ const Handbook := preload("res://scripts/handbook.gd")
 const FileDesk := preload("res://scripts/file_desk.gd")
 const ProjectForm := preload("res://scripts/project_form.gd")
 const PeoplePanel := preload("res://scripts/people_panel.gd")
+const RackPanel := preload("res://scripts/rack_panel.gd")
 const Farewell := preload("res://scripts/farewell.gd")
 const NIGHT := Color(0.008, 0.010, 0.014)
 const DAWN := Color(0.80, 0.82, 0.84)
@@ -31,6 +31,10 @@ var core: RefCounted
 var list := ServerList.new()
 ## Выбор этажа и комнаты.
 var places := Choice.new()
+## Цель и путь на главном терминале Home.
+var route := RoutePanel.new()
+## Действия и эмоции персонажа.
+var wheel := Wheel.new()
 ## Экран комнаты вблизи.
 var screen := ScreenView.new()
 ## Выбор персонажа и скина.
@@ -51,6 +55,7 @@ var files := FileDesk.new()
 var project := ProjectForm.new()
 ## Кто на сервере и кому открыт его мир.
 var people := PeoplePanel.new()
+var racks := RackPanel.new()
 ## Вопрос при закрытии окна, пока идёт копирование.
 var farewell := Farewell.new()
 
@@ -64,13 +69,14 @@ var _prompt: PanelContainer
 var _prompt_title: Label
 var _prompt_note: Label
 var _prompt_key: Control
+var _prompt_letter: Label
 var _player: Node
 var _shade: ColorRect
 ## Всё, что открывается поверх мира и забирает управление.
 var _layers: Array[Control] = []
 
 
-func bind(player: Node, hub: RefCounted, link: RefCounted) -> void:
+func bind(player: Node, hub: RefCounted, link: RefCounted, path: RefCounted) -> void:
 	_player = player
 	# Затемнение перехода лежит под подписями: адрес цели виден всё время.
 	_shade = ColorRect.new()
@@ -81,7 +87,7 @@ func bind(player: Node, hub: RefCounted, link: RefCounted) -> void:
 	add_child(_shade)
 	_tag()
 	_build_prompt()
-	_hints = _build_hints(link.live())
+	_hints = _build_hints()
 	add_child(_hints)
 	_toast = _text("", 22, Color(0.93, 0.95, 0.98))
 	_toast.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM, Control.PRESET_MODE_MINSIZE, 48)
@@ -103,6 +109,8 @@ func bind(player: Node, hub: RefCounted, link: RefCounted) -> void:
 	list.demo = not core.live
 	list.setup(hub, player, link)
 	places.setup(player)
+	route.setup(player, hub, path)
+	wheel.setup(player)
 	screen.setup(player)
 	wardrobe.setup(player)
 	form.setup(player, core)
@@ -112,19 +120,21 @@ func bind(player: Node, hub: RefCounted, link: RefCounted) -> void:
 	files.setup(player, hub, link, core)
 	project.setup(player, core)
 	people.setup(player, core)
+	racks.setup(player)
+	racks.help_requested.connect(func(query: String) -> void: handbook.show_book(false, "rack", query))
 	farewell.setup(player, core)
 	key.setup(player, core)
 	secret.setup(player)
 	login.setup(core, link, hub, key, secret)
 	login.said.connect(func(text: String) -> void: say(text, 3.0))
 	panel.verify.connect(login.check_key)
-	wardrobe.visibility_changed.connect(func() -> void: _hints.modulate.a = 0.0 if wardrobe.visible else 1.0)
 	wardrobe.worn.connect(func(title: String) -> void: say(title))
 	inventory.hints.connect(func(on: bool) -> void: _hints.visible = on)
+	inventory.rebound.connect(_rename_keys)
 	handbook.beside = func() -> bool: return screen.visible
 	handbook.keys_taken.connect(func(_on: bool) -> void: _share())
 	# Порядок важен: кто добавлен позже, тот первым получает клавиши.
-	_layers = [list, places, screen, wardrobe, form, install, inventory, handbook, files, project, people, key, secret, farewell]
+	_layers = [list, places, route, wheel, screen, wardrobe, form, install, inventory, handbook, files, project, people, racks, key, secret, farewell]
 	for layer in _layers:
 		add_child(layer)
 		layer.visibility_changed.connect(_share)
@@ -143,9 +153,11 @@ func _share() -> void:
 	_pause.visible = not _player.active and not busy()
 	# Вопрос о ключе или пароле важнее открытого раньше.
 	if key.visible or secret.visible:
-		for layer: Control in [list, places, inventory]:
+		for layer: Control in [list, places, route, wheel, inventory]:
 			layer.open(false)
-	panel.modulate.a = 0.0 if key.visible or secret.visible else 1.0
+	_hints.modulate.a = 0.0 if wardrobe.visible or racks.visible else 1.0
+	_prompt.modulate.a = 0.0 if wheel.visible or racks.visible else 1.0
+	panel.modulate.a = 0.0 if key.visible or secret.visible or racks.visible else 1.0
 	if handbook.visible and handbook.docked and not screen.visible:
 		handbook.open(false)
 	var beside: bool = handbook.visible and handbook.docked
@@ -270,9 +282,9 @@ func _build_prompt() -> void:
 	cap.add_theme_stylebox_override("panel", plate)
 	cap.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	cap.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	var key := _text("E", 22, Color(0.05, 0.06, 0.08))
-	key.remove_theme_color_override("font_shadow_color")
-	cap.add_child(key)
+	_prompt_letter = _text(Keys.name_of("interact"), 22, Color(0.05, 0.06, 0.08))
+	_prompt_letter.remove_theme_color_override("font_shadow_color")
+	cap.add_child(_prompt_letter)
 	row.add_child(cap)
 	_prompt_key = cap
 	var column := VBoxContainer.new()
@@ -290,7 +302,32 @@ func _build_prompt() -> void:
 	add_child(_prompt)
 
 
-func _build_hints(live: bool) -> PanelContainer:
+## Клавиши сменили в настройках: подсказки называют новые.
+func _rename_keys() -> void:
+	_prompt_letter.text = Keys.name_of("interact")
+	var shown := _hints.visible
+	var place := _hints.get_index()
+	remove_child(_hints)
+	_hints.queue_free()
+	_hints = _build_hints()
+	_hints.visible = shown
+	add_child(_hints)
+	move_child(_hints, place)
+
+
+func _hint_rows() -> Array:
+	var key := Keys.name_of
+	var walk := " ".join(["move_forward", "move_left", "move_back", "move_right"].map(key))
+	var out := [[walk, "идти"], [key.call("move_fast"), "бег"], ["Мышь или стрелки", "смотреть"], [key.call("toggle_view"), "первое или третье лицо"],
+		["Колесо", "отдалить камеру"], [key.call("server_list"), "список серверов"], [key.call("interact"), "действие рядом, экран вблизи"], [key.call("sit"), "сесть или встать"],
+		[key.call("crouch"), "присесть: нажать или держать"], [key.call("gestures") + " или 1–9", "действия: помахать, поклониться"], [key.call("moods"), "эмоции"],
+		[key.call("places"), "куда пойти"], [key.call("go_home"), "домой"], [key.call("tablet"), "планшет с терминалом"]]
+	if core.live:
+		out.append([key.call("files"), "файлы и флешка"])
+	return out + [["Esc", "вернуть курсор"], [key.call("people"), "кто на сервере"], [key.call("cycle_graphics"), "графика"], [key.call("toggle_hints"), "скрыть подсказки"]]
+
+
+func _build_hints() -> PanelContainer:
 	var panel := PanelContainer.new()
 	panel.add_theme_stylebox_override("panel", _panel(0.62))
 	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -299,17 +336,14 @@ func _build_hints(live: bool) -> PanelContainer:
 	grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	grid.add_theme_constant_override("h_separation", 18)
 	grid.add_theme_constant_override("v_separation", 3)
-	for item: Array in HINTS:
+	for item: Array in _hint_rows():
 		grid.add_child(_text(item[0], 15, Color(0.95, 0.97, 1.0)))
 		grid.add_child(_text(item[1], 15, Color(0.70, 0.75, 0.81)))
-		if item[0] == "T" and live:
-			grid.add_child(_text("F", 15, Color(0.95, 0.97, 1.0)))
-			grid.add_child(_text("файлы и флешка", 15, Color(0.70, 0.75, 0.81)))
 	var column := VBoxContainer.new()
 	column.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	column.add_theme_constant_override("separation", 8)
 	column.add_child(grid)
-	ServerList.button(column, "I   инвентарь и настройки", func() -> void: inventory.open(true), false)
+	ServerList.button(column, Keys.name_of("inventory") + "   инвентарь и настройки", func() -> void: inventory.open(true), false)
 	panel.add_child(column)
 	panel.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT, Control.PRESET_MODE_MINSIZE, 28)
 	panel.grow_vertical = Control.GROW_DIRECTION_BEGIN

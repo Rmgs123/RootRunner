@@ -93,7 +93,7 @@ func _input(event: InputEvent) -> void:
 		_mark()
 	elif event.is_action_pressed("ui_accept"):
 		_pick()
-	elif event.is_action_pressed("ui_cancel") or event.is_action_pressed("places") or event.is_action_pressed("gestures"):
+	elif event.is_action_pressed("ui_cancel") or event.is_action_pressed("places"):
 		open(false)
 	elif event.is_action("cycle_graphics"):
 		return

@@ -3,6 +3,7 @@ extends Control
 ## Берёт готовые сведения из feeds, сама ничего не запрашивает и не запускает.
 
 const Feeds := preload("res://scripts/feeds.gd")
+const Keys := preload("res://scripts/keys.gd")
 const Terminal := preload("res://scripts/terminal.gd")
 const LiveTerminal := preload("res://scripts/live_terminal.gd")
 const Overview := preload("res://scripts/overview.gd")
@@ -260,7 +261,7 @@ func _files(item: Dictionary) -> void:
 		draw_rect(Rect2(middle - Vector2(fold.x * 0.5, fold.y + u * 1.6), Vector2(fold.x * 0.45, u * 0.7)), AMBER.darkened(0.15))
 		draw_rect(Rect2(middle - Vector2(fold.x * 0.5, fold.y + u * 1.1), fold), AMBER.darkened(0.15))
 		_say(item.path, middle + Vector2(0, u * 0.4), u * 1.4, INK, size.x - u * 2.4, HORIZONTAL_ALIGNMENT_CENTER)
-		_say("Enter — открыть файлы" if close else "E — подойти к экрану", middle + Vector2(0, u * 2.8), u, SOFT, size.x - u * 2.4, HORIZONTAL_ALIGNMENT_CENTER)
+		_say("Enter — открыть файлы" if close else Keys.name_of("interact") + " — подойти к экрану", middle + Vector2(0, u * 2.8), u, SOFT, size.x - u * 2.4, HORIZONTAL_ALIGNMENT_CENTER)
 		return
 	_header("Папки " + item.name, u)
 	var tree := Terminal.tree(feeds.record, feeds.overview.projects)

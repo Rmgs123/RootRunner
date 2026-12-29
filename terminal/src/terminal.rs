@@ -8,8 +8,8 @@ use crate::input::{Key, Modifiers, PastePlan, encode_key_with_mode, prepare_past
 use crate::selection::extract_selection;
 use crate::snapshot::{RowPatch, ScreenPatch, ScreenUpdate, Snapshot};
 use crate::types::{
-    BoundaryCounters, Cell, CellPos, Cursor, Limits, Modes, Row, ScrollState, SessionState, Size,
-    TerminalError,
+    BoundaryCounters, Cell, CellPos, Cursor, HARD_MAX_ROWS, Limits, Modes, Row, ScrollState,
+    SessionState, Size, TerminalError,
 };
 
 /// Внутренние пассивные коллбэки для `vt100::Parser`:
@@ -22,6 +22,7 @@ struct SessionCallbacks {
     title_dirty: bool,
     boundaries: BoundaryCounters,
     pending_responses: Vec<u8>,
+    scroll_events: u64,
 }
 
 impl SessionCallbacks {
@@ -33,6 +34,7 @@ impl SessionCallbacks {
             title_dirty: false,
             boundaries: BoundaryCounters::default(),
             pending_responses: Vec::new(),
+            scroll_events: 0,
         }
     }
 
@@ -48,7 +50,15 @@ impl SessionCallbacks {
         let decoded = String::from_utf8_lossy(raw);
         let mut sanitized = String::with_capacity(decoded.len().min(self.max_title_bytes));
         for ch in decoded.chars() {
-            if ch.is_control() {
+            if ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061C}'
+                        | '\u{200E}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+            {
                 continue;
             }
             if sanitized.len() + ch.len_utf8() > self.max_title_bytes {
@@ -114,10 +124,17 @@ impl vt100::Callbacks for SessionCallbacks {
         }
         let first_param = params.first().and_then(|sub| sub.first()).copied();
         match (c, first_param) {
-            // DSR: CSI 6 n -> отчёт позиции курсора ESC [ row ; col R (1-индексация)
+            // DSR: CSI 6 n -> отчёт позиции курсора ESC [ row ; col R (1-индексация, в пределах 1..=size)
             ('n', Some(6)) => {
+                let (rows, cols) = screen.size();
                 let (row, col) = screen.cursor_position();
-                let reply = format!("\x1b[{};{}R", usize::from(row) + 1, usize::from(col) + 1);
+                let row_clamped = row.min(rows.get().saturating_sub(1));
+                let col_clamped = col.min(cols.get().saturating_sub(1));
+                let reply = format!(
+                    "\x1b[{};{}R",
+                    usize::from(row_clamped) + 1,
+                    usize::from(col_clamped) + 1
+                );
                 self.push_response(reply.as_bytes());
             }
             // DSR: CSI 5 n -> статус устройства OK (ESC [ 0 n)
@@ -138,6 +155,10 @@ impl vt100::Callbacks for SessionCallbacks {
             self.boundaries.ignored_hyperlink_count =
                 self.boundaries.ignored_hyperlink_count.saturating_add(1);
         }
+    }
+
+    fn on_scroll(&mut self, _contents: vt100::capture::RowContents<'_>, _alternate_screen: bool) {
+        self.scroll_events = self.scroll_events.saturating_add(1);
     }
 }
 
@@ -176,9 +197,14 @@ impl Utf8Framer {
                     emit(&completed[..len]);
                 }
                 Err(err) if err.error_len().is_some() => {
-                    // Невалидная последовательность (например overlong или > U+10FFFF).
+                    // Ранее `carry` был валидным незавершённым префиксом UTF-8;
+                    // байт `next` сделал последовательность невалидной (например [0xE0, 0x80]
+                    // или [0xED, 0xA0]). Возвращаем `next` в поток, чтобы его обработка
+                    // (U+FFFD или C1) точно совпала с цельной подачей.
+                    pos -= 1;
                     self.carry_len = 0;
                     emit(REPLACEMENT_UTF8);
+                    break;
                 }
                 Err(_) => {
                     // Валидный незавершённый префикс — ждём следующий байт.
@@ -204,8 +230,11 @@ impl Utf8Framer {
         }
     }
 
-    fn clear(&mut self) {
-        self.carry_len = 0;
+    fn finish(&mut self, mut emit: impl FnMut(&[u8])) {
+        if self.carry_len > 0 {
+            self.carry_len = 0;
+            emit("\u{FFFD}".as_bytes());
+        }
     }
 }
 
@@ -230,10 +259,533 @@ fn incomplete_utf8_tail_start(bytes: &[u8]) -> usize {
     len
 }
 
+/// Лёгкий консервативный трекер состояния парсера `vte`, позволяющий безопасно
+/// определять затронутые строки при простых однострочных/локальных обновлениях
+/// без полного пересканирования всех ячеек экрана (`O(rows^2 * cols)` в `vt100::Screen::cell`).
+/// При любой сомнительной или многострочной последовательности немедленно откатывается
+/// к полному сканированию.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VtePhase {
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    Csi,
+    Osc,
+    StringSeq,
+}
+
+#[derive(Clone, Copy, Default)]
+struct GridLayoutState {
+    scroll_restricted: bool,
+    origin_active: bool,
+    origin_saved: bool,
+}
+
+impl GridLayoutState {
+    fn is_restricted(self) -> bool {
+        self.scroll_restricted || self.origin_active
+    }
+
+    fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+}
+
+struct VteGroundTracker {
+    phase: VtePhase,
+    in_alt: bool,
+    main: GridLayoutState,
+    alt: GridLayoutState,
+    csi_private: bool,
+    csi_other_intermediate: bool,
+    csi_param_idx: u8,
+    csi_first_param: u16,
+    csi_second_param: u16,
+    csi_cur_param: u16,
+    csi_saw_param_6: bool,
+    csi_saw_param_47: bool,
+    csi_saw_param_1049: bool,
+}
+
+impl Default for VteGroundTracker {
+    fn default() -> Self {
+        Self {
+            phase: VtePhase::Ground,
+            in_alt: false,
+            main: GridLayoutState::default(),
+            alt: GridLayoutState::default(),
+            csi_private: false,
+            csi_other_intermediate: false,
+            csi_param_idx: 0,
+            csi_first_param: 0,
+            csi_second_param: 0,
+            csi_cur_param: 0,
+            csi_saw_param_6: false,
+            csi_saw_param_47: false,
+            csi_saw_param_1049: false,
+        }
+    }
+}
+
+struct DirtyTracker {
+    all: bool,
+    touched: [bool; HARD_MAX_ROWS as usize],
+    cur_row: u16,
+    cur_col: u16,
+    rows: u16,
+    cols: u16,
+}
+
+impl DirtyTracker {
+    fn new(size: Size, cursor: (u16, u16), start_clean: bool) -> Self {
+        Self {
+            all: !start_clean,
+            touched: [false; HARD_MAX_ROWS as usize],
+            cur_row: cursor.0,
+            cur_col: cursor.1,
+            rows: size.rows,
+            cols: size.columns,
+        }
+    }
+
+    fn mark_row(&mut self, row: u16) {
+        if row < self.rows {
+            self.touched[usize::from(row)] = true;
+        }
+    }
+}
+
+impl VteGroundTracker {
+    fn is_ground(&self) -> bool {
+        self.phase == VtePhase::Ground
+    }
+
+    fn active_layout(&self) -> GridLayoutState {
+        if self.in_alt { self.alt } else { self.main }
+    }
+
+    fn active_layout_mut(&mut self) -> &mut GridLayoutState {
+        if self.in_alt {
+            &mut self.alt
+        } else {
+            &mut self.main
+        }
+    }
+
+    fn is_layout_restricted(&self) -> bool {
+        self.active_layout().is_restricted()
+    }
+
+    /// `vt100::Grid::set_size` сбрасывает область прокрутки (`scroll_top`/`scroll_bottom`),
+    /// но сохраняет `origin_mode` и `saved_origin_mode`.
+    fn on_resize(&mut self) {
+        self.main.scroll_restricted = false;
+        self.alt.scroll_restricted = false;
+    }
+
+    fn sync_alt_screen(&mut self, alt_screen: bool) {
+        self.in_alt = alt_screen;
+    }
+
+    fn finish_csi_param(&mut self) {
+        match self.csi_param_idx {
+            0 => self.csi_first_param = self.csi_cur_param,
+            1 => self.csi_second_param = self.csi_cur_param,
+            _ => {}
+        }
+        match self.csi_cur_param {
+            6 => self.csi_saw_param_6 = true,
+            47 => self.csi_saw_param_47 = true,
+            1049 => self.csi_saw_param_1049 = true,
+            _ => {}
+        }
+    }
+
+    /// Обновляет состояние автомата `vte` на `bytes` и, пока `dirty.all == false`,
+    /// консервативно отмечает все строки, которые могли быть затронуты.
+    fn observe_slice(&mut self, bytes: &[u8], dirty: &mut DirtyTracker) {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if self.phase == VtePhase::Ground && !dirty.all && !self.is_layout_restricted() {
+                let b = bytes[i];
+                if (0x20..=0x7E).contains(&b) {
+                    if dirty.cur_col + 1 >= dirty.cols {
+                        dirty.all = true;
+                    } else {
+                        dirty.mark_row(dirty.cur_row);
+                        dirty.cur_col += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'\r' => {
+                        dirty.cur_col = 0;
+                        i += 1;
+                        continue;
+                    }
+                    0x08 => {
+                        dirty.cur_col = dirty.cur_col.saturating_sub(1);
+                        i += 1;
+                        continue;
+                    }
+                    b'\t' => {
+                        let next_tab = ((dirty.cur_col / 8) + 1).saturating_mul(8);
+                        dirty.cur_col = next_tab.min(dirty.cols - 1);
+                        i += 1;
+                        continue;
+                    }
+                    b'\n' => {
+                        if dirty.cur_row + 1 < dirty.rows {
+                            dirty.cur_row += 1;
+                        } else {
+                            dirty.all = true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    0x1B => {
+                        if let Some(consumed) = self.try_fast_csi(&bytes[i..], dirty) {
+                            i += consumed;
+                            continue;
+                        }
+                        dirty.all = true;
+                        // Продвигаем автомат на этом ESC-байте ниже.
+                    }
+                    0xC2..=0xF4 => {
+                        if let Some((ch_len, max_w)) =
+                            valid_printable_utf8_len_and_max_width(&bytes[i..])
+                        {
+                            if dirty.cur_col + max_w >= dirty.cols {
+                                dirty.all = true;
+                            } else {
+                                dirty.mark_row(dirty.cur_row);
+                                dirty.cur_col += max_w;
+                            }
+                            i += ch_len;
+                            continue;
+                        }
+                        dirty.all = true;
+                    }
+                    _ => {
+                        dirty.all = true;
+                    }
+                }
+            }
+
+            self.advance_byte(bytes[i], dirty.rows);
+            i += 1;
+        }
+    }
+
+    /// Пытается распознать полную безопасную CSI-последовательность, начинающуюся в `slice[0] == 0x1B`
+    /// и полностью завершающуюся в `slice`. Поддерживает только:
+    /// `m` (SGR), `K` (EL), `X` (ECH), `G` (CHA), `A`/`B`/`C`/`D` (CUU/CUD/CUF/CUB),
+    /// `d` (VPA), `H`/`f` (CUP/HVP) и безопасные режимы без изменения сетки (`?1h/l`, `?25h/l`, `?2004h/l`).
+    /// При любом другом варианте возвращает `None` (откат к полному сканированию).
+    fn try_fast_csi(&self, slice: &[u8], dirty: &mut DirtyTracker) -> Option<usize> {
+        if slice.len() < 3 || slice[1] != b'[' {
+            return None;
+        }
+        let mut idx = 2usize;
+        if slice[2] == b'?' {
+            idx = 3;
+            while idx < slice.len() {
+                let b = slice[idx];
+                if (0x40..=0x7E).contains(&b) {
+                    let params = &slice[3..idx];
+                    let ok = matches!(b, b'h' | b'l') && matches!(params, b"1" | b"25" | b"2004");
+                    return if ok { Some(idx + 1) } else { None };
+                }
+                if !b.is_ascii_digit() {
+                    return None;
+                }
+                idx += 1;
+            }
+            return None;
+        }
+        while idx < slice.len() {
+            let b = slice[idx];
+            if (0x40..=0x7E).contains(&b) {
+                let params = &slice[2..idx];
+                let ok = match b {
+                    b'm' => params
+                        .iter()
+                        .all(|&c| c.is_ascii_digit() || c == b';' || c == b':'),
+                    b'K' => {
+                        let valid_el =
+                            params.is_empty() || params == b"0" || params == b"1" || params == b"2";
+                        if valid_el {
+                            dirty.mark_row(dirty.cur_row);
+                        }
+                        valid_el
+                    }
+                    b'X' => parse_single_csi_param(params).is_some_and(|_| {
+                        dirty.mark_row(dirty.cur_row);
+                        true
+                    }),
+                    b'A' => parse_single_csi_param(params).is_some_and(|n| {
+                        let step = n.max(1);
+                        dirty.cur_row = dirty.cur_row.saturating_sub(step);
+                        true
+                    }),
+                    b'B' => parse_single_csi_param(params).is_some_and(|n| {
+                        let step = n.max(1);
+                        dirty.cur_row = dirty.cur_row.saturating_add(step).min(dirty.rows - 1);
+                        true
+                    }),
+                    b'G' => parse_single_csi_param(params).is_some_and(|n| {
+                        let col = n.max(1).saturating_sub(1).min(dirty.cols - 1);
+                        dirty.cur_col = col;
+                        true
+                    }),
+                    b'd' => parse_single_csi_param(params).is_some_and(|n| {
+                        let row = n.max(1).saturating_sub(1).min(dirty.rows - 1);
+                        dirty.cur_row = row;
+                        true
+                    }),
+                    b'C' => parse_single_csi_param(params).is_some_and(|n| {
+                        let step = n.max(1);
+                        dirty.cur_col = dirty.cur_col.saturating_add(step).min(dirty.cols - 1);
+                        true
+                    }),
+                    b'D' => parse_single_csi_param(params).is_some_and(|n| {
+                        let step = n.max(1);
+                        dirty.cur_col = dirty.cur_col.saturating_sub(step);
+                        true
+                    }),
+                    b'H' | b'f' => parse_cup_params(params).is_some_and(|(row1, col1)| {
+                        dirty.cur_row = row1.max(1).saturating_sub(1).min(dirty.rows - 1);
+                        dirty.cur_col = col1.max(1).saturating_sub(1).min(dirty.cols - 1);
+                        true
+                    }),
+                    _ => false,
+                };
+                return if ok { Some(idx + 1) } else { None };
+            }
+            if !(b.is_ascii_digit() || b == b';' || b == b':') {
+                return None;
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    fn advance_byte(&mut self, byte: u8, rows: u16) {
+        match self.phase {
+            VtePhase::Ground => {
+                if byte == 0x1B {
+                    self.phase = VtePhase::Escape;
+                }
+            }
+            VtePhase::Escape => match byte {
+                b'[' => {
+                    self.phase = VtePhase::Csi;
+                    self.csi_private = false;
+                    self.csi_other_intermediate = false;
+                    self.csi_param_idx = 0;
+                    self.csi_first_param = 0;
+                    self.csi_second_param = 0;
+                    self.csi_cur_param = 0;
+                    self.csi_saw_param_6 = false;
+                    self.csi_saw_param_47 = false;
+                    self.csi_saw_param_1049 = false;
+                }
+                b']' => self.phase = VtePhase::Osc,
+                b'P' | b'X' | b'^' | b'_' => self.phase = VtePhase::StringSeq,
+                0x20..=0x2F => self.phase = VtePhase::EscapeIntermediate,
+                b'7' => {
+                    let active = self.active_layout().origin_active;
+                    self.active_layout_mut().origin_saved = active;
+                    self.phase = VtePhase::Ground;
+                }
+                b'8' => {
+                    let saved = self.active_layout().origin_saved;
+                    self.active_layout_mut().origin_active = saved;
+                    self.phase = VtePhase::Ground;
+                }
+                b'c' => {
+                    // ESC c (RIS) сбрасывает экран, origin mode и scroll region на обоих буферах.
+                    self.in_alt = false;
+                    self.main.reset_all();
+                    self.alt.reset_all();
+                    self.phase = VtePhase::Ground;
+                }
+                0x1B => self.phase = VtePhase::Escape,
+                0x18 | 0x1A | 0x30..=0x7E => self.phase = VtePhase::Ground,
+                _ => {}
+            },
+            VtePhase::EscapeIntermediate => match byte {
+                0x20..=0x2F => {}
+                0x1B => self.phase = VtePhase::Escape,
+                0x18 | 0x1A | 0x30..=0x7E => self.phase = VtePhase::Ground,
+                _ => {}
+            },
+            VtePhase::Csi => match byte {
+                b'?' if self.csi_param_idx == 0
+                    && self.csi_cur_param == 0
+                    && !self.csi_other_intermediate =>
+                {
+                    self.csi_private = true;
+                }
+                0x20..=0x2F | b'<' | b'=' | b'>' | b':' => {
+                    self.csi_other_intermediate = true;
+                }
+                b'0'..=b'9' => {
+                    self.csi_cur_param = self
+                        .csi_cur_param
+                        .saturating_mul(10)
+                        .saturating_add(u16::from(byte - b'0'));
+                }
+                b';' => {
+                    self.finish_csi_param();
+                    self.csi_param_idx = self.csi_param_idx.saturating_add(1);
+                    self.csi_cur_param = 0;
+                }
+                0x1B => self.phase = VtePhase::Escape,
+                0x18 | 0x1A => self.phase = VtePhase::Ground,
+                b'r' => {
+                    // CSI top;bottom r (DECSTBM — scroll region, точно по vt100::grid::set_scroll_region).
+                    if !self.csi_private && !self.csi_other_intermediate {
+                        self.finish_csi_param();
+                        let top = if self.csi_first_param == 0 {
+                            1
+                        } else {
+                            self.csi_first_param
+                        };
+                        let bottom = if self.csi_second_param == 0 {
+                            rows
+                        } else {
+                            self.csi_second_param
+                        };
+                        let top0 = top - 1;
+                        let bottom0 = (bottom - 1).min(rows.saturating_sub(1));
+                        let restricted =
+                            top0 < bottom0 && (top0 != 0 || bottom0 != rows.saturating_sub(1));
+                        self.active_layout_mut().scroll_restricted = restricted;
+                    }
+                    self.phase = VtePhase::Ground;
+                }
+                b'h' => {
+                    if self.csi_private && !self.csi_other_intermediate {
+                        self.finish_csi_param();
+                        if self.csi_saw_param_1049 {
+                            let active = self.active_layout().origin_active;
+                            self.active_layout_mut().origin_saved = active;
+                            self.alt.reset_all();
+                            self.in_alt = true;
+                            if self.csi_saw_param_6 {
+                                self.main.origin_active = true;
+                                self.alt.origin_active = true;
+                            }
+                        } else if self.csi_saw_param_47 {
+                            self.in_alt = true;
+                            if self.csi_saw_param_6 {
+                                self.main.origin_active = true;
+                                self.alt.origin_active = true;
+                            }
+                        } else if self.csi_saw_param_6 {
+                            self.active_layout_mut().origin_active = true;
+                        }
+                    }
+                    self.phase = VtePhase::Ground;
+                }
+                b'l' => {
+                    if self.csi_private && !self.csi_other_intermediate {
+                        self.finish_csi_param();
+                        if self.csi_saw_param_1049 {
+                            self.in_alt = false;
+                            self.main.origin_active = self.main.origin_saved;
+                        } else if self.csi_saw_param_47 {
+                            self.in_alt = false;
+                        } else if self.csi_saw_param_6 {
+                            self.active_layout_mut().origin_active = false;
+                        }
+                    }
+                    self.phase = VtePhase::Ground;
+                }
+                0x40..=0x7E => self.phase = VtePhase::Ground,
+                _ => {}
+            },
+            VtePhase::Osc => match byte {
+                0x07 | 0x18 | 0x1A => self.phase = VtePhase::Ground,
+                0x1B => self.phase = VtePhase::Escape,
+                _ => {}
+            },
+            VtePhase::StringSeq => match byte {
+                0x18 | 0x1A => self.phase = VtePhase::Ground,
+                0x1B => self.phase = VtePhase::Escape,
+                _ => {}
+            },
+        }
+    }
+}
+
+fn parse_single_csi_param(params: &[u8]) -> Option<u16> {
+    if params.is_empty() {
+        return Some(1);
+    }
+    let mut val = 0u16;
+    for &b in params {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.saturating_mul(10).saturating_add(u16::from(b - b'0'));
+    }
+    Some(val)
+}
+
+fn parse_cup_params(params: &[u8]) -> Option<(u16, u16)> {
+    if params.is_empty() {
+        return Some((1, 1));
+    }
+    let mut parts = params.split(|&b| b == b';');
+    let first = parts.next()?;
+    let second = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let r = parse_single_csi_param(first)?;
+    let c = match second {
+        Some(s) => parse_single_csi_param(s)?,
+        None => 1,
+    };
+    Some((r, c))
+}
+
+/// Возвращает длину валидного печатного символа UTF-8 в байтах и консервативную верхнюю
+/// оценку его ширины в колонках (`1` для заведомо одноколоночных диапазонов Латиницы/Греческого/Кириллицы,
+/// `2` для прочих многобайтных символов, включая CJK и эмодзи).
+fn valid_printable_utf8_len_and_max_width(bytes: &[u8]) -> Option<(usize, u16)> {
+    let first = *bytes.first()?;
+    let expected_len = if first < 0xE0 {
+        2
+    } else if first < 0xF0 {
+        3
+    } else {
+        4
+    };
+    if bytes.len() < expected_len {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[..expected_len]).ok()?;
+    let ch = s.chars().next()?;
+    if ch.is_control() || ch == '\u{FFFD}' {
+        return None;
+    }
+    let max_width = if matches!(ch, '\u{00A0}'..='\u{02FF}' | '\u{0370}'..='\u{04FF}') {
+        1
+    } else {
+        2
+    };
+    Some((expected_len, max_width))
+}
+
 /// Один независимый терминальный сеанс (1 экземпляр на монитор/консоль).
 pub struct Terminal {
     parser: vt100::Parser<SessionCallbacks>,
     utf8: Utf8Framer,
+    vte_tracker: VteGroundTracker,
     size: Size,
     limits: Limits,
     state: SessionState,
@@ -281,6 +833,7 @@ impl Terminal {
         Ok(Self {
             parser,
             utf8: Utf8Framer::default(),
+            vte_tracker: VteGroundTracker::default(),
             size,
             limits,
             state: SessionState::Active,
@@ -349,13 +902,46 @@ impl Terminal {
         if self.state != SessionState::Active || bytes.is_empty() {
             return;
         }
+        self.vte_tracker
+            .sync_alt_screen(self.parser.screen().alternate_screen());
+        let scroll_len_before = self.parser.screen().scrollback_len();
+        let scroll_events_before = self.parser.callbacks().scroll_events;
+        let start_clean = self.scroll.offset == 0
+            && self.vte_tracker.is_ground()
+            && !self.vte_tracker.is_layout_restricted();
+        let mut dirty = DirtyTracker::new(
+            self.size,
+            self.parser.screen().cursor_position(),
+            start_clean,
+        );
+
         let chunk_size = self.limits.max_feed_chunk;
         for chunk in bytes.chunks(chunk_size) {
             let parser = &mut self.parser;
-            self.utf8
-                .feed(chunk, |safe_slice| parser.process(safe_slice));
+            let tracker = &mut self.vte_tracker;
+            self.utf8.feed(chunk, |safe_slice| {
+                tracker.observe_slice(safe_slice, &mut dirty);
+                parser.process(safe_slice);
+            });
         }
-        self.sync_view(false);
+
+        self.vte_tracker
+            .sync_alt_screen(self.parser.screen().alternate_screen());
+        let can_use_hint = !dirty.all
+            && self.vte_tracker.is_ground()
+            && !self.vte_tracker.is_layout_restricted()
+            && scroll_len_before == self.parser.screen().scrollback_len()
+            && scroll_events_before == self.parser.callbacks().scroll_events
+            && self.parser.screen().cursor_position().0 == dirty.cur_row;
+
+        self.sync_view(
+            false,
+            if can_use_hint {
+                Some(&dirty.touched)
+            } else {
+                None
+            },
+        );
     }
 
     /// Изменяет размер видимой сетки `(columns, rows)`.
@@ -376,7 +962,8 @@ impl Terminal {
 
         self.parser.set_size(rows_nz, cols_nz);
         self.size = new_size;
-        self.sync_view(true);
+        self.vte_tracker.on_resize();
+        self.sync_view(true, None);
         Ok(())
     }
 
@@ -390,7 +977,7 @@ impl Terminal {
         let target = current.saturating_add(lines).min(max_len);
         if target != current {
             self.parser.screen_mut().set_scrollback(target);
-            self.sync_view(false);
+            self.sync_view(false, None);
         }
     }
 
@@ -403,7 +990,7 @@ impl Terminal {
         let target = current.saturating_sub(lines);
         if target != current {
             self.parser.screen_mut().set_scrollback(target);
-            self.sync_view(false);
+            self.sync_view(false, None);
         }
     }
 
@@ -411,19 +998,22 @@ impl Terminal {
     pub fn scroll_to_bottom(&mut self) {
         if self.parser.screen().scrollback() != 0 {
             self.parser.screen_mut().set_scrollback(0);
-            self.sync_view(false);
+            self.sync_view(false, None);
         }
     }
 
     /// Переводит сеанс в состояние отключения: последний экран остаётся доступным для чтения
     /// и прокрутки, исходящий ввод запрещается, буфер ответов очищается.
+    /// Если поток оборвался посреди многобайтного UTF-8, незавершённый префикс завершается как ошибка.
     pub fn disconnect(&mut self) {
         if self.state == SessionState::Disconnected {
             return;
         }
+        let parser = &mut self.parser;
+        self.utf8.finish(|slice| parser.process(slice));
         self.state = SessionState::Disconnected;
-        self.utf8.clear();
         self.parser.callbacks_mut().pending_responses.clear();
+        self.boundaries = self.parser.callbacks().boundaries;
         self.revision = self.revision.saturating_add(1);
     }
 
@@ -540,7 +1130,7 @@ impl Terminal {
         })
     }
 
-    fn sync_view(&mut self, force_full: bool) {
+    fn sync_view(&mut self, force_full: bool, dirty_rows: Option<&[bool; HARD_MAX_ROWS as usize]>) {
         let next_rev = self.revision.saturating_add(1);
 
         let new_modes = read_modes(self.parser.screen());
@@ -576,10 +1166,20 @@ impl Terminal {
 
         let mut any_row_changed = false;
         let screen = self.parser.screen();
+        let use_hint = dirty_rows.filter(|_| self.scroll.offset == 0 && new_scroll.offset == 0);
         for r in 0..self.size.rows {
             let idx = usize::from(r);
-            if !row_matches_screen(&self.rows[idx], screen, r, self.size.columns) {
-                self.rows[idx] = build_row(screen, r, self.size.columns);
+            if let Some(mask) = use_hint
+                && !mask[idx]
+            {
+                #[cfg(debug_assertions)]
+                debug_assert!(
+                    row_matches_screen(&self.rows[idx], screen, r, self.size.columns),
+                    "dirty tracker пропустил изменение строки {r}"
+                );
+                continue;
+            }
+            if sync_row_in_place(&mut self.rows[idx], screen, r, self.size.columns) {
                 self.row_revisions[idx] = next_rev;
                 any_row_changed = true;
             }
@@ -621,12 +1221,13 @@ impl fmt::Debug for Terminal {
 }
 
 fn read_cursor(screen: &vt100::Screen) -> Cursor {
+    let (rows, cols) = screen.size();
     let (row, col) = screen.cursor_position();
     let enabled = !screen.hide_cursor();
     let visible = enabled && screen.scrollback() == 0;
     Cursor {
-        column: col,
-        row,
+        column: col.min(cols.get().saturating_sub(1)),
+        row: row.min(rows.get().saturating_sub(1)),
         visible,
         enabled,
     }
@@ -656,7 +1257,12 @@ fn build_row(screen: &vt100::Screen, row: u16, columns: u16) -> Row {
     let mut cells = Vec::with_capacity(usize::from(columns));
     for col in 0..columns {
         if let Some(cell) = screen.cell(row, col) {
-            cells.push(Cell::from_vt100(cell));
+            let orphaned_wide = col + 1 == columns && cell.is_wide();
+            cells.push(if orphaned_wide {
+                Cell::cleared_from_vt100(cell)
+            } else {
+                Cell::from_vt100(cell)
+            });
         } else {
             cells.push(Cell {
                 text: String::new(),
@@ -679,15 +1285,52 @@ fn build_all_rows(screen: &vt100::Screen, size: Size) -> Vec<Row> {
     rows
 }
 
+fn sync_row_in_place(cached: &mut Row, screen: &vt100::Screen, row: u16, columns: u16) -> bool {
+    let cols_usize = usize::from(columns);
+    if cached.cells.len() != cols_usize {
+        *cached = build_row(screen, row, columns);
+        return true;
+    }
+
+    let mut changed = false;
+    let new_wrapped = screen.row_wrapped(row);
+    if cached.wrapped != new_wrapped {
+        cached.wrapped = new_wrapped;
+        changed = true;
+    }
+
+    let last_col = cols_usize - 1;
+    for (col, cached_cell) in cached.cells.iter_mut().enumerate() {
+        if let Some(live_cell) = screen.cell(row, col as u16) {
+            let orphaned_wide = col == last_col && live_cell.is_wide();
+            if cached_cell.sync_from_vt100(live_cell, orphaned_wide) {
+                changed = true;
+            }
+        } else if !cached_cell.text.is_empty()
+            || cached_cell.width != 1
+            || cached_cell.style != Default::default()
+        {
+            cached_cell.text.clear();
+            cached_cell.width = 1;
+            cached_cell.style = Default::default();
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(debug_assertions)]
 fn row_matches_screen(cached: &Row, screen: &vt100::Screen, row: u16, columns: u16) -> bool {
     if cached.wrapped != screen.row_wrapped(row) || cached.cells.len() != usize::from(columns) {
         return false;
     }
+    let last_col = usize::from(columns) - 1;
     for (col, cached_cell) in cached.cells.iter().enumerate() {
         let Some(live_cell) = screen.cell(row, col as u16) else {
             return false;
         };
-        if !cached_cell.matches_vt100(live_cell) {
+        let orphaned_wide = col == last_col && live_cell.is_wide();
+        if !cached_cell.matches_vt100(live_cell, orphaned_wide) {
             return false;
         }
     }

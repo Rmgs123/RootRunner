@@ -5,6 +5,7 @@ extends Control
 signal closed
 
 const Hub := preload("res://scripts/hub.gd")
+const Keys := preload("res://scripts/keys.gd")
 
 const INK := Color(0.96, 0.97, 1.0)
 const SOFT := Color(0.72, 0.78, 0.84)

@@ -209,7 +209,8 @@ impl FilePreview {
                 },
             }
         } else {
-            let sample_len = slice.len().min(limits.max_hex_sample_bytes);
+            let hex_cap = limits.max_hex_sample_bytes.min(HARD_MAX_HEX_SAMPLE_BYTES);
+            let sample_len = slice.len().min(hex_cap);
             let sample_hex = format_hex_dump(&slice[..sample_len]);
             Self {
                 target,

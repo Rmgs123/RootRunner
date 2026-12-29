@@ -123,72 +123,72 @@
     "id": "services-failed-empty-but-down",
     "card": "services.failed-units",
     "kind": "empty",
-    "observation": "Команда systemctl --no-pager list-units --failed вывела 0 loaded units listed, но нужный сервис не отвечает.",
-    "meaning": "Отсутствие юнитов в состоянии failed не доказывает, что служба работает: она может быть штатно остановлена (inactive), отключена или постоянно перезапускаться.",
-    "next": "Проверьте состояние конкретного юнита через systemctl is-active demo.service и systemctl --no-pager status demo.service."
+    "observation": "Команда systemctl --no-pager list-units --failed вывела 0 loaded units listed, но нужный сервис не отвечает или постоянно перезапускается.",
+    "meaning": "Отсутствие юнитов в состоянии failed не доказывает, что служба работает (active): она может быть остановлена (inactive), отключена в автозапуске (disabled), отсутствовать в systemd или находиться в цикле перезапусков activating (auto-restart) до исчерпания лимита попыток.",
+    "next": "Проверьте конкретный юнит командой systemctl --no-pager status demo.service (обратите внимание на строки Loaded и Active) и посмотрите его записи за последний час через journalctl --no-pager -u demo.service -n 50."
   },
   {
     "id": "services-unit-not-found",
     "card": "services.service-status",
     "kind": "error",
-    "observation": "Команда systemctl --no-pager status demo.service сообщила Unit demo.service could not be found.",
-    "meaning": "Юнит с таким именем не зарегистрирован в systemd: возможна опечатка в названии, служба не установлена или приложение работает в контейнере, а не как системный сервис.",
-    "next": "Сверьте точные имена активных служб в systemctl --no-pager list-units --type=service --state=running и проверьте запущенные контейнеры через docker container ls."
+    "observation": "Команда systemctl --no-pager status demo.service сообщила Unit demo.service could not be found (при этом systemctl is-active на то же имя выведет inactive).",
+    "meaning": "Юнит с таким именем не зарегистрирован в systemd: возможна опечатка в названии, служба не установлена или приложение работает в контейнере Docker, а не как системный сервис. По одному ответу inactive из is-active нельзя отличить отсутствие юнита от остановленной службы.",
+    "next": "Сверьте точные имена работающих служб через systemctl --no-pager list-units --type=service --state=running, проверьте путь файла через systemctl show -p FragmentPath и список контейнеров через docker container ls."
   },
   {
     "id": "services-enabled-not-running",
     "card": "services.is-enabled",
     "kind": "ambiguous",
-    "observation": "Команда systemctl is-enabled demo.service вывела enabled, хотя приложение недоступно.",
-    "meaning": "Статус enabled описывает только правило автозапуска при загрузке системы и ничего не говорит о том, запущена ли служба прямо сейчас.",
-    "next": "Проверьте фактическую работу службы командой systemctl is-active demo.service."
+    "observation": "Команда systemctl is-enabled demo.service вывела enabled (или disabled), хотя состояние приложения вызывает сомнения.",
+    "meaning": "Статусы enabled и disabled описывают только правило автозапуска при загрузке сервера и не позволяют заключить, активна ли служба прямо сейчас (active), остановлена (inactive), упала (failed) или зациклилась в перезапусках (activating).",
+    "next": "Проверьте текущее состояние командой systemctl is-active demo.service и откройте подробности с кодом выхода в systemctl --no-pager status demo.service."
   },
   {
     "id": "journal-period-no-entries",
     "card": "journal.last-hour",
     "kind": "empty",
     "observation": "Команда journalctl --no-pager --since '1 hour ago' вывела -- No entries --.",
-    "meaning": "За выбранный час в доступных пользователю журналах записей нет: либо событий не было, либо на сервере другой часовой пояс, либо у учётной записи нет доступа к общесистемному журналу.",
-    "next": "Проверьте последние доступные записи без фильтра по времени командой journalctl --no-pager -n 50 и сверьте серверное время в выводе uptime."
+    "meaning": "За выбранный час в доступных пользователю журналах записей нет: либо событий не было, либо отличается часовой пояс сервера, либо у учётной записи нет прав на системный журнал, либо хранилище очищено.",
+    "next": "Проверьте последние доступные записи с ограничением строк через journalctl --no-pager -n 50 и сверьте время сервера командой timedatectl status (проверяйте логи на секреты перед копированием)."
   },
   {
     "id": "journal-insufficient-rights",
     "card": "journal.recent-entries",
     "kind": "error",
     "observation": "Команда journalctl сообщила о нехватке прав на системные журналы или показала только редкие записи пользовательской сессии без системных служб.",
-    "meaning": "Учётная запись не входит в группы adm или systemd-journal; это ограничение видимости, а не отсутствие логов на сервере.",
-    "next": "Посмотрите текущее состояние нужной службы без системного журнала через systemctl is-active и верхний блок systemctl --no-pager status."
+    "meaning": "Учётная запись не входит в группы adm или systemd-journal; это отсутствие видимости данных, а не отсутствие логов или сбоев на сервере.",
+    "next": "Посмотрите текущее состояние нужной службы без системного журнала через systemctl is-active и верхний блок systemctl --no-pager status (без повышения прав)."
   },
   {
     "id": "journal-errors-empty-plain-stdout",
     "card": "journal.errors-only",
     "kind": "ambiguous",
     "observation": "Фильтр journalctl --no-pager -p err -n 50 вернул -- No entries --, хотя пользователи жалуются на ошибки сервиса.",
-    "meaning": "Фильтр -p err отбирает записи по уровню приоритета syslog, а многие приложения пишут текст ERROR в обычный stdout с уровнем info.",
-    "next": "Посмотрите все последние сообщения проблемной службы без фильтра по приоритету через journalctl --no-pager -u demo.service -n 50."
+    "meaning": "Фильтр -p err отбирает записи по уровню приоритета syslog, а многие приложения пишут текст ERROR в обычный stdout с уровнем info; к тому же без групп adm/systemd-journal системные ошибки не видны.",
+    "next": "Посмотрите последние записи проблемной службы без фильтра по приоритету через journalctl --no-pager -u demo.service -n 50 и проверяйте вывод на возможные секреты перед пересылкой."
   },
   {
     "id": "containers-running-empty",
     "card": "containers.running",
     "kind": "empty",
-    "observation": "Команда docker container ls вывела только строку заголовков без единого контейнера.",
-    "meaning": "Это означает лишь отсутствие работающих контейнеров в данный момент: нужный контейнер мог остановиться, упасть с ошибкой или вообще не запускаться.",
-    "next": "Уточните, какой список запрошен, и проверьте завершившиеся контейнеры командой docker container ls -a --filter status=exited."
+    "observation": "Команда docker container ls вывела только строку заголовков без единого контейнера (или нужный контейнер пропал из списка).",
+    "meaning": "Это означает лишь отсутствие работающих контейнеров в момент снимка: нужный контейнер мог остановиться (exited), попасть в цикл повторного запуска (restarting), остаться в статусе created или быть удалён. По пустому списку нельзя заключить, в чём причина сбоя.",
+    "next": "Сначала безопасно проверьте завершившиеся контейнеры командой docker container ls -a --filter status=exited, а если список снова пуст — общий список docker container ls -a (включая restarting) и проекты docker compose ls -a."
   },
   {
     "id": "containers-socket-denied",
     "card": "containers.running",
     "kind": "error",
-    "observation": "Команда docker container ls завершилась ошибкой permission denied при обращении к сокету Docker.",
-    "meaning": "У пользователя нет прав на чтение сокета Docker (нет членства в группе docker или не настроен rootless-режим); это не значит, что контейнеры остановлены.",
-    "next": "Проверьте без сокета Docker, работает ли сам демон на сервере, командой systemctl is-active docker.service."
+    "observation": "Команда docker container ls завершилась ошибкой permission denied на сокете или Cannot connect to the Docker daemon.",
+    "meaning": "Ошибка говорит либо об отсутствии прав на сокет Docker, либо об остановленном демоне dockerd; это не доказывает, что контейнеры удалены. Не выдавайте доступ к группе docker и не меняйте права на сокет как быструю диагностику — доступ к сокету Docker эквивалентен правам root.",
+    "next": "Сначала безопасно без сокета Docker проверьте, работает ли сам демон на сервере, командами systemctl is-active docker.service и systemctl --no-pager status docker.service."
   },
   {
     "id": "containers-port-empty",
     "card": "containers.published-ports",
     "kind": "ambiguous",
-    "observation": "Команда docker container port demo-web ничего не вывела и завершилась без ошибки.",
-    "meaning": "У контейнера нет опубликованных на хост портов: он может работать только во внутренней сети Docker, использовать сеть хоста или находиться в остановленном состоянии.",
-    "next": "Проверьте статус контейнера и столбец PORTS в списке docker container ls или среди остановленных через docker container ls -a --filter status=exited."
+    "observation": "Контейнер имеет статус Up в docker container ls или docker container port ничего не вывел, а приложение при этом не отвечает.",
+    "meaning": "Статус контейнера Up и наличие проброса порта не равны готовности приложения внутри: процесс может зависнуть, не слушать порт, не пройти HEALTHCHECK (unhealthy или health: starting), работать без опубликованных портов или в сети host.",
+    "next": "Проверьте столбец STATUS (нет ли unhealthy, health: starting или Restarting) в docker container ls и завершившиеся контейнеры через docker container ls -a --filter status=exited."
   }
 ]

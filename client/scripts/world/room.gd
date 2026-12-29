@@ -18,7 +18,7 @@ const SERVER := "server"
 const PROJECT := "project"
 
 ## Слой персонажей: их освещают лампы любой комнаты, а в отражения комнаты они не попадают.
-const PEOPLE := 1 << 19
+const PEOPLE := 3 << 18
 
 ## Слой комнаты. Свет без карт теней проходит сквозь стены, поэтому лампа освещает только свой слой.
 ## У соседних комнат слои должны различаться.
@@ -32,7 +32,7 @@ var spawns := {}
 var spots: Array[Dictionary] = []
 
 ## Места для сидения. at — середина поверхности, yaw — куда смотрит сидящий, half — полуширина и полуглубина, back — есть спинка, soft — мягкое.
-## Необязательные: move и turn — сдвиг и поворот после посадки, chair — узел кресла, keys — клавиатура, via — проходы сбоку.
+## Необязательные: floor — высота пола под местом, move и turn — сдвиг и поворот после посадки, chair — узел кресла, keys — клавиатура, via — проходы сбоку.
 var seats: Array[Dictionary] = []
 ## Места, на которых сидят или к которым уже идут другие: номер → имя.
 var taken := {}
@@ -50,6 +50,9 @@ var feeds: Feeds
 var project := ""
 
 var screens: Array[Display] = []
+
+## Предмет на другом уровне не предлагается, даже если стоит прямо над игроком или под ним.
+const LEVEL := 2.0
 
 var _body: StaticBody3D
 
@@ -69,7 +72,7 @@ func spot_near(point: Vector3, yaw: float) -> Dictionary:
 		var to: Vector3 = spot.point - to_local(point)
 		var flat := Vector2(to.x, to.z)
 		var gap := flat.length()
-		if gap < least and gap < float(spot.reach) and (gap < 0.45 or look.dot(flat / gap) > 0.55):
+		if absf(to.y) < LEVEL and gap < least and gap < float(spot.reach) and (gap < 0.45 or look.dot(flat / gap) > 0.55):
 			least = gap
 			best = spot
 	return best
@@ -92,7 +95,7 @@ func seat_near(point: Vector3, yaw: float, look := true) -> Dictionary:
 		var to: Vector3 = seat.at - to_local(point)
 		var flat := Vector2(to.x, to.z)
 		var gap := flat.length()
-		if gap < least and (not look or gap < 0.5 or way.dot(flat / gap) > 0.6):
+		if absf(to.y) < LEVEL and gap < least and (not look or gap < 0.5 or way.dot(flat / gap) > 0.6):
 			least = gap
 			best = seat
 	return best
@@ -159,7 +162,27 @@ func screen_aimed(eye: Transform3D, body: Vector3) -> Dictionary:
 			best = screen
 	if best == null:
 		return {}
-	return {"id": "screen:%s:%s" % [best.id, best.feed()], "kind": "screen", "screen": best.id, "title": feeds.title(best.feed()), "note": "Экран · открыть или сменить"}
+	return _screen_spot(best)
+
+
+func _screen_spot(screen: Display) -> Dictionary:
+	return {"id": "screen:%s:%s" % [screen.id, screen.feed()], "kind": "screen", "screen": screen.id, "title": feeds.title(screen.feed()), "note": "Экран · открыть или сменить"}
+
+
+## Список серверов строками: для экрана на столе и для планшета дома.
+func server_rows() -> Array:
+	var rows := []
+	if hub.problem:
+		rows = [["Список не загружен: " + hub.problem, Color(1.0, 0.55, 0.35)]]
+	elif hub.profiles.is_empty():
+		rows = [["Серверов пока нет. Нажмите E, затем A.", Color(0.72, 0.80, 0.88)]]
+	var listed: Array[Dictionary] = hub.listed()
+	for k in mini(listed.size(), 8):
+		var chosen: bool = listed[k].id == hub.selected
+		rows.append([("> " if chosen else "  ") + listed[k].name, Color(1.0, 0.86, 0.62) if chosen else Color(0.72, 0.80, 0.88)])
+	if listed.size() > 8:
+		rows.append(["  ещё %d в списке" % (listed.size() - 8), Color(0.55, 0.62, 0.70)])
+	return rows
 
 
 ## Экран в комнате. across — точек по ширине, columns — знаков в строке терминала.

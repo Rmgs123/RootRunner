@@ -38,7 +38,7 @@ begin() {
     trap 'fail interrupted' INT TERM
     say ready
     [ "$(id -u)" = 0 ] || fail needs_root
-    [ -d /opt ] && [ ! -L "$PROGRAM" ] && [ ! -L "$DATA" ] || fail occupied
+    [ -d /opt ] && [ ! -L "$PROGRAM" ] && [ ! -L "$DATA" ] && [ ! -L "$DROPIN" ] && [ ! -L "$UNIT" ] || fail occupied
     exec 9</opt
     flock -n 9 || fail busy
     rm -rf /opt/.rootrunner-??????
@@ -128,11 +128,14 @@ undo_service() {
         rm -rf "$PROGRAM"
     elif [ -f "$stage/agent.old" ]; then
         mv -f "$stage/agent.old" "$AGENT"
+    else
+        rm -f "$AGENT"
     fi
     # Without a finished copy the world has not been touched yet.
     case $world in
         copied)
-            rm -f "$DATA/world.db" "$DATA/world.db-journal" "$DATA/access.json"
+            rm -f "$DATA/world.db" "$DATA/world.db-journal" "$DATA/world.db-wal" \
+                "$DATA/world.db-shm" "$DATA/access.json" "$DATA/access.new"
             cp -a "$stage/data/." "$DATA/"
             ;;
         new) rm -rf "$DATA" ;;
@@ -264,7 +267,7 @@ apply_access() {
 
 # --- commands ---------------------------------------------------------------
 
-rr_install() { # release|local, URL or upload directory, SHA-256, version
+rr_install() { # release|local, URL or upload directory, SHA-256, version, previous version
     begin
     [ "$1" = release ] || upload=$2
     say step check
@@ -286,6 +289,15 @@ rr_install() { # release|local, URL or upload directory, SHA-256, version
     gid=$(getent passwd "$uid" | cut -d: -f4)
     [ -n "$member" ] && [ -n "$gid" ] || fail failed
 
+    # Another installer may have finished between the SSH probe and flock.
+    # Read as the original login, never execute a pre-existing file as sudo.
+    [ ! -L "$AGENT" ] || fail occupied
+    installed=
+    if [ -f "$AGENT" ] && [ -x "$AGENT" ]; then
+        installed=$(as_member timeout 5 "$AGENT" version) || installed=
+    fi
+    [ "$installed" = "$5" ] || fail busy
+
     # On the same file system as the program, for an atomic replacement.
     stage=$(mktemp -d /opt/.rootrunner-XXXXXX) || fail failed
     if [ "$1" = release ]; then
@@ -293,6 +305,8 @@ rr_install() { # release|local, URL or upload directory, SHA-256, version
         fetch "$2" "$stage/agent" || fail download
     else
         [ -f "$2/agent" ] && [ ! -L "$2/agent" ] && cp -- "$2/agent" "$stage/agent" || fail upload
+        rm -rf "$upload"
+        upload=
     fi
     [ "$(sha256sum <"$stage/agent" | cut -d' ' -f1)" = "$3" ] || fail checksum
     chown root:root "$stage/agent" && chmod 0755 "$stage/agent" || fail failed
@@ -324,8 +338,10 @@ rr_install() { # release|local, URL or upload directory, SHA-256, version
     # one cannot read, so undoing an upgrade needs a consistent copy.
     [ -z "$was_active" ] || systemctl stop "$SERVICE" || fail service
     if [ -e "$DATA" ]; then
-        mkdir "$stage/data" || fail failed
-        for name in world.db world.db-journal access.json; do
+        mkdir -m 0700 "$stage/data" || fail failed
+        chown --reference="$DATA" "$stage/data" || fail failed
+        chmod --reference="$DATA" "$stage/data" || fail failed
+        for name in world.db world.db-journal world.db-wal world.db-shm access.json; do
             [ ! -e "$DATA/$name" ] || cp -a "$DATA/$name" "$stage/data/" || fail failed
         done
         world=copied
@@ -350,6 +366,16 @@ rr_install() { # release|local, URL or upload directory, SHA-256, version
     mv -f "$stage/agent" "$AGENT" || fail failed
     [ -e "$DATA/world.db" ] || as_agent "$AGENT" init "$DATA" || fail service
     as_agent "$AGENT" grant "$DATA" "$uid" || fail service
+    # Reinstalling after removal recreates the group; restore members listed in access.json.
+    if [ -n "$account_created" ] && [ "$world" = copied ] && [ -f "$DATA/access.json" ]; then
+        as_agent "$AGENT" access "$DATA" >"$stage/access" || fail service
+        while read -r a_uid a_role; do
+            [ "$a_uid" != 0 ] || continue
+            if member_of "$a_uid" && can_log_in "$a_uid" "$(getent passwd "$a_uid" | cut -d: -f7)"; then
+                in_group "$member" || usermod -aG "$ACCOUNT" "$member" || fail failed
+            fi
+        done <"$stage/access"
+    fi
     write_unit "$UNIT" && chmod 0644 "$UNIT" && systemctl daemon-reload || fail service
 
     say step start

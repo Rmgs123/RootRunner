@@ -6,6 +6,8 @@ extends Control
 signal closed
 ## Просьба открыть файлы проекта, который показан на экране.
 signal browse(path: String)
+## Дома на экран можно вывести другой сервер.
+signal swap(screen: String)
 
 const Base := preload("res://scripts/server_list.gd")
 const Feeds := preload("res://scripts/feeds.gd")
@@ -25,6 +27,8 @@ const EDIT := {KEY_ENTER: "enter", KEY_KP_ENTER: "enter", KEY_BACKSPACE: "back",
 var player: Node
 var feeds: Feeds
 var screen := ""
+## Экран стоит дома: сервер на нём выбирает пользователь.
+var at_home := false
 
 var _title: Label
 var _rows: VBoxContainer
@@ -215,7 +219,8 @@ func insert(text: String) -> bool:
 
 
 ## Открывает экран комнаты вблизи.
-func show_screen(source: Feeds, id: String) -> void:
+func show_screen(source: Feeds, id: String, home := false) -> void:
+	at_home = home
 	_leave()
 	feeds = source
 	screen = id
@@ -275,6 +280,8 @@ func _choices() -> Array[Dictionary]:
 		var programs := feeds.programs()
 		for program: String in programs:
 			out.append({"id": "new:" + program, "title": "+ Новый терминал" + (": " + programs[program] if programs.size() > 1 else "")})
+	if at_home:
+		out.append({"id": "new:server", "title": "Другой сервер…"})
 	return out
 
 
@@ -317,6 +324,10 @@ func _build() -> void:
 
 ## feed — источник или new:<программа>.
 func choose(feed: String) -> void:
+	if feed == "new:server":
+		open(false)
+		swap.emit(screen)
+		return
 	if feed.begins_with("new:"):
 		feed = feeds.start(feed.trim_prefix("new:"), feeds.project(_page.feed).get("name", ""))
 		if feed.is_empty():

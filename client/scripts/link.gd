@@ -10,6 +10,8 @@ signal ready(id: String)
 signal secret_needed(data: Dictionary)
 ## Открытое соединение оборвалось. Комната и последние строки терминалов остаются.
 signal broken(id: String)
+## Ещё один узел пути принял вход, их число — в passed.
+signal stepped
 
 const CONNECTING := "connecting"
 const CHECKING := "checking_agent"
@@ -38,6 +40,10 @@ const REASONS := {
 	"unknown_host_key": ["Ключ сервера ещё не сохранён", "Сверьте отпечаток с владельцем сервера и сохраните его в профиле. До этого вход не выполняется.", false],
 	"changed_host_key": ["Ключ сервера изменился", "Вход остановлен. Так бывает после переустановки или при подмене сервера. Узнайте новый отпечаток у владельца, прежде чем менять сохранённый.", false],
 	"authentication_failed": ["Сервер не принял ключ или пароль", "Проверьте пользователя и способ входа в записи сервера.", true],
+	"forward_failed": ["До следующего сервера не дойти", "Промежуточный сервер вас впустил, но сам не смог соединиться со следующим. Проверьте, что тот включён, а его адрес и порт верны с точки зрения промежуточного сервера.", true],
+	"route_loop": ["Сервер встречается в пути дважды", "Уберите повтор на главном терминале или в маршруте записи.", false],
+	"route_long": ["Путь слишком длинный", "Промежуточных серверов может быть не больше четырёх, вместе с собственным маршрутом первого из них.", false],
+	"route_key": ["Этим путём ключ не достать", "Ключ сервера лежит на его собственном промежуточном сервере. Войдите маршрутом из записи.", false],
 	"forward_denied": ["Промежуточный сервер не пропускает дальше", "До него вы дошли, но пересылка на конечный сервер там запрещена.", true],
 	"destination_login": ["На конечный сервер войти не удалось", "Промежуточный сервер пройден. Ошибка на последнем участке.", true],
 	"agent_unavailable": ["Агент RootRunner не отвечает", "Вход на сервер есть, но агент установлен и молчит, поэтому мир не открыт. Пакет можно поставить заново, данные мира сохранятся.", true],
@@ -57,6 +63,14 @@ const PATIENCE := 2.6
 var target := ""
 var phase := ""
 var reason := ""
+## Промежуточные записи текущей попытки по порядку. Пусто — маршрут самой записи.
+var hops: Array[String] = []
+## Каким путём открыто соединение: запись → промежуточные записи.
+var ways := {}
+## Сколько узлов подряд приняло вход в этой попытке, вместе с целью.
+var passed := 0
+## Узел, о котором говорит отказ: 0 — цель, дальше промежуточные по порядку. Незнакомый ключ находят раньше входа, поэтому это не всегда следующий за ответившими.
+var stop := 0
 ## Секунд с начала попытки.
 var elapsed := 0.0
 ## Открытые соединения: запись → BASIC или SHARED.
@@ -70,6 +84,7 @@ var core: RefCounted:
 	set(value):
 		core = value
 		core.link_event.connect(_on_event)
+		core.node_passed.connect(_on_node)
 		core.lost.connect(_on_lost)
 
 ## Узел → пароль или фраза для текущей попытки. После неё здесь ничего не остаётся.
@@ -99,11 +114,13 @@ func can_retry() -> bool:
 
 
 ## Просьба подключиться. Повтор той же цели до исхода ничего не меняет, другая цель отменяет прежнюю.
-func request(id: String) -> void:
-	if id.is_empty() or (pending() and target == id):
+## by — промежуточные записи. Без них работает собственный маршрут записи.
+func request(id: String, by: Array[String] = []) -> void:
+	if id.is_empty() or (pending() and target == id and hops == by):
 		return
-	if target != id:
+	if target != id or hops != by:
 		_release()
+	hops = by.duplicate()
 	_secrets = {}
 	_begin(id)
 
@@ -135,8 +152,10 @@ func installed(id: String) -> void:
 		return
 	if target != id:
 		_release()
+		hops.assign(ways.get(id, []))
 	sessions.erase(id)
 	_secrets = {}
+	passed = 0
 	serial += 1
 	target = id
 	reason = ""
@@ -150,12 +169,14 @@ func _begin(id: String) -> void:
 	target = id
 	reason = ""
 	elapsed = 0.0
+	passed = 0
+	stop = 0
 	if sessions.has(id):
 		_done(id)
 		return
 	_enter(CONNECTING)
 	if live():
-		core.api.connect_to(id, serial, _secrets)
+		core.api.connect_to(id, serial, _secrets, PackedStringArray(hops))
 
 
 func retry() -> void:
@@ -167,7 +188,7 @@ func retry() -> void:
 func again() -> void:
 	if target:
 		phase = ""
-		request(target)
+		request(target, hops)
 
 
 ## Ключ сервера подтверждён: вход продолжается с тем, что уже ввели.
@@ -178,7 +199,7 @@ func resume() -> void:
 
 ## Узнать ключ сервера. Уже введённый пароль нужен, если этот сервер стоит за другим.
 func ask_host_key() -> void:
-	core.api.ask_host_key(target, _secrets)
+	core.api.ask_host_key(target, _secrets, PackedStringArray(hops))
 
 
 ## Ключ не получен. Если для него нужен пароль промежуточного сервера, спрашиваем его, и вход идёт сначала.
@@ -194,13 +215,18 @@ func key_failed(data: Dictionary) -> bool:
 	if _secrets and data.error in ["authentication_failed", "identity"]:
 		_secrets = {}
 		reason = "secret_wrong"
+		stop = data.hop
+		passed = -1
 		changed.emit()
 		return true
 	# До сервера не дошли вовсе: дело не в ключе, и сверять пока нечего.
 	if reason == "unknown_host_key" and REASONS.has(data.error):
 		_secrets = {}
 		reason = data.error
-		phase = INTERRUPTED if reason in ["timeout", "link_lost"] else BLOCKED
+		stop = data.hop
+		# За ключом дошли до этого узла, значит, все перед ним впустили.
+		passed = -1
+		phase = INTERRUPTED if reason in ["timeout", "link_lost", "forward_failed"] else BLOCKED
 		changed.emit()
 		return true
 	return false
@@ -233,6 +259,12 @@ func close(id: String) -> void:
 		changed.emit()
 
 
+func _on_node(data: Dictionary) -> void:
+	if data.serial == serial and data.id == target and pending():
+		passed = data.passed
+		stepped.emit()
+
+
 func _on_event(data: Dictionary) -> void:
 	if data.serial != serial or data.id != target or not pending():
 		return
@@ -242,6 +274,7 @@ func _on_event(data: Dictionary) -> void:
 		secret_needed.emit({"id": data.id, "hop": data.hop, "node": data.node, "what": data.what, "wrong": false})
 		return
 	var known := _secrets.size() > 0
+	stop = data.get("hop", 0)
 	# С ключом сервера ещё разбираются: за промежуточным сервером с паролем его без пароля не узнать, и вход потом продолжится.
 	if not data.event in [CHECKING, LOADING, "unknown_host_key", "changed_host_key"]:
 		_secrets = {}
@@ -256,6 +289,8 @@ func _on_lost(id: String) -> void:
 		return
 	if not pending():
 		target = id
+		hops.assign(ways.get(id, []))
+		stop = 0
 		reason = "broken"
 		phase = INTERRUPTED
 	changed.emit()
@@ -270,10 +305,11 @@ func report(number: int, event: String) -> bool:
 		_enter(event)
 	elif event in [BASIC, SHARED]:
 		sessions[target] = event
+		ways[target] = hops.duplicate()
 		_done(target)
 	else:
 		reason = event if REASONS.has(event) else "link_lost"
-		phase = INTERRUPTED if reason in ["timeout", "link_lost"] else BLOCKED
+		phase = INTERRUPTED if reason in ["timeout", "link_lost", "forward_failed"] else BLOCKED
 		changed.emit()
 	return true
 

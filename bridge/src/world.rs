@@ -30,7 +30,7 @@ pub(crate) struct World {
     projects: Vec<Project>,
     editable: bool,
     /// Наблюдение идёт. Иначе сведения устарели.
-    fresh: bool,
+    pub(crate) fresh: bool,
     /// Клиент ещё не прочитал прошлое изменение.
     pub told: std::sync::atomic::AtomicBool,
 }
@@ -80,15 +80,9 @@ fn package(version: &Version) -> Result<Package, InstallError> {
     Ok(Package::Local { path, sha256 })
 }
 
-/// Более новый агент мог перевести мир в формат, которого старый не прочитает.
-fn newer(facts: &Facts, version: &Version) -> bool {
-    let installed = facts.release.as_deref().map(Version::parse);
-    matches!(installed, Some(Ok(installed)) if installed > *version)
-}
-
 /// Почему пакет этой версии сюда не поставить.
 fn trouble(facts: &Facts, version: &Version) -> &'static str {
-    if newer(facts, version) {
+    if facts.newer_than(version) {
         return "newer";
     }
     let refused = facts.check().err().or(package(version).err());
@@ -184,7 +178,10 @@ impl Engine {
             let done = async {
                 // С прошлой проверки агента мог обновить другой человек.
                 let facts = remote.install_facts(attempt).await;
-                if newer(&facts.map_err(|error| code(&error).1)?, &shared.version) {
+                if facts
+                    .map_err(|error| code(&error).1)?
+                    .newer_than(&shared.version)
+                {
                     return Err("newer");
                 }
                 let package = package(&shared.version).map_err(InstallError::code)?;

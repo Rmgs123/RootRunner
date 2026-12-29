@@ -1,15 +1,15 @@
 [
   {
     "id": "containers.running",
-    "output": "CONTAINER ID   IMAGE                  COMMAND                  CREATED      STATUS      PORTS                      NAMES\na1b2c3d4e5f6   nginx:1.27-alpine      \"/docker-entrypoint.…\"   4 days ago   Up 4 days   0.0.0.0:8080->80/tcp       demo-web\nb2c3d4e5f6a7   ghcr.io/demo/api:1.4   \"./api-server\"           4 days ago   Up 4 days   127.0.0.1:3000->3000/tcp   demo-api",
-    "read": "Сейчас работают два контейнера: demo-web на образе nginx:1.27-alpine (порт 8080 открыт на всех интерфейсах) и demo-api (порт 3000 привязан только к 127.0.0.1). Оба работают 4 дня.",
-    "caution": "Пустой список или отсутствие нужного контейнера здесь не означает, что он удалён: остановленные и упавшие контейнеры скрыты без флага -a."
+    "output": "CONTAINER ID   IMAGE                  COMMAND                  CREATED      STATUS                PORTS                      NAMES\na1b2c3d4e5f6   nginx:1.27-alpine      \"/docker-entrypoint.…\"   4 days ago   Up 4 days (healthy)   0.0.0.0:8080->80/tcp       demo-web\nb2c3d4e5f6a7   ghcr.io/demo/api:1.4   \"./api-server\"           4 days ago   Up 4 days             127.0.0.1:3000->3000/tcp   demo-api",
+    "read": "Наблюдается: работают два контейнера — demo-web (nginx:1.27-alpine, порт 8080 на всех интерфейсах, статус Up 4 days (healthy) с пройденным HEALTHCHECK) и demo-api (порт 3000 на 127.0.0.1, статус Up 4 days без настроенного HEALTHCHECK).",
+    "caution": "Нельзя заключить по одному статусу Up (как у demo-api), что приложение внутри здорово и отвечает: при сбое проверки здоровья появляется (unhealthy) или (health: starting). Пустой вывод не значит, что контейнеры удалены (остановленные скрыты без -a, а при цикле перезапуска статус меняется на Restarting), а ошибка сокета или недоступность демона не означают остановку контейнеров. Не выдавайте доступ к группе docker ради диагностики. Следующий безопасный шаг — проверить остановленные контейнеры через docker container ls -a --filter status=exited или состояние демона через systemctl is-active docker.service."
   },
   {
     "id": "containers.stopped",
     "output": "CONTAINER ID   IMAGE                  COMMAND            CREATED       STATUS                     PORTS     NAMES\nc3d4e5f6a7b8   ghcr.io/demo/api:1.4   \"./migrate --up\"   2 hours ago   Exited (1) 2 hours ago               demo-migrate",
-    "read": "Контейнер demo-migrate завершился 2 часа назад с кодом 1 (Exited (1)), что указывает на завершение с ошибкой, а не на штатный выход с кодом 0.",
-    "caution": "Фильтр status=exited не показывает контейнеры в статусах created (ни разу не запускались) или restarting (постоянно падают в цикле перезапуска)."
+    "read": "Наблюдается: контейнер demo-migrate завершился 2 часа назад со статусом Exited (1) — ненулевой код выхода указывает на завершение с ошибкой, в отличие от штатного Exited (0).",
+    "caution": "Нельзя заключить по одному коду Exited (1) точную причину падения приложения; фильтр status=exited также скрывает контейнеры в статусах created, dead и restarting (цикл повторного запуска). Если нужного контейнера нет ни среди запущенных, ни среди exited, проверьте общий список docker container ls -a или фильтр --filter status=restarting без перезапуска и изменения прав."
   },
   {
     "id": "containers.images",
@@ -20,19 +20,19 @@
   {
     "id": "containers.resource-snapshot",
     "output": "CONTAINER ID   NAME       CPU %     MEM USAGE / LIMIT   MEM %     NET I/O           BLOCK I/O        PIDS\na1b2c3d4e5f6   demo-web   0.45%     24.5MiB / 7.7GiB    0.31%     14.2MB / 38.6MB   4.1MB / 0B       5\nb2c3d4e5f6a7   demo-api   6.20%     184.2MiB / 7.7GiB   2.34%     52.8MB / 61.4MB   18.4MB / 2.6MB   14",
-    "read": "В разовом замере demo-api потребляет 6.20% CPU и 184.2MiB памяти при лимите 7.7GiB (весь объём ОЗУ хоста), а demo-web — 0.45% CPU и 24.5MiB.",
-    "caution": "Если для контейнера не задан явный лимит памяти, в колонке LIMIT показывается вся ОЗУ сервера (7.7GiB), а --no-stream даёт лишь один моментный снимок без коротких всплесков."
+    "read": "Наблюдается: в разовом замере demo-api потребляет 6.20% CPU и 184.2MiB памяти (в Linux без освобождаемого файлового кеша) при лимите 7.7GiB (весь объём ОЗУ хоста), а demo-web — 0.45% CPU и 24.5MiB.",
+    "caution": "Нельзя заключить по одному снимку --no-stream, что нет кратковременных пиков или что показания остаются актуальными спустя минуту; если лимит памяти не задан, в LIMIT указана вся ОЗУ хоста (7.7GiB), а пустой вывод означает отсутствие запущенных контейнеров. Следующий безопасный шаг — сверить общий запас памяти хоста через free -h и процессы через ps."
   },
   {
     "id": "containers.published-ports",
     "output": "80/tcp -> 0.0.0.0:8080\n80/tcp -> [::]:8080",
-    "read": "Внутренний порт 80/tcp контейнера demo-web опубликован на порту 8080 хоста по IPv4 (0.0.0.0) и IPv6 ([::]).",
-    "caution": "Наличие проброшенного порта показывает только настройку Docker: оно не гарантирует, что приложение внутри контейнера действительно слушает порт 80 или что трафик пропускает файрвол хоста."
+    "read": "Наблюдается: внутренний порт 80/tcp контейнера demo-web опубликован на порту 8080 хоста по IPv4 (0.0.0.0) и IPv6 ([::]).",
+    "caution": "Нельзя заключить по проброшенному порту, что приложение внутри слушает порт 80, прошло HEALTHCHECK или доступно сквозь файрвол хоста; пустой вывод возможен также у остановленного контейнера или в режиме сети host. Следующий безопасный шаг — проверить статус и здоровье контейнера в docker container ls."
   },
   {
     "id": "containers.compose-projects",
     "output": "NAME         STATUS       CONFIG FILES\ndemo-stack   running(2)   /srv/demo-stack/compose.yaml\ndemo-tools   exited(1)    /srv/demo-tools/compose.yaml",
-    "read": "На сервере обнаружены два проекта Compose: demo-stack с двумя работающими контейнерами и остановленный demo-tools с одним завершённым контейнером, а также пути к их файлам compose.yaml.",
-    "caution": "В список попадают только проекты, запущенные через Docker Compose с его метками; контейнеры, созданные вручную через docker run или удалённые через docker compose down, здесь не отобразятся."
+    "read": "Наблюдается: обнаружены два проекта Compose — demo-stack со статусом running(2) (два работающих контейнера) и остановленный demo-tools со статусом exited(1), а также пути к их файлам compose.yaml.",
+    "caution": "Нельзя заключить по running(2), что приложения внутри стека здоровы (healthy) и отвечают пользователям; пустой вывод не означает отсутствие контейнеров, так как сюда не попадают запущенные вручную через docker run или удалённые через down. При отказе доступа к сокету не меняйте права Docker — сначала безопасно проверьте статус демона через systemctl is-active docker.service."
   }
 ]

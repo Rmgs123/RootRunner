@@ -35,6 +35,16 @@ void fragment() {
 		mask = band(y / 0.42, 0.12);
 		icon = 1.0 - smoothstep(0.82 - w, 0.82, box);
 		energy = 1.1;
+	} else if (state == 3) {
+		tone = vec3(1.0, 0.045, 0.025);
+		mask = band(y / 0.17, 0.80);
+		icon = 1.0 - smoothstep(0.33 - w, 0.33, abs(abs(UV.x) - abs(y)));
+		energy = 1.2;
+	} else if (state >= 4) {
+		tone = state == 4 ? vec3(1.0, 0.61, 0.04) : vec3(0.12, 0.68, 0.92);
+		mask = band(y / 0.22, state == 6 ? 0.25 : 0.60);
+		icon = 1.0 - smoothstep(1.0 - w, 1.0, abs(UV.x) + abs(y));
+		energy = 1.0;
 	}
 	if (stale > 0.5) {
 		tone = mix(tone, vec3(0.5), 0.75);

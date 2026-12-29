@@ -2,32 +2,32 @@
   {
     "id": "services.service-status",
     "output": "● demo.service - Demo Worker Service\n     Loaded: loaded (/etc/systemd/system/demo.service; enabled; preset: enabled)\n     Active: active (running) since Thu 2026-12-24 09:10:00 UTC; 4 days ago\n   Main PID: 1234 (demo-worker)\n      Tasks: 4 (limit: 9416)\n     Memory: 490.6M (peak: 518.2M)\n        CPU: 18h 35min 10.420s\n     CGroup: /system.slice/demo.service\n             └─1234 /usr/local/bin/demo-worker --workers 4\n\nDec 28 14:18:41 demo-srv demo-worker[1234]: WARN upstream timeout after 30s\nDec 28 14:19:55 demo-srv demo-worker[1234]: INFO health check ok",
-    "read": "Служба demo.service включена в автозапуск (enabled), работает без перерыва 4 дня с PID 1234, использует 4 потока и 490.6M памяти. Внизу видны две последние строки её журнала.",
-    "caution": "Обычный пользователь без групп adm или systemd-journal увидит верхний блок статуса, но блок с последними строками журнала внизу будет скрыт — их отсутствие не означает, что служба не пишет логи."
+    "read": "Наблюдается: demo.service загружена и включена в автозапуск (enabled), работает 4 дня в состоянии active (running) с PID 1234, использует 4 потока и 490.6M памяти, а внизу показаны две последние строки журнала.",
+    "caution": "Нельзя заключить по одному active (running), что приложение отвечает клиентам, а отсутствие строк журнала внизу без групп adm или systemd-journal не означает, что служба не пишет логи. Если вместо running видно activating (auto-restart), служба зациклилась в перезапусках; если Unit ... could not be found — юнит отсутствует или имя введено с опечаткой. Не пересылайте строки журнала без проверки на секреты. Следующий безопасный шаг — посмотреть журнал службы через journalctl --no-pager -u demo.service -n 50."
   },
   {
     "id": "services.is-active",
     "output": "active",
-    "read": "Слово active подтверждает, что юнит demo.service запущен и активен прямо сейчас.",
-    "caution": "Статус active не означает, что служба включена в автозапуск после перезагрузки, а для одноразовых юнитов (Type=oneshot с RemainAfterExit) active может гореть даже без работающего процесса."
+    "read": "Наблюдается: слово active подтверждает, что юнит demo.service активен прямо сейчас (в иных случаях команда выводит inactive, failed, activating или deactivating).",
+    "caution": "Нельзя заключить по active, что включён автозапуск или что приложение отвечает (у Type=oneshot с RemainAfterExit статус active держится без процесса); слово inactive выводится как для остановленной службы, так и для несуществующего юнита, а при цикле перезапусков появляется activating. Следующий безопасный шаг — открыть полную сводку через systemctl --no-pager status demo.service."
   },
   {
     "id": "services.is-enabled",
     "output": "enabled",
-    "read": "Ответ enabled означает, что для demo.service настроены ссылки автозапуска и служба поднимется при следующей загрузке сервера.",
-    "caution": "Включённый автозапуск (enabled) не гарантирует, что служба работает прямо сейчас — она могла быть остановлена вручную или упасть, поэтому текущую работу проверяют через is-active или status."
+    "read": "Наблюдается: ответ enabled означает, что для demo.service настроены ссылки автозапуска при старте сервера (отключённый автозапуск даёт disabled, блокировка — masked).",
+    "caution": "Нельзя заключить по enabled или disabled, работает ли служба прямо сейчас и не завершилась ли она со сбоем (failed): автозапуск и текущая активность независимы. Следующий безопасный шаг — проверить состояние командой systemctl is-active demo.service или systemctl --no-pager status demo.service."
   },
   {
     "id": "services.running-services",
     "output": "  UNIT                      LOAD   ACTIVE SUB     DESCRIPTION\n  demo.service              loaded active running Demo Worker Service\n  nginx.service             loaded active running A high performance web server\n  postgresql.service        loaded active running PostgreSQL RDBMS\n  ssh.service               loaded active running OpenBSD Secure Shell server\n  systemd-journald.service  loaded active running Journal Service\n\n5 loaded units listed.",
-    "read": "Показан сокращённый список запущенных служб (на реальном сервере Ubuntu их обычно несколько десятков): у каждой в столбцах ACTIVE и SUB стоит active / running.",
-    "caution": "Команда показывает только службы в состоянии running: остановленные, упавшие и успешно завершившиеся одноразовые сервисы (exited) сюда не попадают."
+    "read": "Наблюдается: сокращённый список запущенных служб (на реальном сервере Ubuntu их обычно несколько десятков), у каждой в столбцах ACTIVE и SUB указано active / running.",
+    "caution": "Нельзя заключить по отсутствию службы в этом списке, что она сломана: сюда не попадают остановленные (inactive), отключённые (disabled), упавшие (failed), зацикленные в перезапусках (activating) и завершившиеся одноразовые (exited) сервисы. Следующий безопасный шаг — проверить конкретный юнит через systemctl --no-pager status demo.service."
   },
   {
     "id": "services.failed-units",
     "output": "  UNIT              LOAD   ACTIVE SUB    DESCRIPTION\n● demo-sync.service loaded failed failed Demo Periodic Sync\n\n1 loaded units listed.",
-    "read": "В системе есть одна служба со сбоем — demo-sync.service в состоянии failed; именно её стоит проверять первой в статусе и журнале.",
-    "caution": "Если выводится 0 loaded units listed, это говорит только об отсутствии упавших юнитов systemd: служба, которая зациклилась в перезапусках (activating) или просто выключена (inactive), здесь не появится."
+    "read": "Наблюдается: в системе один юнит в состоянии сбоя — demo-sync.service со статусом failed в столбцах ACTIVE и SUB.",
+    "caution": "Нельзя заключить по строке 0 loaded units listed, что все нужные сервисы работают: отключённая (inactive/disabled), ненайденная или постоянно перезапускающаяся (activating (auto-restart)) служба сюда не попадает. Следующий безопасный шаг — проверить конкретный юнит через systemctl --no-pager status demo.service и записи журнала за последний час."
   },
   {
     "id": "services.list-timers",

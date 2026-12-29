@@ -305,7 +305,7 @@ pub fn prepare_paste_bytes(
                     normalized.push(0x1B);
                 }
             }
-            c if c.is_control() => {
+            c if is_control_or_invisible_paste_char(c) => {
                 contains_control = true;
                 let mut buf = [0u8; 4];
                 normalized.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
@@ -355,4 +355,20 @@ pub fn prepare_paste_bytes(
         needs_confirmation,
         warnings,
     })
+}
+
+/// Управляющие (C0/C1) и невидимые/BiDi-знаки форматирования Unicode, которые
+/// визуально незаметны или искажают отображение строки и требуют подтверждения вставки.
+fn is_control_or_invisible_paste_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}' // Soft Hyphen
+            | '\u{061C}' // Arabic Letter Mark
+            | '\u{200B}'..='\u{200F}' // ZWSP, ZWNJ, ZWJ, LRM, RLM
+            | '\u{2028}'..='\u{202E}' // Line/Paragraph Separators, BiDi LRE..RLO
+            | '\u{2060}'..='\u{2064}' // Word Joiner & invisible operators
+            | '\u{2066}'..='\u{2069}' // BiDi Isolates LRI..PDI
+            | '\u{FEFF}' // BOM / ZWNBSP
+        )
 }

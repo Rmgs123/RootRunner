@@ -7,7 +7,10 @@ uniform float edge = 0.02;
 uniform float softness = 0.10;
 uniform float cutoff = 0.0;
 uniform float unlit_mix = 0.0;
+// Показывать изнанку всей ткани. Нужно широким штанинам: в согнутом колене их складка вывернута.
+uniform bool inside = false;
 #include "res://shaders/cloth.gdshaderinc"
+#include "res://shaders/vanish.gdshaderinc"
 varying vec3 outside;
 
 void vertex() {
@@ -16,6 +19,9 @@ void vertex() {
 }
 
 void fragment() {
+	if (vanished(FRAGCOORD.xy)) {
+		discard;
+	}
 	// Свет считается по гладкой нормали, обращённой к зрителю: вывернутый складкой треугольник не темнеет.
 	vec3 smooth_normal = normalize(outside);
 	NORMAL = dot(smooth_normal, VIEW) < 0.0 && !FRONT_FACING ? -smooth_normal : smooth_normal;

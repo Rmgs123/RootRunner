@@ -1,0 +1,55 @@
+{
+  "schema": "rootrunner.hub-demo.v1",
+  "demo": true,
+  "as_of": "2026-03-16T10:00:00Z",
+  "profiles": [
+    {
+      "id": "home-office",
+      "name": "Офис",
+      "address": "demo@office.example.invalid:22",
+      "route": "Напрямую",
+      "state": "fresh",
+      "checked_at": "2026-03-16T09:58:10Z"
+    },
+    {
+      "id": "home-base",
+      "name": "База",
+      "address": "demo@base.example.invalid:22",
+      "route": "Напрямую",
+      "state": "fresh",
+      "checked_at": "2026-03-16T09:41:00Z"
+    },
+    {
+      "id": "home-studio",
+      "name": "Студия",
+      "address": "builder@studio.example.invalid:2222",
+      "route": "Напрямую",
+      "state": "unknown",
+      "checked_at": null
+    },
+    {
+      "id": "home-archive",
+      "name": "Архив",
+      "address": "demo@archive.example.invalid:22",
+      "route": "Напрямую",
+      "state": "stale",
+      "checked_at": "2026-03-15T08:25:00Z"
+    },
+    {
+      "id": "home-relay",
+      "name": "Шлюз площадки",
+      "address": "demo@relay.example.invalid:22",
+      "route": "Напрямую",
+      "state": "stale",
+      "checked_at": "2026-03-16T06:10:00Z"
+    },
+    {
+      "id": "home-lab",
+      "name": "Лаборатория",
+      "address": "demo@lab.example.invalid:22",
+      "route": "Напрямую",
+      "state": "unknown",
+      "checked_at": null
+    }
+  ]
+}
