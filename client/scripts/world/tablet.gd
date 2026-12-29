@@ -70,15 +70,19 @@ func _process(_dt: float) -> void:
 	elif motion._act_weight < 0.3 or motion._act_last != ACT:
 		visible = false
 		return
+	global_transform = grip(motion, motion.eye_at(player.avatar.eye), player.body_yaw)
+
+
+## Где планшет относительно поднятых рук. Другим участникам он нужен без экрана, см. figure.gd.
+static func grip(motion: RefCounted, eye: Vector3, body_yaw: float) -> Transform3D:
 	var out: Transform3D = motion._world
 	var left: Vector3 = out * (motion._g["LeftHand"] as Transform3D).origin
 	var right: Vector3 = out * (motion._g["RightHand"] as Transform3D).origin
-	var eye: Vector3 = motion.eye_at(player.avatar.eye)
-	var ahead := Basis(Vector3.UP, player.body_yaw) * Vector3.FORWARD
+	var ahead := Basis(Vector3.UP, body_yaw) * Vector3.FORWARD
 	var centre := (left + right) * 0.5 + ahead * 0.085 + Vector3(0, 0.045, 0)
 	var z := (eye - centre).normalized()
 	var x := (right - left).normalized()
 	x = (x - z * x.dot(z)).normalized()
 	# Пока руки не поднялись, планшет ещё не виден целиком: он вырастает из ладоней.
 	var grown := smoothstep(0.25, 0.85, motion._act_weight)
-	global_transform = Transform3D(Basis(x, z.cross(x), z).scaled(Vector3.ONE * maxf(grown, 0.01)), centre)
+	return Transform3D(Basis(x, z.cross(x), z).scaled(Vector3.ONE * maxf(grown, 0.01)), centre)

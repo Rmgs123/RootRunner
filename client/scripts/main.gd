@@ -13,6 +13,8 @@ const DarkRoom := preload("res://scripts/world/dark_room.gd")
 const Tablet := preload("res://scripts/world/tablet.gd")
 const Core := preload("res://scripts/core.gd")
 const Feeds := preload("res://scripts/feeds.gd")
+const Crowd := preload("res://scripts/crowd.gd")
+const People := preload("res://scripts/people.gd")
 
 const HOME := HomeRoom.HOME
 const LOBBY := HomeRoom.LOBBY
@@ -55,6 +57,8 @@ var _touch := ""
 ## Запись → её экраны и терминалы. Смена комнаты их не закрывает.
 var _feeds := {}
 var _tablet := Tablet.new()
+## Другие участники.
+var crowd := Crowd.new()
 ## Только что сохранённая запись: выбирается, как только появится в списке.
 var _saved := ""
 ## Форма открыта из списка серверов и вернётся в него.
@@ -79,6 +83,16 @@ func _ready() -> void:
 	hud.bind(player, hub, link)
 	add_child(_tablet)
 	_tablet.setup(player)
+	add_child(crowd)
+	crowd.setup(core, link, player)
+	crowd.said.connect(func(text: String) -> void: hud.say(text, 3.0))
+	hud.people.follow.connect(func(where: String, project_name: String) -> void:
+		if where != place or project_name != project:
+			go(where, target, "start", project_name))
+	hud.inventory.looks.connect(func(title: String, tint: int) -> void:
+		People.keep(title, tint)
+		player.avatar.paint(People.colour(tint))
+		crowd.look(title, tint))
 	hud.list.entered.connect(enter)
 	hud.list.left.connect(leave)
 	link.ready.connect(_arrive)
@@ -194,6 +208,7 @@ func open(where: String, id := "", spawn := "start", project_name := "") -> void
 	var entry: Array = room.spawns.get(spawn, room.spawns.start)
 	player.pitch = 0.0
 	player.place(entry[0], entry[1])
+	crowd.enter(room, target, Crowd.word(where, project))
 	_spot = ""
 	_touch = ""
 	hud.prompt({})
@@ -407,6 +422,8 @@ func places() -> Array[Dictionary]:
 		out[k].sign = str(out[k].floor).replace("-", "−")
 		out[k].order = k
 	out.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return a.floor > b.floor if a.floor != b.floor else a.order < b.order)
+	if link.sessions.get(target) == Link.SHARED:
+		out.append({"kind": "people", "sign": "P", "title": "Кто здесь", "note": "Участники на этом сервере, приглашение и доступ"})
 	if core.live:
 		if feeds.editable:
 			out.append({"kind": "project", "sign": "+", "title": "Добавить проект", "note": "Комната для проекта на этом сервере"})
@@ -454,6 +471,8 @@ func act(spot: Dictionary) -> void:
 			hud.install.show_for(hub.find(target))
 		"project":
 			hud.project.show_project(hub.find(target), feeds_of(target).overview.find(spot.get("name", "")))
+		"people":
+			people()
 		"wardrobe":
 			hud.wardrobe.show_stand(room.stand)
 		"seat":
@@ -462,6 +481,14 @@ func act(spot: Dictionary) -> void:
 			player.stand()
 		"gesture":
 			player.gesture(spot.gesture)
+
+
+## Список участников есть только у общего мира.
+func people() -> void:
+	if link.sessions.get(target) == Link.SHARED:
+		hud.people.show_people(hub.find(target), Crowd.word(place, project))
+	else:
+		hud.say("Список участников есть в мире сервера, где установлен RootRunner", 3.0)
 
 
 ## Список жестов. Сидя и на ходу остаются только подходящие.
@@ -481,6 +508,7 @@ func _process(dt: float) -> void:
 	_keep_up(dt)
 	link.tick(dt)
 	player.avatar.motion.typing = hud.screen.typing()
+	crowd.terminal = _typing_into() != null
 	if _saved and not hub.find(_saved).is_empty():
 		hub.select(_saved)
 		_saved = ""
@@ -573,6 +601,9 @@ func _unhandled_input(event: InputEvent) -> void:
 		tablet()
 	elif player.active and event.is_action_pressed("files"):
 		files()
+	elif player.active and event.is_action_pressed("people"):
+		people()
+		get_viewport().set_input_as_handled()
 	elif player.active and event.is_action_pressed("go_home"):
 		travel()
 	elif player.active and event.is_action_pressed("sit"):

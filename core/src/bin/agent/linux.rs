@@ -19,7 +19,7 @@ use std::{
 
 use rootrunner_core::{
     Version,
-    agent::{Agent, Service},
+    agent::{Access, Agent, Service, local::DENIED},
 };
 use rustix::process::geteuid;
 use tokio::{
@@ -28,6 +28,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
+mod accounts;
 mod local;
 mod machine;
 mod policy;
@@ -42,7 +43,8 @@ const USAGE: &str = "usage:
       STAGE is queued, applying, checking, healthy or failed
   rootrunner-agent version
 used by the service itself:
-  init DATA | grant DATA UID | serve DATA RUN | bridge RUN";
+  init DATA | serve DATA RUN | bridge RUN | access DATA
+  grant DATA UID [viewer] | revoke DATA UID";
 
 pub fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -63,7 +65,21 @@ pub fn run() -> Result<()> {
         }
         [cmd, data, uid] if cmd == "grant" => {
             let data = directory(Path::new(data), 0o700)?;
-            policy::grant(&data.join("access.json"), text(uid)?.parse()?)
+            let access = Some(Access::EditLayout);
+            policy::grant(&data.join("access.json"), text(uid)?.parse()?, access)
+        }
+        [cmd, data, uid, role] if cmd == "grant" && role == "viewer" => {
+            let data = directory(Path::new(data), 0o700)?;
+            let access = Some(Access::View);
+            policy::grant(&data.join("access.json"), text(uid)?.parse()?, access)
+        }
+        [cmd, data, uid] if cmd == "revoke" => {
+            let data = directory(Path::new(data), 0o700)?;
+            policy::grant(&data.join("access.json"), text(uid)?.parse()?, None)
+        }
+        [cmd, data] if cmd == "access" => {
+            let data = directory(Path::new(data), 0o700)?;
+            policy::print(&data.join("access.json"))
         }
         [cmd, dir] if cmd == "bridge" => bridge(Path::new(dir)),
         [cmd, data] if cmd == "init" => {
@@ -101,7 +117,19 @@ fn directory(dir: &Path, mode: u32) -> Result<&Path> {
 // OpenSSH runs this command as the authenticated Unix user. There is no
 // identity header. Only the daemon interprets frames and opens the database.
 fn bridge(runtime: &Path) -> Result<()> {
-    let mut socket = UnixStream::connect(runtime.join(SOCKET))?;
+    let mut socket = match UnixStream::connect(runtime.join(SOCKET)) {
+        // Not in the group: nobody has invited this account. Without an answer
+        // the client would take the agent for a broken one.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let mut length = [0; 4];
+            io::stdin().read_exact(&mut length)?;
+            let hello = u64::from(u32::from_be_bytes(length)).min(4096);
+            io::copy(&mut io::stdin().take(hello), &mut io::sink())?;
+            io::stdout().write_all(DENIED)?;
+            return Ok(io::stdout().flush()?);
+        }
+        socket => socket?,
+    };
     let mut input = socket.try_clone()?;
     thread::spawn(move || {
         let _ = io::copy(&mut io::stdin().lock(), &mut input);
@@ -145,7 +173,9 @@ async fn serve(data: &Path, runtime: &Path, version: Version) -> Result<()> {
     let _socket_lock = lock(runtime)?;
     let service = Service::new(Agent::open(&data.join("world.db"), version)?);
     let mut sampler = machine::Sampler::new();
-    let service = service.with_machine(move || sampler.read());
+    let service = service
+        .with_machine(move || sampler.read())
+        .with_accounts(accounts::name);
     let path = data.join("access.json");
     let mut grants = policy::load(&path)?;
     let mut reload = signal(SignalKind::hangup())?;
@@ -195,8 +225,9 @@ async fn serve(data: &Path, runtime: &Path, version: Version) -> Result<()> {
     Ok(())
 }
 
-// Each client holds two channels: edits and the watch. Keep one user's slow
-// or orphaned channels from using up all slots.
+// Each client holds three channels, for edits, the watch and people, and one
+// more per additional login. A shared account counts as one user. Keep one
+// user's slow or orphaned channels from using up all slots.
 // Only the accept loop owns this table. Dropping a task releases both permits.
 struct Slots {
     all: Arc<Semaphore>,
@@ -206,13 +237,13 @@ struct Slots {
 impl Slots {
     fn new() -> Self {
         Self {
-            all: Arc::new(Semaphore::new(128)),
+            all: Arc::new(Semaphore::new(384)),
             users: BTreeMap::new(),
         }
     }
 
     fn acquire(&mut self, uid: u32) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
-        const PER_USER: usize = 16;
+        const PER_USER: usize = 48;
         let all = self.all.clone().try_acquire_owned().ok()?;
         self.users
             .retain(|_, slots| slots.available_permits() != PER_USER);
@@ -233,7 +264,7 @@ mod tests {
         let mut slots = Slots::new();
         let mut held = Vec::new();
         for uid in 1..=8 {
-            for _ in 0..16 {
+            for _ in 0..48 {
                 held.push(slots.acquire(uid).unwrap());
             }
             assert!(slots.acquire(uid).is_none());

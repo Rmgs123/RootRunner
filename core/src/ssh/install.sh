@@ -232,6 +232,36 @@ WantedBy=multi-user.target
 UNIT
 }
 
+# --- people -----------------------------------------------------------------
+
+# Everything below needs a working service: it applies the new list at once.
+people_ready() {
+    [ -e "$DATA/access.json" ] && account_is_ours && systemctl is-active --quiet "$SERVICE" || fail service
+}
+
+# Somebody who can log in: root and ordinary accounts with a real shell.
+can_log_in() { # UID shell
+    case $2 in
+        */nologin | */false | '') return 1 ;;
+    esac
+    [ "$1" = 0 ] || { [ "$1" -ge 1000 ] && [ "$1" -lt 65534 ]; }
+}
+
+in_group() { # name
+    id -nG -- "$1" | tr ' ' '\n' | grep -qxF "$ACCOUNT"
+}
+
+member_of() { # UID, sets member
+    member=$(getent passwd "$1" | cut -d: -f1)
+    case $member in
+        '' | -* | *[!A-Za-z0-9_.-]*) return 1 ;;
+    esac
+}
+
+apply_access() {
+    systemctl reload "$SERVICE" && sleep 1 && systemctl is-active --quiet "$SERVICE"
+}
+
 # --- commands ---------------------------------------------------------------
 
 rr_install() { # release|local, URL or upload directory, SHA-256, version
@@ -375,6 +405,68 @@ rr_remove() {
     # The client takes this directory for an installed agent: it goes last.
     rm -rf "$PROGRAM" || fail failed
     [ -z "$stage" ] || rm -rf "$stage"
+    say 'done'
+    exit 0
+}
+
+# One line per account: UID, editor, viewer or none, name.
+rr_people() {
+    begin
+    people_ready
+    say "you ${SUDO_UID:-0}"
+    stage=$(mktemp -d /opt/.rootrunner-XXXXXX) || fail failed
+    as_agent "$AGENT" access "$DATA" >"$stage/access" || fail service
+    getent passwd >"$stage/accounts"
+    while IFS=: read -r member password uid gid about home shell; do
+        role=$(awk -v uid="$uid" '$1 == uid {print $2}' "$stage/access")
+        [ -n "$role" ] || can_log_in "$uid" "$shell" || continue
+        member_of "$uid" || continue
+        # Listed but not in the group, or the reverse, does not open the world.
+        [ "$uid" = 0 ] || in_group "$member" || role=
+        say "person $uid ${role:-none} $member"
+    done <"$stage/accounts"
+    # Deleted accounts keep their line until somebody takes it away.
+    while read -r uid role; do
+        cut -d: -f3 "$stage/accounts" | grep -qxF "$uid" || say "person $uid $role"
+    done <"$stage/access"
+    rm -rf "$stage"
+    say 'done'
+    exit 0
+}
+
+rr_invite() { # UID, editor or viewer
+    begin
+    people_ready
+    uid=$1
+    member_of "$uid" && can_log_in "$uid" "$(getent passwd "$uid" | cut -d: -f7)" || fail no_account
+    [ "$uid" != "${SUDO_UID:-0}" ] || fail yourself
+    trap '' INT TERM
+    added=
+    if [ "$uid" != 0 ] && ! in_group "$member"; then
+        usermod -aG "$ACCOUNT" "$member" || fail failed
+        added=1
+    fi
+    set -- "$uid" $([ "$2" = viewer ] && echo viewer)
+    if ! as_agent "$AGENT" grant "$DATA" "$@"; then
+        [ -z "$added" ] || gpasswd -d "$member" "$ACCOUNT"
+        fail service
+    fi
+    apply_access || fail service
+    say 'done'
+    exit 0
+}
+
+rr_dismiss() { # UID
+    begin
+    people_ready
+    uid=$1
+    [ "$uid" != "${SUDO_UID:-0}" ] || fail yourself
+    trap '' INT TERM
+    # The list first: it closes the world for open connections at once.
+    as_agent "$AGENT" revoke "$DATA" "$uid" && apply_access || fail service
+    if [ "$uid" != 0 ] && member_of "$uid" && in_group "$member"; then
+        gpasswd -d "$member" "$ACCOUNT" || fail failed
+    fi
     say 'done'
     exit 0
 }

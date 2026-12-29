@@ -1,0 +1,550 @@
+//! Who is on this server now. Everything here lives in memory: a restart of the
+//! agent or a lost connection forgets it, and nothing reaches the database.
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::watch,
+    time::{Instant, sleep, timeout, timeout_at},
+};
+
+use super::{
+    Grant, projects,
+    wire::{self, Refusal, Request, Response},
+};
+
+/// People of one server, all accounts together.
+pub(crate) const MAX_PEOPLE: usize = 128;
+/// At most this often one channel hears about movement.
+const PACE: Duration = Duration::from_millis(80);
+/// Something is sent at least this often, so that the client notices a dead line.
+const PULSE: Duration = Duration::from_secs(3);
+/// Without news a person is shown as faded and then disappears.
+const QUIET: Duration = Duration::from_secs(6);
+const GONE: Duration = Duration::from_secs(20);
+
+/// What a client says about its user. The account is never part of it: the
+/// server knows it from the socket.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Presence {
+    /// Chosen by the person, may be empty.
+    pub name: String,
+    /// Number of the jacket colour.
+    pub tint: u8,
+    /// `lobby`, `server`, `project:NAME`, or empty outside of this building.
+    pub place: String,
+    /// Works in a terminal. Never says in which one or what is typed.
+    pub terminal: bool,
+    pub stance: Option<Stance>,
+}
+
+/// Where the figure is. Relative to the room, only for others in that room.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stance {
+    pub at_mm: [i32; 3],
+    /// Body, then where the person looks: turn and tilt. Tenths of a degree.
+    pub yaw: i16,
+    pub look: [i16; 2],
+    pub low: bool,
+    pub typing: bool,
+    /// Number of the seat in this room, already while the person walks up to it.
+    pub seat: Option<u16>,
+    pub sat: bool,
+    /// The gesture that is going on, or empty. The counter grows with each one.
+    pub act: String,
+    pub acts: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Person {
+    /// One per channel: two people may share an account.
+    pub id: u64,
+    pub account: String,
+    pub you: bool,
+    /// No news for some seconds.
+    pub quiet: bool,
+    pub about: Presence,
+}
+
+/// Direction marks and invisible characters could disguise one name as another.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+impl Presence {
+    pub fn valid(&self) -> bool {
+        let name = self.name.chars().count() <= 32
+            && self.name.trim() == self.name
+            && !self.name.chars().any(|c| c.is_control() || invisible(c));
+        let place = match self.place.strip_prefix("project:") {
+            Some(project) => projects::token(project),
+            None => matches!(self.place.as_str(), "" | "lobby" | "server"),
+        };
+        name && place && self.stance.as_ref().is_none_or(Stance::valid)
+    }
+}
+
+impl Stance {
+    fn valid(&self) -> bool {
+        self.at_mm.iter().all(|v| v.unsigned_abs() <= 1_000_000)
+            && [self.yaw, self.look[0], self.look[1]]
+                .iter()
+                .all(|v| v.unsigned_abs() <= 1800)
+            && self.act.len() <= 16
+            && self.act.bytes().all(|c| c.is_ascii_lowercase())
+    }
+}
+
+#[cfg(any(feature = "ssh", test))]
+impl Person {
+    pub(crate) fn valid(&self) -> bool {
+        projects::label(&self.account, 64) && self.about.valid()
+    }
+}
+
+struct Guest {
+    uid: u32,
+    mark: u64,
+    account: String,
+    heard: Instant,
+    /// Absent until the first word.
+    about: Option<Presence>,
+}
+
+#[derive(Default)]
+struct Table {
+    last: u64,
+    guests: BTreeMap<u64, Guest>,
+}
+
+type Accounts = Arc<dyn Fn(u32) -> Option<String> + Send + Sync>;
+
+#[derive(Clone)]
+pub(super) struct People {
+    table: Arc<Mutex<Table>>,
+    changed: watch::Sender<()>,
+    accounts: Accounts,
+}
+
+impl People {
+    pub(super) fn new(accounts: Accounts) -> Self {
+        Self {
+            table: Arc::default(),
+            changed: watch::channel(()).0,
+            accounts,
+        }
+    }
+
+    fn table(&self) -> MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn enter(&self, uid: u32, mark: u64) -> Option<Seat> {
+        let account = (self.accounts)(uid)
+            .filter(|name| projects::label(name, 64))
+            .unwrap_or_else(|| format!("uid {uid}"));
+        let mut table = self.table();
+        // The same program came back before its old line was given up.
+        table
+            .guests
+            .retain(|_, guest| guest.uid != uid || guest.mark != mark);
+        if table.guests.len() >= MAX_PEOPLE {
+            return None;
+        }
+        table.last += 1;
+        let id = table.last;
+        let guest = Guest {
+            uid,
+            mark,
+            account,
+            heard: Instant::now(),
+            about: None,
+        };
+        table.guests.insert(id, guest);
+        drop(table);
+        self.changed.send_replace(());
+        Some(Seat {
+            people: self.clone(),
+            id,
+        })
+    }
+
+    /// Runs one channel until either side ends it.
+    pub(super) async fn attend(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin,
+        grant: &Grant,
+        mark: u64,
+    ) -> io::Result<()> {
+        let (mut input, mut output) = tokio::io::split(stream);
+        let Some(seat) = self.enter(grant.uid, mark) else {
+            let reason = Refusal::Full;
+            return wire::reply(&mut output, &Response::Refused { reason }).await;
+        };
+        let listen = async {
+            loop {
+                let request = timeout(GONE, wire::read_request(&mut input))
+                    .await
+                    .map_err(|_| io::ErrorKind::TimedOut)??;
+                match request {
+                    Request::Here { about } if about.valid() => seat.say(about),
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                }
+            }
+        };
+        let tell = async {
+            let mut changed = self.changed.subscribe();
+            let mut revoked = grant.revoked.subscribe();
+            let mut told = BTreeMap::new();
+            let mut sent: Option<Instant> = None;
+            loop {
+                if !grant.active() {
+                    return wire::reply(&mut output, &Response::Denied).await;
+                }
+                changed.borrow_and_update();
+                // Replaced by a newer channel of the same program.
+                let Some((people, gone)) = seat.news(&mut told) else {
+                    return Ok(());
+                };
+                let due = sent.is_none_or(|at| at.elapsed() >= PULSE);
+                if due || !people.is_empty() || !gone.is_empty() {
+                    // A slow line gets fewer and always the latest positions.
+                    wire::reply(&mut output, &Response::People { people, gone }).await?;
+                    sent = Some(Instant::now());
+                    sleep(PACE).await;
+                }
+                // Silence of others is not an event, so look once a second.
+                let next = Instant::now() + Duration::from_secs(1);
+                tokio::select! {
+                    _ = timeout_at(next, changed.changed()) => {}
+                    _ = revoked.changed() => {}
+                }
+            }
+        };
+        tokio::select! {
+            ended = listen => ended,
+            ended = tell => ended,
+        }
+    }
+}
+
+/// Leaves the table together with its channel.
+struct Seat {
+    people: People,
+    id: u64,
+}
+
+impl Seat {
+    fn say(&self, about: Presence) {
+        let mut table = self.people.table();
+        let Some(guest) = table.guests.get_mut(&self.id) else {
+            return;
+        };
+        let back = guest.heard.elapsed() >= QUIET;
+        guest.heard = Instant::now();
+        // A pulse repeats the same words and wakes nobody.
+        if back || guest.about.as_ref() != Some(&about) {
+            guest.about = Some(about);
+            drop(table);
+            self.people.changed.send_replace(());
+        }
+    }
+
+    /// What this channel has not heard yet. None when it was replaced.
+    fn news(&self, told: &mut BTreeMap<u64, Person>) -> Option<(Vec<Person>, Vec<u64>)> {
+        let table = self.people.table();
+        let own = table.guests.get(&self.id)?;
+        let here = own.about.as_ref().map_or("", |about| &about.place);
+        let mut people = Vec::new();
+        for (&id, guest) in &table.guests {
+            let Some(about) = &guest.about else { continue };
+            let mut about = about.clone();
+            if id == self.id || here.is_empty() || about.place != here {
+                about.stance = None;
+            }
+            let person = Person {
+                id,
+                account: guest.account.clone(),
+                you: id == self.id,
+                quiet: guest.heard.elapsed() >= QUIET,
+                about,
+            };
+            if told.get(&id) != Some(&person) {
+                told.insert(id, person.clone());
+                people.push(person);
+            }
+        }
+        let mut gone = Vec::new();
+        told.retain(|id, _| {
+            let stays = table.guests.contains_key(id);
+            if !stays {
+                gone.push(*id);
+            }
+            stays
+        });
+        Some((people, gone))
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.people.table().guests.remove(&self.id);
+        self.people.changed.send_replace(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Version,
+        agent::{Access, Agent, Service},
+    };
+    use tokio::io::DuplexStream;
+
+    struct Line(DuplexStream);
+
+    impl Line {
+        async fn say(&mut self, about: Presence) {
+            wire::say(&mut self.0, &Request::Here { about })
+                .await
+                .unwrap();
+        }
+
+        /// Skips pulses.
+        async fn hear(&mut self) -> (Vec<Person>, Vec<u64>) {
+            loop {
+                match wire::hear(&mut self.0).await.unwrap() {
+                    Response::People { people, gone } if people.is_empty() && gone.is_empty() => {}
+                    Response::People { people, gone } => return (people, gone),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+    }
+
+    fn building() -> (tempfile::TempDir, Service) {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Agent::create(&dir.path().join("shared.db"), Version::new(1, 2, 3)).unwrap();
+        let service =
+            Service::new(agent).with_accounts(|uid| (uid == 1001).then(|| "anna".to_owned()));
+        (dir, service)
+    }
+
+    async fn come(service: &Service, grant: &Grant, mark: u64) -> Line {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (service, grant) = (service.clone(), grant.clone());
+        tokio::spawn(async move {
+            let _ = service.serve_with_grant(server, Some(grant)).await;
+        });
+        let hello = Request::Hello {
+            release: "1.2.3".into(),
+        };
+        wire::exchange(&mut client, &hello).await.unwrap();
+        wire::say(&mut client, &Request::Attend { mark })
+            .await
+            .unwrap();
+        Line(client)
+    }
+
+    fn at(place: &str, x: i32) -> Presence {
+        Presence {
+            name: "Аня".into(),
+            tint: 2,
+            place: place.into(),
+            terminal: false,
+            stance: Some(Stance {
+                at_mm: [x, 0, 0],
+                ..Stance::default()
+            }),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_position_reaches_only_people_in_the_same_room() {
+        let (_dir, service) = building();
+        let (anna, ivan) = (
+            Grant::new(1001, Access::EditLayout),
+            Grant::new(1002, Access::View),
+        );
+        let mut first = come(&service, &anna, 1).await;
+        first.say(at("lobby", 5)).await;
+        let (people, _) = first.hear().await;
+        assert!(people[0].you && people[0].about.stance.is_none());
+        assert_eq!(people[0].account, "anna");
+
+        let mut second = come(&service, &ivan, 1).await;
+        second.say(at("project:shop", 7)).await;
+        let mut seen = BTreeMap::new();
+        while seen.len() < 2 {
+            for person in second.hear().await.0 {
+                seen.insert(person.account.clone(), person);
+            }
+        }
+        // Without an account name there is at least a number.
+        assert!(seen["uid 1002"].you);
+        assert_eq!(seen["anna"].about.place, "lobby");
+        assert!(seen["anna"].about.stance.is_none());
+
+        second.say(at("lobby", 7)).await;
+        loop {
+            let (people, _) = second.hear().await;
+            if let Some(anna) = people.iter().find(|p| !p.you) {
+                assert_eq!(anna.about.stance.as_ref().unwrap().at_mm[0], 5);
+                break;
+            }
+        }
+        // Many steps collapse into the latest one.
+        for x in 0..50 {
+            first.say(at("lobby", x)).await;
+        }
+        let mut frames = 0;
+        loop {
+            let (people, _) = second.hear().await;
+            frames += 1;
+            if let Some(stance) = &people[0].about.stance
+                && stance.at_mm[0] == 49
+            {
+                break;
+            }
+        }
+        assert!(frames <= 3, "{frames}");
+        drop(first);
+        let (people, gone) = second.hear().await;
+        assert!(people.is_empty());
+        assert_eq!(gone.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_fades_then_removes_and_a_return_leaves_no_double() {
+        let (_dir, service) = building();
+        let (anna, ivan) = (
+            Grant::new(1001, Access::View),
+            Grant::new(1002, Access::View),
+        );
+        let mut lost = come(&service, &anna, 7).await;
+        lost.say(at("lobby", 1)).await;
+        let mut watcher = come(&service, &ivan, 7).await;
+        let start = Instant::now();
+        let mut faded = None;
+        let mut back = None;
+        loop {
+            watcher.say(at("lobby", 9)).await;
+            let (people, gone) = match timeout(Duration::from_secs(2), watcher.hear()).await {
+                Ok(news) => news,
+                Err(_) => continue,
+            };
+            if faded.is_none() && people.iter().any(|p| !p.you && p.quiet) {
+                faded = Some(start.elapsed());
+                // The same program again: the old figure is replaced at once.
+                let mut line = come(&service, &anna, 7).await;
+                line.say(at("lobby", 2)).await;
+                back = Some(line);
+            } else if back.is_some() && !gone.is_empty() {
+                break;
+            }
+        }
+        let faded = faded.unwrap();
+        assert!(faded >= QUIET && faded < QUIET + Duration::from_secs(3));
+        assert!(start.elapsed() < GONE);
+        assert_eq!(service.people().table().guests.len(), 2);
+
+        // Now it stays silent for good and is given up.
+        let silent = Instant::now();
+        loop {
+            watcher.say(at("lobby", 9)).await;
+            if let Ok((_, gone)) = timeout(Duration::from_secs(2), watcher.hear()).await
+                && !gone.is_empty()
+            {
+                break;
+            }
+        }
+        assert!(silent.elapsed() <= GONE + Duration::from_secs(3));
+        assert_eq!(service.people().table().guests.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoked_people_disappear_and_nonsense_ends_the_channel() {
+        let (_dir, service) = building();
+        let (anna, ivan) = (
+            Grant::new(1001, Access::View),
+            Grant::new(1002, Access::View),
+        );
+        let mut first = come(&service, &anna, 1).await;
+        let mut second = come(&service, &ivan, 2).await;
+        first.say(at("server", 1)).await;
+        second.say(at("server", 1)).await;
+        anna.revoke();
+        loop {
+            match wire::hear(&mut first.0).await.unwrap() {
+                Response::Denied => break,
+                Response::People { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(wire::hear(&mut first.0).await.is_err());
+
+        // Nobody can speak for another account or from an unknown room.
+        second.say(at("vault", 1)).await;
+        while wire::hear(&mut second.0).await.is_ok() {}
+        assert_eq!(service.people().table().guests.len(), 0);
+    }
+
+    #[test]
+    fn names_cannot_hide_characters_and_a_full_house_fits_one_reply() {
+        let named = |name: &str| Presence {
+            name: name.into(),
+            ..Presence::default()
+        };
+        for name in ["", "Аня", "Anna K.", &"я".repeat(32)] {
+            assert!(named(name).valid(), "{name}");
+        }
+        for name in [" a", "a\n", "a\u{202e}b", "a\u{200b}", &"я".repeat(33)] {
+            assert!(!named(name).valid(), "{name:?}");
+        }
+        let person = |id| Person {
+            id,
+            account: "\"".repeat(64),
+            you: false,
+            quiet: false,
+            about: Presence {
+                name: "\u{1f980}".repeat(32),
+                tint: 255,
+                place: format!("project:{}", "a".repeat(64)),
+                terminal: false,
+                stance: Some(Stance {
+                    at_mm: [-1_000_000; 3],
+                    yaw: -1800,
+                    look: [-1800; 2],
+                    low: false,
+                    typing: false,
+                    seat: Some(u16::MAX),
+                    sat: false,
+                    act: "a".repeat(16),
+                    acts: u32::MAX,
+                }),
+            },
+        };
+        let people: Vec<_> = (0..MAX_PEOPLE as u64)
+            .map(|k| person(u64::MAX - k))
+            .collect();
+        assert!(people.iter().all(Person::valid));
+        assert!(wire::fits(&Request::Here {
+            about: people[0].about.clone()
+        }));
+        assert!(wire::fits_reply(&Response::People {
+            people,
+            gone: vec![u64::MAX; MAX_PEOPLE],
+        }));
+    }
+}

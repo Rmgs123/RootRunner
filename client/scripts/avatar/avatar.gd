@@ -16,6 +16,8 @@ var eye := Vector3(0, 1.6, 0.07)
 static var _lined: Shader
 
 var label := "нейтральный"
+## Цвет куртки нейтрального персонажа. Задаётся до setup, позже — через paint.
+var jacket := NeutralBody.JACKET
 ## Файл профиля, пусто у нейтрального.
 var source := ""
 var problem := ""
@@ -70,7 +72,7 @@ func wear(profile: Profile, profile_path := "") -> void:
 			push_warning("Персонаж не загружен: %s. Используется нейтральный." % problem)
 	if _model == null:
 		var neutral := NeutralBody.new()
-		neutral.build()
+		neutral.build(jacket)
 		_model = neutral.skeleton
 		_skeleton = neutral.skeleton
 		_head = [neutral.head]
@@ -90,6 +92,24 @@ func wear(profile: Profile, profile_path := "") -> void:
 		eye = Vector3(data.eye[0], data.eye[1], data.eye[2])
 	elif left >= 0 and right >= 0:
 		eye = (_skeleton.get_bone_global_rest(left).origin + _skeleton.get_bone_global_rest(right).origin) * 0.5
+
+
+## Другой цвет куртки. У своих моделей куртки нет, там ничего не меняется.
+func paint(colour: Color) -> void:
+	jacket = colour
+	if source.is_empty() and _model:
+		var other := NeutralBody.new()
+		other.build(colour)
+		_body[0].mesh = other.body.mesh
+		_head[0].mesh = other.head.mesh
+		other.skeleton.free()
+
+
+## 0 — обычный вид, 1 — фигуры не видно.
+func fade(value: float) -> void:
+	for node in _head + _body:
+		node.transparency = value
+	_contact.transparency = value
 
 
 func reset(root: Vector3, yaw: float) -> void:

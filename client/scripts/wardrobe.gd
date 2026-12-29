@@ -220,6 +220,7 @@ func _put_on_stand() -> void:
 		_loaded = null
 		return
 	var next := Avatar.new()
+	next.jacket = player.avatar.jacket
 	get_tree().root.add_child(next)
 	next.wear(_loaded, _loading)
 	_loaded = null

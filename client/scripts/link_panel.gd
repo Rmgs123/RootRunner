@@ -132,7 +132,7 @@ func refresh() -> void:
 	_again.visible = link.can_retry()
 	_check.visible = _about_key()
 	_fix.visible = link.repairable()
-	_fix.text = "U   обновить агент" if link.reason == "version_mismatch" else "U   починить агент"
+	_fix.text = "U   " + {"version_mismatch": "обновить агент", "access_denied": "у меня есть sudo"}.get(link.reason, "починить агент")
 	_close.text = "Esc   закрыть" if refused else "Esc   отменить"
 
 

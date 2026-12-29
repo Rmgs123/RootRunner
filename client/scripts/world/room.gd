@@ -34,6 +34,8 @@ var spots: Array[Dictionary] = []
 ## Места для сидения. at — середина поверхности, yaw — куда смотрит сидящий, half — полуширина и полуглубина, back — есть спинка, soft — мягкое.
 ## Необязательные: move и turn — сдвиг и поворот после посадки, chair — узел кресла, keys — клавиатура, via — проходы сбоку.
 var seats: Array[Dictionary] = []
+## Места, на которых сидят или к которым уже идут другие: номер → имя.
+var taken := {}
 
 ## С какого расстояния лампы начинают гаснуть. В большом зале дальняя стена иначе темнеет.
 var sight := 10.0
@@ -85,6 +87,8 @@ func seat_near(point: Vector3, yaw: float, look := true) -> Dictionary:
 	var least := 1.45
 	var way := Vector2(-sin(yaw), -cos(yaw))
 	for seat in seats:
+		if taken.has(seat.id):
+			continue
 		var to: Vector3 = seat.at - to_local(point)
 		var flat := Vector2(to.x, to.z)
 		var gap := flat.length()

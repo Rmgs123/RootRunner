@@ -76,7 +76,7 @@ pub struct Report {
 }
 
 // Names and releases are typed as shell arguments, so keep them plain.
-fn token(value: &str) -> bool {
+pub(super) fn token(value: &str) -> bool {
     (1..=64).contains(&value.len())
         && value.as_bytes()[0].is_ascii_alphanumeric()
         && value

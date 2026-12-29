@@ -5,6 +5,7 @@ const Avatar := preload("res://scripts/avatar/avatar.gd")
 const CameraRig := preload("res://scripts/player/camera_rig.gd")
 const Sitting := preload("res://scripts/player/sitting.gd")
 const Roster := preload("res://scripts/avatar/roster.gd")
+const People := preload("res://scripts/people.gd")
 
 signal control_changed(active: bool)
 signal view_changed(third: bool)
@@ -78,6 +79,7 @@ func _ready() -> void:
 	floor_snap_length = 0.15
 	add_child(avatar)
 	avatar.name = "Avatar"
+	avatar.jacket = People.colour(People.saved().tint)
 	avatar.setup(Roster.first())
 	add_child(camera)
 	camera.name = "Camera"
@@ -310,20 +312,9 @@ func _process(dt: float) -> void:
 	avatar.set_shown(gap > 0.42, camera.blend < 0.5 or gap > 0.62)
 
 
-## Посадка передаётся позе. Кресло под столом сдвинуто, поэтому место берётся каждый кадр.
+## Сидя без движения мыши взгляд сам доворачивает к месту.
 func _seat_pose(dt: float) -> void:
-	var motion := avatar.motion
-	if not sitting.busy() or sitting.down <= 0.0:
-		motion.seat = {}
-		motion.seated = 0.0
-	else:
-		var seat := sitting.seat
-		var frame := sitting.frame()
-		motion.seated = sitting.down
-		motion.seat = {"height": seat.at.y - global_position.y - (0.035 if seat.soft else 0.0), "back": seat.back, "soft": seat.soft, "half": seat.half, "wide": seat.get("wide", false),
-			"frame": frame * Transform3D(Basis(Vector3.UP, PI), Vector3.ZERO)}
-		if seat.has("keys"):
-			motion.seat.keys = seat.keys
+	sitting.pose(avatar.motion, global_position.y)
 	if not sitting.busy() or sitting.walking():
 		return
 	if not _looked and not camera.third:

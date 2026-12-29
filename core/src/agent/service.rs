@@ -13,6 +13,7 @@ use tokio::{
 use super::{
     Access, Agent, Error, Machine, Member, Move, Project, ProjectEdit, Report,
     machine::{Meter, PERIOD},
+    people::People,
     wire::{self, Refusal, Request, Response},
 };
 use crate::Version;
@@ -20,9 +21,9 @@ use crate::Version;
 /// One policy generation for a UID. Revocation is permanent for all its clones.
 #[derive(Clone)]
 pub struct Grant {
-    uid: u32,
+    pub(super) uid: u32,
     access: Access,
-    revoked: watch::Sender<bool>,
+    pub(super) revoked: watch::Sender<bool>,
 }
 
 impl Grant {
@@ -42,7 +43,7 @@ impl Grant {
         self.revoked.send_replace(true);
     }
 
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         !*self.revoked.borrow()
     }
 }
@@ -55,6 +56,7 @@ pub struct Service {
     release: String,
     changed: watch::Sender<()>,
     meter: Arc<Mutex<Meter>>,
+    people: People,
 }
 
 /// What this channel has already been told.
@@ -72,6 +74,7 @@ impl Service {
             agent: Arc::new(Mutex::new(agent)),
             changed: watch::channel(()).0,
             meter: Arc::new(Mutex::new(Meter::new(|| None))),
+            people: People::new(Arc::new(|_| None)),
         }
     }
 
@@ -83,6 +86,20 @@ impl Service {
     ) -> Self {
         self.meter = Arc::new(Mutex::new(Meter::new(source)));
         self
+    }
+
+    /// Account names of user IDs. Without a name people see the number.
+    pub fn with_accounts(
+        mut self,
+        source: impl Fn(u32) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.people = People::new(Arc::new(source));
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn people(&self) -> &People {
+        &self.people
     }
 
     async fn database<T: Send + 'static>(
@@ -195,7 +212,12 @@ impl Service {
                     wire::reply(&mut stream, &response).await?;
                     continue;
                 }
-                Request::Hello { .. } => return Err(io::ErrorKind::InvalidData.into()),
+                Request::Attend { mark } => {
+                    return self.people.attend(stream, &grant, mark).await;
+                }
+                Request::Hello { .. } | Request::Here { .. } => {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 Request::Sync { wait } => {
                     if wait && grant.active() {
                         tokio::select! {

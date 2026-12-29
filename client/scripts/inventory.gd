@@ -5,9 +5,12 @@ extends "res://scripts/sheet.gd"
 signal opened(item: String)
 signal graphics(level: String)
 signal hints(on: bool)
+## Имя и цвет куртки, которые видят другие участники.
+signal looks(name: String, tint: int)
 
 const Graphics := preload("res://scripts/graphics.gd")
 const Roster := preload("res://scripts/avatar/roster.gd")
+const People := preload("res://scripts/people.gd")
 ## Предмет, название, пояснение, работает ли уже.
 const THINGS := [["tablet", "Планшет", "Терминал этого сервера в руках. В личной серверной — список серверов. Клавиша T", true], ["handbook", "Справочник", "Команды Linux с пояснениями. Рядом с открытым терминалом — клавиша F1", true],
 	["flash", "Флешка", "Перенос файлов. В учебном режиме не работает: настоящих серверов нет", false], ["settings", "Настройки", "Графика, подсказки, персонаж, версии", true]]
@@ -23,6 +26,9 @@ var _note: Label
 var _settings := VBoxContainer.new()
 var _levels := {}
 var _hint_switch: Button
+var _name: LineEdit
+var _jackets: Array[Button] = []
+var _tint := 0
 var _folder: Label
 var _foot: Label
 
@@ -133,6 +139,7 @@ func _build_settings() -> void:
 		hints.emit(hints_on)
 		_refresh())
 	strip.add_child(_text("F1", 15, DIM))
+	_build_looks()
 	_folder = line(_setting("Персонаж"), 16, SOFT)
 	_folder.size_flags_horizontal = SIZE_EXPAND_FILL
 	_folder.get_parent().get_child(0).size_flags_vertical = SIZE_SHRINK_BEGIN
@@ -140,6 +147,32 @@ func _build_settings() -> void:
 	strip.get_child(0).size_flags_vertical = SIZE_SHRINK_BEGIN
 	line(strip, 16, SOFT, "RootRunner %s · Godot %s\n%s" % [plain(core.api.release()), Engine.get_version_info().string,
 		"Подключения настоящие." if core.live else "Подключения учебные" + (": %s." % plain(core.problem) if core.problem else ", серверы вымышлены.")]).size_flags_horizontal = SIZE_EXPAND_FILL
+
+
+## Как вас видят другие. Свои модели к ним не передаются.
+func _build_looks() -> void:
+	var strip := _setting("Ваше имя")
+	_name = edit(strip, "без имени видна учётная запись")
+	_name.max_length = People.LONGEST
+	_name.text_changed.connect(func(_text: String) -> void: looks.emit(_name.text, _tint))
+	strip = _setting("Куртка")
+	var group := ButtonGroup.new()
+	for k in People.COLOURS.size():
+		var one := button(strip, "", func() -> void:
+			_tint = k
+			looks.emit(_name.text, _tint))
+		one.toggle_mode = true
+		one.button_group = group
+		one.tooltip_text = People.COLOURS[k][0]
+		one.custom_minimum_size = Vector2(46, 40)
+		for state: String in ["normal", "hover", "pressed", "hover_pressed"]:
+			var face := _box(People.colour(k).lightened(0.12 if state.begins_with("hover") else 0.0), 6, 9)
+			if state.ends_with("pressed"):
+				face.set_border_width_all(3)
+				face.border_color = CHOSEN
+			one.add_theme_stylebox_override(state, face)
+		_jackets.append(one)
+	line(_setting(""), 15, DIM, "Другие видят вас нейтральной фигурой в этой куртке. Учётную запись показывает сервер, модель персонажа никуда не отправляется.").size_flags_horizontal = SIZE_EXPAND_FILL
 
 
 func _setting(title: String) -> HBoxContainer:
@@ -166,6 +199,11 @@ func _page(settings: bool) -> void:
 
 func _refresh() -> void:
 	(_levels[Graphics.level] as Button).set_pressed_no_signal(true)
+	var me := People.saved()
+	_tint = me.tint
+	if not _name.has_focus():
+		_name.text = me.name
+	_jackets[_tint].set_pressed_no_signal(true)
 	_hint_switch.text = "Показаны" if hints_on else "Скрыты"
 	_folder.text = "Выбирают в гардеробе личной серверной. Папка с моделями:\n%s" % plain(Roster.folder())
 
@@ -194,7 +232,7 @@ func _back() -> void:
 
 
 func _input(event: InputEvent) -> void:
-	if visible and event is InputEventKey and event.is_action_pressed("inventory"):
+	if visible and event is InputEventKey and event.is_action_pressed("inventory") and not _name.has_focus():
 		get_viewport().set_input_as_handled()
 		open(false)
 		return

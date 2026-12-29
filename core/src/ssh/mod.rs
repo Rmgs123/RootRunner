@@ -6,6 +6,7 @@ mod channels;
 mod install;
 mod login;
 mod on_jump;
+mod people;
 mod profile;
 mod route;
 mod shared;
@@ -19,8 +20,9 @@ use crate::{
     Version, agent, connection::LossReporter,
 };
 pub use channels::Terminal;
-pub use install::{Facts, InstallError, InstallStep, Package, WORLD_DATA};
+pub use install::{Account, Facts, InstallError, InstallStep, Package, WORLD_DATA};
 pub use login::Secrets;
+pub use people::Attendance;
 pub use profile::Profile;
 use route::Link;
 pub use route::inspect_host_key;
@@ -110,6 +112,20 @@ impl Drop for Unfinished {
             reporter.report();
         }
     }
+}
+
+/// A login that may work with the package. Also after a refused world: another
+/// release needs an upgrade, a broken installation needs a repair, and an
+/// administrator under another account gets access by installing again.
+fn administrable(phase: &Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Basic
+            | Phase::Shared
+            | Phase::Blocked(
+                Block::VersionMismatch { .. } | Block::AgentUnavailable | Block::AccessDenied
+            )
+    )
 }
 
 /// One SSH route per slot. Multiple terminal and file channels can coexist.
@@ -220,13 +236,7 @@ impl Remote {
         }
         let admitted = self.admit(attempt, result);
         cancelled.0 = None;
-        if matches!(
-            self.state.phase(),
-            Phase::Basic
-                | Phase::Shared
-                | Phase::Blocked(Block::VersionMismatch { .. } | Block::AgentUnavailable)
-        ) {
-            // A blocked world still accepts an upgrade or a repair.
+        if administrable(self.state.phase()) {
             let (lost, reporter) = (link.lost(), self.state.loss_reporter());
             tokio::spawn(async move {
                 lost.await;

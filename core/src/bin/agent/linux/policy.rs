@@ -35,17 +35,21 @@ fn read(path: &Path) -> Result<List> {
     Ok(serde_json::from_slice(&data)?)
 }
 
-/// Makes one user an editor and keeps every other line of the list.
-pub(super) fn grant(path: &Path, uid: u32) -> Result<()> {
+/// Changes one user, None removes them, and keeps every other line of the list.
+pub(super) fn grant(path: &Path, uid: u32, access: Option<Access>) -> Result<()> {
     let mut list = match path.symlink_metadata() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => List::default(),
         _ => read(path)?,
     };
-    if list.editors.contains(&uid) {
-        return Ok(());
+    for (users, role) in [
+        (&mut list.editors, Access::EditLayout),
+        (&mut list.viewers, Access::View),
+    ] {
+        users.retain(|user| *user != uid);
+        if access == Some(role) {
+            users.push(uid);
+        }
     }
-    list.viewers.retain(|viewer| *viewer != uid);
-    list.editors.push(uid);
     let next = path.with_extension("new");
     let _ = fs::remove_file(&next);
     let mut file = File::options()
@@ -56,6 +60,17 @@ pub(super) fn grant(path: &Path, uid: u32) -> Result<()> {
     file.write_all(&serde_json::to_vec(&list)?)?;
     file.sync_all()?;
     fs::rename(&next, path)?;
+    Ok(())
+}
+
+/// One line per user, for the installer.
+pub(super) fn print(path: &Path) -> Result<()> {
+    let list = read(path)?;
+    for (users, role) in [(list.editors, "editor"), (list.viewers, "viewer")] {
+        for uid in users {
+            println!("{uid} {role}");
+        }
+    }
     Ok(())
 }
 

@@ -31,6 +31,7 @@ use tokio::{
 use crate::{
     desk::Desk,
     lines::{Lines, Seat},
+    people::{Crowd, attend, mark},
     store::{Refusal, Server, Store},
     world::{World, follow},
 };
@@ -90,6 +91,17 @@ pub enum Event {
     /// Агент сообщил новое или замолчал.
     World {
         id: u64,
+    },
+    /// Кто-то пришёл, ушёл или сдвинулся.
+    People {
+        id: u64,
+    },
+    /// Учётные записи сервера с доступом. uid — чей доступ меняли, −1 — никого.
+    Accounts {
+        id: u64,
+        uid: i64,
+        error: &'static str,
+        list: Value,
     },
     /// Итог правки проекта.
     Project {
@@ -162,6 +174,7 @@ pub(crate) struct Open {
     /// Канал файлов и домашняя папка. Открываются при первой просьбе.
     pub files: Arc<OnceCell<(Machine, String)>>,
     pub world: Arc<Mutex<World>>,
+    pub crowd: Arc<Crowd>,
     lines: Arc<Lines>,
     /// Для нового входа после установки, чтобы не спрашивать пароль второй раз. Живёт вместе с соединением.
     secrets: Secrets,
@@ -174,19 +187,27 @@ pub(crate) struct Slot {
     pub open: Option<Open>,
     /// Идёт вход. Соединение уже может быть открыто, но клиент о нём ещё не знает.
     entering: bool,
-    /// Вход есть, но агент не отвечает или другой версии. Терминалов и мира нет, пакет можно обновить.
+    /// Вход есть, но агент не отвечает, не пускает или другой версии. Терминалов и мира нет, пакет можно обновить.
     pub stuck: Option<Open>,
     /// Наблюдение за открытым соединением.
     watch: Option<AbortHandle>,
     /// Наблюдение за миром.
     follow: Option<AbortHandle>,
+    /// Канал участников.
+    attend: Option<AbortHandle>,
     /// Работа с пакетом.
     pub work: Option<AbortHandle>,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let tasks = [&self.busy, &self.watch, &self.follow, &self.work];
+        let tasks = [
+            &self.busy,
+            &self.watch,
+            &self.follow,
+            &self.attend,
+            &self.work,
+        ];
         for task in tasks.into_iter().flatten() {
             task.abort();
         }
@@ -205,6 +226,7 @@ pub(crate) struct Shared {
     told: [AtomicBool; 3],
     /// Последний ключ, который показал сервер: (запись, узел) → отпечаток.
     seen: Mutex<HashMap<(u64, usize), String>>,
+    mark: u64,
 }
 
 pub struct Engine {
@@ -234,6 +256,7 @@ impl Engine {
             local: OnceCell::new(),
             told: Default::default(),
             seen: Mutex::default(),
+            mark: mark(),
         };
         Ok(Self {
             shared: Arc::new(shared),
@@ -268,6 +291,13 @@ impl Engine {
                         && let Some(open) = &slot.open
                     {
                         held(&open.world).told.store(false, Ordering::Release);
+                    }
+                }
+                Event::People { id } => {
+                    if let Some(slot) = held(&self.shared.slots).get(id)
+                        && let Some(open) = &slot.open
+                    {
+                        open.crowd.told.store(false, Ordering::Release);
                     }
                 }
                 _ => {}
@@ -654,6 +684,7 @@ impl Open {
             lines: Arc::new(lines),
             files: Arc::default(),
             world: Arc::default(),
+            crowd: Arc::default(),
             secrets,
         }
     }
@@ -665,6 +696,12 @@ impl Shared {
         let watch =
             tokio::spawn(guard(Arc::downgrade(self), id, remote.clone(), attempt)).abort_handle();
         let (first, seen) = oneshot::channel();
+        let attend = (event == "shared").then(|| {
+            // У двух записей об одном сервере номера разные, иначе они вытесняли бы друг друга.
+            let (remote, crowd, mark) = (remote.clone(), open.crowd.clone(), self.mark ^ id);
+            let task = attend(Arc::downgrade(self), id, remote, attempt, crowd, mark);
+            tokio::spawn(task).abort_handle()
+        });
         let follow = (event == "shared").then(|| {
             let world = open.world.clone();
             let task = follow(Arc::downgrade(self), id, remote, attempt, world, first);
@@ -676,6 +713,7 @@ impl Shared {
             slot.open = Some(open);
             slot.watch = Some(watch);
             slot.follow = follow;
+            slot.attend = attend;
         }
         // Комнаты строятся по проектам, поэтому переход ждёт первых сведений. Без них мир всё равно откроется.
         let _ = timeout(Duration::from_secs(3), seen).await;
@@ -752,7 +790,7 @@ async fn enter(
     };
     let attempt = match done {
         Ok(attempt) => attempt,
-        Err(error @ (Error::AgentVersion | Error::AgentUnavailable)) => {
+        Err(error @ (Error::AgentVersion | Error::AgentUnavailable | Error::AgentDenied)) => {
             let attempt = remote.state().attempt();
             return Err(Box::new((error, attempt.map(|attempt| (remote, attempt)))));
         }
@@ -789,6 +827,7 @@ async fn guard(shared: Weak<Shared>, id: u64, remote: Arc<RwLock<Remote>>, attem
         let open = slot.open.take();
         slot.watch = None;
         slot.follow = None;
+        slot.attend = None;
         drop(slots);
         if let Some(open) = open {
             tokio::spawn(async move { open.lines.close().await });

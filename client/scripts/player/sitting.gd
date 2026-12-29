@@ -57,6 +57,39 @@ func start(to: Dictionary, at: Vector3, reach: float, calf := 0.08, clear := Cal
 	_late = null
 
 
+## За другого участника ходит он сам, здесь остаются кресло, посадка и поза.
+func attend(to: Dictionary, reach: float, calf: float) -> void:
+	drop()
+	seat = to
+	stage = GO
+	_reach = reach
+	_calf = calf
+	_path = PackedVector3Array()
+	_late = null
+
+
+func approach(dt: float) -> void:
+	_roll_chair(dt)
+
+
+func sink() -> void:
+	if stage == GO:
+		stage = DOWN
+
+
+## Посадка передаётся позе. Кресло под столом сдвинуто, поэтому место берётся каждый кадр.
+func pose(motion: RefCounted, floor_y: float) -> void:
+	if not busy() or down <= 0.0:
+		motion.seat = {}
+		motion.seated = 0.0
+		return
+	motion.seated = down
+	motion.seat = {"height": seat.at.y - floor_y - (0.035 if seat.soft else 0.0), "back": seat.back, "soft": seat.soft, "half": seat.half, "wide": seat.get("wide", false),
+		"frame": frame() * Transform3D(Basis(Vector3.UP, PI), Vector3.ZERO)}
+	if seat.has("keys"):
+		motion.seat.keys = seat.keys
+
+
 func leave() -> void:
 	if stage == GO or stage == TURN:
 		stage = AWAY

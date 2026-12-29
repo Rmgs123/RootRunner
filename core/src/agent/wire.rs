@@ -7,7 +7,9 @@ use std::io;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::{Error, Layout, Machine, Move, Project, ProjectEdit, Receipt, Report};
+use super::{
+    Error, Layout, Machine, Move, Person, Presence, Project, ProjectEdit, Receipt, Report,
+};
 #[cfg(any(feature = "ssh", test))]
 use super::{MAX_PLACEMENTS, identifier};
 
@@ -39,6 +41,16 @@ pub(crate) enum Request {
     },
     Deploy {
         report: Report,
+    },
+    /// Turns the channel into one for people, until it ends. From now on both
+    /// sides speak when they have something to say: the client only `Here`,
+    /// the server only `People`. A new channel with the same mark replaces the
+    /// old one of that account.
+    Attend {
+        mark: u64,
+    },
+    Here {
+        about: Presence,
     },
 }
 
@@ -104,6 +116,11 @@ pub(crate) enum Response {
         machine: Option<Machine>,
         projects: Option<Vec<Project>>,
         layout: Option<Layout>,
+    },
+    /// Only those who changed, and the IDs of those who left.
+    People {
+        people: Vec<Person>,
+        gone: Vec<u64>,
     },
     Done,
     Refused {
@@ -189,8 +206,29 @@ pub(crate) async fn exchange(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     request: &Request,
 ) -> io::Result<Response> {
-    send(stream, request, REQUEST_LIMIT).await?;
+    say(stream, request).await?;
+    hear(stream).await
+}
+
+pub(crate) async fn say(
+    stream: &mut (impl AsyncWrite + Unpin),
+    request: &Request,
+) -> io::Result<()> {
+    send(stream, request, REQUEST_LIMIT).await
+}
+
+pub(crate) async fn hear(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Response> {
     receive(stream, RESPONSE_LIMIT).await
+}
+
+#[cfg(test)]
+pub(super) fn fits(request: &Request) -> bool {
+    serde_json::to_vec(request).unwrap().len() <= REQUEST_LIMIT
+}
+
+#[cfg(test)]
+pub(super) fn fits_reply(response: &Response) -> bool {
+    serde_json::to_vec(response).unwrap().len() <= RESPONSE_LIMIT
 }
 
 pub(super) async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Request> {
@@ -344,6 +382,7 @@ mod tests {
             r#"{"op":"sync","wait":false,"wait":true}"#,
             r#"{"op":"exec","data":"invalid"}"#,
             r#"{"op":"watch","wait":false,"uid":0}"#,
+            r#"{"op":"here","about":{"name":"a","tint":0,"place":"","terminal":false,"stance":null,"account":"root"}}"#,
             r#"{"op":"deploy","report":{"project":"a","release":"1","stage":"done"}}"#,
             r#"{"op":"save_project","project":{"name":"a","room":"r","floor":1,"path":"/a","active":"1"}}"#,
         ] {

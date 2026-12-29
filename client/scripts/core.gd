@@ -19,6 +19,10 @@ signal world_changed(id: String)
 ## Итог правки проекта: {id, name, error}.
 signal project_changed(data: Dictionary)
 signal files_changed(data: Dictionary)
+## Кто-то пришёл на сервер, ушёл или сдвинулся.
+signal people_changed(id: String)
+## Учётные записи сервера с доступом: {id, uid, error, list}.
+signal accounts_changed(data: Dictionary)
 
 const NATIVE := "RootRunnerCore"
 ## Библиотека и её описание появляются вместе, их кладёт bridge/build.py.
@@ -69,3 +73,7 @@ func tick() -> void:
 				project_changed.emit(event)
 			"files":
 				files_changed.emit(event)
+			"people":
+				people_changed.emit(event.id)
+			"accounts":
+				accounts_changed.emit(event)

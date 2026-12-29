@@ -9,6 +9,9 @@ use super::{
     wire::{self, Request, Response},
 };
 
+/// A whole answer of the agent for somebody who may not even open its socket.
+pub const DENIED: &[u8] = b"\0\0\0\x13{\"result\":\"denied\"}";
+
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
     #[error("the agent did not answer: {0}")]
@@ -78,5 +81,20 @@ pub async fn deploy(
     match call(stream, release, &Request::Deploy { report }).await? {
         (_, Response::Done) => Ok(()),
         _ => Err(io::Error::from(io::ErrorKind::InvalidData).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_prepared_denial_is_a_complete_frame() {
+        let mut input = DENIED;
+        assert!(matches!(
+            wire::hear(&mut input).await.unwrap(),
+            Response::Denied
+        ));
+        assert!(input.is_empty());
     }
 }

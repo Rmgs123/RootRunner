@@ -38,6 +38,10 @@ const FINGERS := {
 	"Little": [Vector3(0.755, 1.369, -0.050), Vector3(0.786, 1.367, -0.054), Vector3(0.806, 1.365, -0.056), Vector3(0.824, 1.363, -0.058)],
 }
 
+## Цвет куртки → готовые сетки: собирать фигуру заново для каждого участника дорого.
+static var _made := {}
+
+var jacket := JACKET
 var skeleton: Skeleton3D
 var body: MeshInstance3D
 var head: MeshInstance3D
@@ -51,8 +55,13 @@ var _w := PackedFloat32Array()
 var _i := PackedInt32Array()
 
 
-func build() -> void:
+func build(colour := JACKET) -> void:
+	jacket = colour
 	_build_skeleton()
+	if _made.has(jacket):
+		body = _node("Body", _made[jacket][0])
+		head = _node("Head", _made[jacket][1])
+		return
 	_torso()
 	for side: String in ["Left", "Right"]:
 		_leg(side)
@@ -60,6 +69,7 @@ func build() -> void:
 	body = _finish("Body")
 	_head()
 	head = _finish("Head")
+	_made[jacket] = [body.mesh, head.mesh]
 
 
 func _build_skeleton() -> void:
@@ -147,7 +157,7 @@ func _ring(ring: Dictionary, sides: int) -> Array:
 
 func _vertex(p: Vector3, ring: Dictionary) -> int:
 	_v.append(p)
-	var tint: Color = ring.get("tint", JACKET)
+	var tint: Color = ring.get("tint", jacket)
 	_c.append(Color(tint.r, tint.g, tint.b, ring.get("accent", 0.0)))
 	_s.append(Vector2(0.0, ring.get("rough", 0.82)))
 	var weights: Array = ring.w
@@ -196,6 +206,16 @@ func _finish(name: String) -> MeshInstance3D:
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	mesh.surface_set_material(0, Kit.surface_material())
+	_v = PackedVector3Array()
+	_c = PackedColorArray()
+	_s = PackedVector2Array()
+	_b = PackedInt32Array()
+	_w = PackedFloat32Array()
+	_i = PackedInt32Array()
+	return _node(name, mesh)
+
+
+func _node(name: String, mesh: Mesh) -> MeshInstance3D:
 	var node := MeshInstance3D.new()
 	node.name = name
 	node.mesh = mesh
@@ -203,12 +223,6 @@ func _finish(name: String) -> MeshInstance3D:
 	node.set_instance_shader_parameter("accent", Color(0.86, 0.36, 0.06))
 	skeleton.add_child(node)
 	node.skeleton = NodePath("..")
-	_v = PackedVector3Array()
-	_c = PackedColorArray()
-	_s = PackedVector2Array()
-	_b = PackedInt32Array()
-	_w = PackedFloat32Array()
-	_i = PackedInt32Array()
 	return node
 
 
@@ -245,10 +259,10 @@ func _torso() -> void:
 		_flat(1.414, 0.122, 0.080, -0.020, [["UpperChest", 1.0]]),
 		_flat(1.430, 0.080, 0.074, -0.018, [["UpperChest", 0.7], ["Neck", 0.3]]),
 		# Воротник.
-		_flat(1.440, 0.070, 0.070, -0.016, [["UpperChest", 0.5], ["Neck", 0.5]], {"tint": JACKET * 0.8}),
-		_flat(1.478, 0.066, 0.068, -0.012, [["UpperChest", 0.35], ["Neck", 0.65]], {"tint": JACKET * 0.8}),
-		_flat(1.482, 0.058, 0.060, -0.012, [["UpperChest", 0.35], ["Neck", 0.65]], {"tint": JACKET * 0.7}),
-		_flat(1.450, 0.052, 0.054, -0.014, [["UpperChest", 0.5], ["Neck", 0.5]], {"tint": JACKET * 0.5}),
+		_flat(1.440, 0.070, 0.070, -0.016, [["UpperChest", 0.5], ["Neck", 0.5]], {"tint": jacket * 0.8}),
+		_flat(1.478, 0.066, 0.068, -0.012, [["UpperChest", 0.35], ["Neck", 0.65]], {"tint": jacket * 0.8}),
+		_flat(1.482, 0.058, 0.060, -0.012, [["UpperChest", 0.35], ["Neck", 0.65]], {"tint": jacket * 0.7}),
+		_flat(1.450, 0.052, 0.054, -0.014, [["UpperChest", 0.5], ["Neck", 0.5]], {"tint": jacket * 0.5}),
 	], 32, Vector2(1, 0))
 
 
@@ -335,7 +349,7 @@ func _arm(side: String) -> void:
 		ring.call(0.618, 0.037, 0.038, y, -0.021, [[low, 1.0]]),
 		ring.call(0.622, 0.039, 0.040, y, -0.021, [[low, 1.0]], {"accent": 1.0}),
 		ring.call(0.654, 0.038, 0.039, y, -0.019, [[low, 0.9], [hand, 0.1]], {"accent": 1.0}),
-		ring.call(0.656, 0.030, 0.031, y, -0.019, [[low, 0.8], [hand, 0.2]], {"tint": JACKET * 0.5}),
+		ring.call(0.656, 0.030, 0.031, y, -0.019, [[low, 0.8], [hand, 0.2]], {"tint": jacket * 0.5}),
 	], 20, Vector2(1, 0))
 	var glove := {"tint": GLOVE, "rough": 0.7, "e": 2.6}
 	_loft([

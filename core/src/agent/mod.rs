@@ -3,6 +3,7 @@
 mod layout;
 pub mod local;
 mod machine;
+mod people;
 mod projects;
 mod service;
 pub(crate) mod wire;
@@ -14,6 +15,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use crate::{Block, Version, admission::check_version};
 pub use layout::{Layout, Move, Placement, Pose, Receipt};
 pub use machine::Machine;
+pub use people::{Person, Presence, Stance};
 pub use projects::{Project, ProjectEdit, Report, Stage};
 pub use service::{Grant, Service};
 pub use wire::SUBSYSTEM;
@@ -52,7 +54,7 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     View,
     EditLayout,

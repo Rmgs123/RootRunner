@@ -14,7 +14,7 @@ use russh_sftp::client::SftpSession;
 use tokio::{io::AsyncWriteExt, time::timeout};
 
 use super::{Error, Link, Remote, bounded, channels, on_jump::Job};
-use crate::{Attempt, Block, Phase, Version};
+use crate::{Attempt, Operation, Version, agent::Access};
 
 /// Stays on the server after [`Remote::remove_agent`].
 pub const WORLD_DATA: &str = "/var/lib/rootrunner";
@@ -23,10 +23,16 @@ const DOWNLOADS: &str = "https://github.com/Rmgs123/RootRunner/releases/download
 /// Release and SHA-256 of `rootrunner-agent-x86_64-linux`, printed by
 /// `core/linux/package.py`. The agent does not contain this file, so adding a
 /// line never changes the hash of the agent itself.
-const RELEASES: &[(&str, &str)] = &[(
-    "0.1.0",
-    "d3517348c8499c413c2b8c8ea3f7bb00f6e05450f3f099f7d65c8d459ec412f6",
-)];
+const RELEASES: &[(&str, &str)] = &[
+    (
+        "0.1.0",
+        "d3517348c8499c413c2b8c8ea3f7bb00f6e05450f3f099f7d65c8d459ec412f6",
+    ),
+    (
+        "0.2.0",
+        "22faae7f7e10a4f6fc5872b9b40f7c570acd651a515e18e2ab1d92654f153fbf",
+    ),
+];
 
 const SCRIPT: &str = include_str!("install.sh");
 // The login shell only starts `sh`, whatever shell it is. The connection
@@ -206,12 +212,16 @@ pub enum InstallError {
     Busy,
     #[error("the connection ended before the result was known")]
     Interrupted,
+    #[error("this account does not exist or cannot log in")]
+    NoAccount,
+    #[error("nobody can change their own access")]
+    Yourself,
     #[error("a system command failed on the server")]
     Failed,
 }
 
 impl InstallError {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::NotReady,
         Self::NotPublished,
         Self::Package,
@@ -227,6 +237,8 @@ impl InstallError {
         Self::Occupied,
         Self::Busy,
         Self::Interrupted,
+        Self::NoAccount,
+        Self::Yourself,
         Self::Failed,
     ];
 
@@ -248,6 +260,8 @@ impl InstallError {
             Self::Occupied => "occupied",
             Self::Busy => "busy",
             Self::Interrupted => "interrupted",
+            Self::NoAccount => "no_account",
+            Self::Yourself => "yourself",
             Self::Failed => "failed",
         }
     }
@@ -260,17 +274,53 @@ impl InstallError {
     }
 }
 
+/// An account of the server that has access to the world or could get it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub uid: u32,
+    /// Empty when the account was deleted and only its access is left.
+    pub name: String,
+    pub access: Option<Access>,
+    /// The account of this connection.
+    pub you: bool,
+}
+
+#[derive(Default)]
+struct Accounts {
+    you: Option<u32>,
+    list: Vec<Account>,
+}
+
+impl Accounts {
+    fn read(&mut self, line: &str) {
+        let mut words = line.split(' ');
+        match (words.next(), words.next().and_then(|uid| uid.parse().ok())) {
+            (Some("you"), Some(uid)) => self.you = Some(uid),
+            (Some("person"), Some(uid)) => {
+                let access = match words.next() {
+                    Some("editor") => Some(Access::EditLayout),
+                    Some("viewer") => Some(Access::View),
+                    _ => None,
+                };
+                let name = words.next().unwrap_or_default();
+                let plain = |c: u8| c.is_ascii_alphanumeric() || b"_.-".contains(&c);
+                if name.len() <= 64 && name.bytes().all(plain) {
+                    self.list.push(Account {
+                        uid,
+                        name: name.into(),
+                        access,
+                        you: self.you == Some(uid),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Remote {
-    // Also after a refused login to the world: a different release needs an
-    // upgrade and a broken installation needs a repair.
     fn installer(&self, attempt: Attempt) -> Result<&Link, Error> {
-        let ready = matches!(
-            self.state.phase(),
-            Phase::Basic
-                | Phase::Shared
-                | Phase::Blocked(Block::VersionMismatch { .. } | Block::AgentUnavailable)
-        );
-        if !ready || self.state.attempt() != Some(attempt) {
+        if !super::administrable(self.state.phase()) || self.state.attempt() != Some(attempt) {
             return Err(Error::NotReady);
         }
         self.link
@@ -357,6 +407,43 @@ impl Remote {
             .map_err(|_| InstallError::NotReady)?;
         administer(link, "rr_remove\n", |_| ()).await
     }
+
+    /// Who has access to the world and who could be invited. Needs root, like
+    /// everything about people, and changes nothing.
+    pub async fn accounts(&self, attempt: Attempt) -> Result<Vec<Account>, InstallError> {
+        let link = self.host(attempt)?;
+        let mut accounts = Accounts::default();
+        as_root(link, "rr_people\n", |line| accounts.read(line)).await?;
+        Ok(accounts.list)
+    }
+
+    /// Lets an existing account of the server into the world or changes what it
+    /// may do there. No account is created. The person has to log in again.
+    pub async fn invite(
+        &self,
+        attempt: Attempt,
+        uid: u32,
+        access: Access,
+    ) -> Result<(), InstallError> {
+        let role = match access {
+            Access::EditLayout => "editor",
+            Access::View => "viewer",
+        };
+        let call = format!("rr_invite {uid} {role}\n");
+        as_root(self.host(attempt)?, &call, |_| ()).await
+    }
+
+    /// Takes the access away and ends the person's open channels to the world.
+    /// Their SSH login and terminals are not touched.
+    pub async fn dismiss(&self, attempt: Attempt, uid: u32) -> Result<(), InstallError> {
+        as_root(self.host(attempt)?, &format!("rr_dismiss {uid}\n"), |_| ()).await
+    }
+
+    fn host(&self, attempt: Attempt) -> Result<&Link, InstallError> {
+        self.ready(attempt, Operation::ViewWorld)
+            .map(AsRef::as_ref)
+            .map_err(|_| InstallError::NotReady)
+    }
 }
 
 fn random() -> u64 {
@@ -412,10 +499,7 @@ async fn administer(
     call: &str,
     mut progress: impl FnMut(InstallStep) + Send,
 ) -> Result<(), InstallError> {
-    let mut script = String::with_capacity(SCRIPT.len() + call.len());
-    // A Windows checkout may have CRLF line ends.
-    let _ = write!(script, "{}\n{call}", SCRIPT.replace('\r', ""));
-    run(link, AS_ROOT, &script, |line| {
+    as_root(link, call, |line| {
         let step = line.strip_prefix("step ").and_then(InstallStep::parse);
         // The caller has already announced the check.
         if let Some(step) = step.filter(|step| *step != InstallStep::Check) {
@@ -423,6 +507,17 @@ async fn administer(
         }
     })
     .await
+}
+
+async fn as_root(
+    link: &Link,
+    call: &str,
+    line: impl FnMut(&str) + Send,
+) -> Result<(), InstallError> {
+    let mut script = String::with_capacity(SCRIPT.len() + call.len());
+    // A Windows checkout may have CRLF line ends.
+    let _ = write!(script, "{}\n{call}", SCRIPT.replace('\r', ""));
+    run(link, AS_ROOT, &script, line).await
 }
 
 /// Runs one script to its `rr-done`. Everything without our prefix, such as
@@ -637,6 +732,34 @@ mod tests {
         assert_eq!(facts.check(), Err(InstallError::NoSpace));
         facts.read("system Debian 13");
         assert_eq!(facts.check(), Err(InstallError::UnsupportedSystem));
+    }
+
+    #[test]
+    fn accounts_keep_deleted_people_and_drop_strange_names() {
+        let mut accounts = Accounts::default();
+        for line in [
+            "you 1000",
+            "person 0 none root",
+            "person 1000 editor ivan",
+            "person 1001 viewer anna.k",
+            "person 1002 editor",
+            "person 1003 none a;b",
+            "person x editor y",
+        ] {
+            accounts.read(line);
+        }
+        let seen: Vec<_> = accounts
+            .list
+            .iter()
+            .map(|a| (a.uid, a.name.as_str(), a.access.is_some(), a.you))
+            .collect();
+        let expected = [
+            (0, "root", false, false),
+            (1000, "ivan", true, true),
+            (1001, "anna.k", true, false),
+            (1002, "", true, false),
+        ];
+        assert_eq!(seen, expected);
     }
 
     #[test]

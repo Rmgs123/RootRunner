@@ -12,7 +12,7 @@ use crate::{
 };
 
 pub(super) struct Session {
-    stream: ChannelStream<client::Msg>,
+    pub(super) stream: ChannelStream<client::Msg>,
     editable: bool,
 }
 
@@ -34,7 +34,7 @@ pub(super) async fn discover(link: &Link, client_version: &Version) -> Result<Ad
     join(link, client_version).await
 }
 
-async fn join(link: &Link, client_version: &Version) -> Result<Admission, Error> {
+pub(super) async fn join(link: &Link, client_version: &Version) -> Result<Admission, Error> {
     let channel = channels::subsystem(link, super::on_jump::Job::World)
         .await
         .map_err(|_| Error::AgentUnavailable)?;

@@ -3,7 +3,7 @@ extends CanvasLayer
 
 const HINTS := [["W A S D", "идти"], ["Shift", "бег"], ["Мышь или стрелки", "смотреть"], ["V", "первое или третье лицо"],
 	["Колесо", "отдалить камеру"], ["Tab", "список серверов"], ["E", "действие рядом, экран вблизи"], ["C", "сесть или встать"], ["Ctrl", "присесть: нажать или держать"], ["G или 1–9", "жесты"], ["M", "куда пойти"], ["H", "домой"], ["T", "планшет с терминалом"], ["Esc", "вернуть курсор"],
-	["F2", "графика"], ["F1", "скрыть подсказки"]]
+	["P", "кто на сервере"], ["F2", "графика"], ["F1", "скрыть подсказки"]]
 
 const ServerList := preload("res://scripts/server_list.gd")
 const Choice := preload("res://scripts/choice.gd")
@@ -19,6 +19,7 @@ const Inventory := preload("res://scripts/inventory.gd")
 const Handbook := preload("res://scripts/handbook.gd")
 const FileDesk := preload("res://scripts/file_desk.gd")
 const ProjectForm := preload("res://scripts/project_form.gd")
+const PeoplePanel := preload("res://scripts/people_panel.gd")
 const Farewell := preload("res://scripts/farewell.gd")
 const NIGHT := Color(0.008, 0.010, 0.014)
 const DAWN := Color(0.80, 0.82, 0.84)
@@ -48,6 +49,8 @@ var handbook := Handbook.new()
 ## Файлы работают только с настоящими серверами.
 var files := FileDesk.new()
 var project := ProjectForm.new()
+## Кто на сервере и кому открыт его мир.
+var people := PeoplePanel.new()
 ## Вопрос при закрытии окна, пока идёт копирование.
 var farewell := Farewell.new()
 
@@ -108,6 +111,7 @@ func bind(player: Node, hub: RefCounted, link: RefCounted) -> void:
 	handbook.setup(player, core)
 	files.setup(player, hub, link, core)
 	project.setup(player, core)
+	people.setup(player, core)
 	farewell.setup(player, core)
 	key.setup(player, core)
 	secret.setup(player)
@@ -120,7 +124,7 @@ func bind(player: Node, hub: RefCounted, link: RefCounted) -> void:
 	handbook.beside = func() -> bool: return screen.visible
 	handbook.keys_taken.connect(func(_on: bool) -> void: _share())
 	# Порядок важен: кто добавлен позже, тот первым получает клавиши.
-	_layers = [list, places, screen, wardrobe, form, install, inventory, handbook, files, project, key, secret, farewell]
+	_layers = [list, places, screen, wardrobe, form, install, inventory, handbook, files, project, people, key, secret, farewell]
 	for layer in _layers:
 		add_child(layer)
 		layer.visibility_changed.connect(_share)

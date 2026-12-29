@@ -12,7 +12,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use crate::{engine::code, store::Server};
 
 /// Оболочек на основном соединении и на каждом дополнительном.
-const MAIN: usize = 5;
+const MAIN: usize = 4;
 const EXTRA: usize = 8;
 const MOST: usize = 6;
 

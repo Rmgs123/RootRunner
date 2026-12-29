@@ -220,3 +220,47 @@ func world(_id: String) -> Dictionary:
 
 func terminal_open(_id: String, _columns: int, _rows: int) -> String:
 	return ""
+
+## Что о себе рассказал клиент и вымышленные соседи. Проверки меняют neighbours, crowd_state и staff.
+var said := {}
+var crowd_state := "fresh"
+var neighbours: Array[Dictionary] = [
+	{"id": 7, "account": "anna", "you": false, "quiet": false, "name": "Анна", "tint": 1, "place": "lobby", "terminal": false,
+		"stance": {"at": Vector3(-0.9, 0, 4.6), "yaw": 2.7, "look": Vector2(2.7, 0), "low": false, "typing": false, "seat": -1, "sat": false, "act": "", "acts": 0}},
+	{"id": 9, "account": "deploy", "you": false, "quiet": false, "name": "Олег", "tint": 4, "place": "server", "terminal": true, "stance": {}}]
+var staff: Array[Dictionary] = [{"uid": 1000, "name": "demo", "role": "editor", "you": true}, {"uid": 1001, "name": "anna", "role": "editor", "you": false},
+	{"uid": 1002, "name": "deploy", "role": "viewer", "you": false}, {"uid": 1003, "name": "maria", "role": "", "you": false}]
+## Ошибка вместо ответа на вопрос о доступе.
+var access_error := ""
+
+
+func here(id: String, about: Dictionary) -> void:
+	if not said.has(id):
+		stir(id)
+	said[id] = about
+
+
+func people(id: String) -> Dictionary:
+	if not said.has(id):
+		return {"state": "", "people": []}
+	var me: Dictionary = {"id": 8, "account": "demo", "you": true, "quiet": false}
+	me.merge(said[id])
+	me.stance = {}
+	return {"state": crowd_state, "people": [me] + neighbours.duplicate(true)}
+
+
+## Соседи изменились: клиент узнаёт об этом так же, как от настоящей библиотеки.
+func stir(id: String) -> void:
+	_say({"kind": "people", "id": id})
+
+
+func accounts(id: String) -> void:
+	_say({"kind": "accounts", "id": id, "uid": -1, "error": access_error, "list": null if access_error else staff.duplicate(true)}, 0.3)
+
+
+func set_access(id: String, uid: int, role: String) -> void:
+	if access_error.is_empty():
+		for item in staff:
+			if item.uid == uid:
+				item.role = role
+	_say({"kind": "accounts", "id": id, "uid": uid, "error": access_error, "list": staff.duplicate(true)}, 0.4)

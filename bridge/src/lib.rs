@@ -4,6 +4,7 @@
 mod desk;
 mod engine;
 mod lines;
+mod people;
 mod screen;
 mod store;
 mod world;
@@ -11,7 +12,10 @@ mod world;
 use std::path::Path;
 
 use godot::prelude::*;
-use rootrunner_core::{agent::ProjectEdit, ssh::Secrets};
+use rootrunner_core::{
+    agent::{Access, Person, Presence, ProjectEdit, Stance},
+    ssh::Secrets,
+};
 use rootrunner_guide::{Catalog, Handbook, TRAINING_EXAMPLE_LABEL};
 use rootrunner_terminal::{CellPos, Key, Modifiers, ScreenUpdate, SessionState, Size, Snapshot};
 
@@ -77,6 +81,71 @@ fn integer(data: &VarDictionary, key: &str) -> Option<i64> {
                 .parse()
                 .ok()
         })
+}
+
+fn flag(data: &VarDictionary, key: &str) -> bool {
+    data.get(key).is_some_and(|v| v.booleanize())
+}
+
+/// Угол в десятых долях градуса.
+fn tenths(angle: f32) -> i16 {
+    let turn = std::f32::consts::TAU;
+    let angle = angle - turn * (angle / turn).round();
+    (angle.to_degrees() * 10.0).round().clamp(-1800.0, 1800.0) as i16
+}
+
+fn angle(tenths: i16) -> f32 {
+    (f32::from(tenths) / 10.0).to_radians()
+}
+
+/// Метры и радианы сцены в целые сообщения.
+fn presence(data: &VarDictionary) -> Presence {
+    let stance = data
+        .get("stance")
+        .and_then(|v| v.try_to::<VarDictionary>().ok())
+        .filter(|stance| !stance.is_empty())
+        .map(|stance| {
+            let get = |key| stance.get(key).unwrap_or_default();
+            let at: Vector3 = get("at").try_to().unwrap_or_default();
+            let look: Vector2 = get("look").try_to().unwrap_or_default();
+            let yaw: f64 = get("yaw").try_to().unwrap_or_default();
+            Stance {
+                at_mm: [at.x, at.y, at.z].map(|v| (v * 1000.0).round() as i32),
+                yaw: tenths(yaw as f32),
+                look: [tenths(look.x), tenths(look.y)],
+                low: flag(&stance, "low"),
+                typing: flag(&stance, "typing"),
+                seat: integer(&stance, "seat").and_then(|v| u16::try_from(v).ok()),
+                sat: flag(&stance, "sat"),
+                act: text(&stance, "act"),
+                acts: integer(&stance, "acts").unwrap_or(0) as u32,
+            }
+        });
+    Presence {
+        name: text(data, "name"),
+        tint: integer(data, "tint").unwrap_or(0).clamp(0, 255) as u8,
+        place: text(data, "place"),
+        terminal: flag(data, "terminal"),
+        stance,
+    }
+}
+
+fn person_out(person: &Person) -> VarDictionary {
+    let about = &person.about;
+    let mut out = vdict! {
+        "id" => person.id as i64, "account" => person.account.as_str(), "you" => person.you, "quiet" => person.quiet,
+        "name" => about.name.as_str(), "tint" => i64::from(about.tint), "place" => about.place.as_str(), "terminal" => about.terminal,
+    };
+    let mut stance = VarDictionary::new();
+    if let Some(s) = &about.stance {
+        let [x, y, z] = s.at_mm.map(|v| v as f32 / 1000.0);
+        stance = vdict! {
+            "at" => Vector3::new(x, y, z), "yaw" => angle(s.yaw), "look" => Vector2::new(angle(s.look[0]), angle(s.look[1])),
+            "low" => s.low, "typing" => s.typing, "seat" => s.seat.map_or(-1, i64::from), "sat" => s.sat, "act" => s.act.as_str(), "acts" => i64::from(s.acts),
+        };
+    }
+    out.set("stance", &stance);
+    out
 }
 
 fn node(data: &VarDictionary) -> Node {
@@ -172,6 +241,23 @@ fn event_out(event: Event) -> VarDictionary {
             error,
         } => {
             vdict! { "kind" => "project", "id" => &name(id), "name" => project.as_str(), "error" => error }
+        }
+        Event::People { id } => vdict! { "kind" => "people", "id" => &name(id) },
+        Event::Accounts {
+            id,
+            uid,
+            error,
+            list,
+        } => {
+            let mut out =
+                vdict! { "kind" => "accounts", "id" => &name(id), "uid" => uid, "error" => error };
+            let list = if list.is_null() {
+                Value::Array(Vec::new())
+            } else {
+                list
+            };
+            out.set("list", &variant(list));
+            out
         }
         Event::Lost { id } => vdict! { "kind" => "lost", "id" => &name(id) },
         Event::Terminal { term } => vdict! { "kind" => "terminal", "term" => term.as_str() },
@@ -590,6 +676,47 @@ impl RootRunnerCore {
     fn remove_project(&self, id: GString, project: GString) {
         if let Some(engine) = &self.engine {
             engine.edit_project(number(&id), project.to_string(), None);
+        }
+    }
+
+    // --- Участники
+
+    /// О себе: name, tint, place, terminal и stance с местом в комнате.
+    #[func]
+    fn here(&self, id: GString, data: VarDictionary) {
+        if let Some(engine) = &self.engine {
+            engine.here(number(&id), presence(&data));
+        }
+    }
+
+    #[func]
+    fn people(&self, id: GString) -> VarDictionary {
+        let (state, people) = self
+            .engine
+            .as_ref()
+            .map(|e| e.people(number(&id)))
+            .unwrap_or_default();
+        let people: VarArray = people.iter().map(|p| person_out(p).to_variant()).collect();
+        vdict! { "state" => state, "people" => &people }
+    }
+
+    #[func]
+    fn accounts(&self, id: GString) {
+        if let Some(engine) = &self.engine {
+            engine.accounts(number(&id), None);
+        }
+    }
+
+    /// role: editor, viewer или пусто — забрать доступ.
+    #[func]
+    fn set_access(&self, id: GString, uid: i64, role: GString) {
+        let access = match role.to_string().as_str() {
+            "editor" => Some(Access::EditLayout),
+            "viewer" => Some(Access::View),
+            _ => None,
+        };
+        if let (Some(engine), Ok(uid)) = (&self.engine, u32::try_from(uid)) {
+            engine.accounts(number(&id), Some((uid, access)));
         }
     }
 
