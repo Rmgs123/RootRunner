@@ -37,14 +37,24 @@ fi
 docker_local() {
     timeout -k 1 4 docker --host unix:///var/run/docker.sock "$@"
 }
+# The same check as in sources.sh: a stop on purpose is not a failure.
+starved() {
+    local dead
+    dead=$(docker_local ps -aq --no-trunc --filter exited=137) || return
+    [[ -z $dead ]] || mapfile -t dead < <(head -n 64 <<<"$dead")
+    [[ -z ${dead[0]} ]] || oom=$(docker_local container inspect \
+        --format '{{if .State.OOMKilled}}{{.Id}}{{end}}' -- "${dead[@]}" | tr -d '\n')
+    return 0
+}
 if ! command -v docker >/dev/null; then
     echo rr-docker absent
 elif ! test -S /var/run/docker.sock; then
     echo rr-docker unavailable
 elif ! test -w /var/run/docker.sock; then
     echo rr-docker denied
-elif docker_local ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}' |
-    awk -F'|' '{print (($3=="dead" || $3=="restarting" || $4~/unhealthy|Exited \([1-9]/) ? "0 " : ($3=="running" ? "1 " : "2 ")) $0}' | limited 64 box 18000; then
+elif starved && docker_local ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}' |
+    awk -F'|' -v OFS='|' -v oom="$oom" 'length($1)==64 && index(oom,$1) { sub(/^Exited \(137\)/,"OOM (137)",$4) }
+        {print (($3=="dead" || $3=="restarting" || $4~/unhealthy|^OOM/ || ($4~/^Exited \([1-9]/ && $4!~/^Exited \((137|143)\)/)) ? "0 " : ($3=="running" ? "1 " : "2 ")) $0}' | limited 64 box 18000; then
     echo rr-docker ok
     if docker_local stats --no-stream --no-trunc --format '{{.ID}}|{{.CPUPerc}}|{{.MemUsage}}' |
         awk 'NR<=64 && length($0)<=150 {print "rr-usage " $0}'; then

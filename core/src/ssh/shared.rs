@@ -6,7 +6,7 @@ use super::{AgentReport, Error, Link, Remote, bounded, channels};
 use crate::{
     Attempt, Event, Operation, Outcome, Phase, Version, World,
     agent::{
-        self, Layout, Machine, Move, Project, ProjectEdit, Receipt,
+        self, Item, ItemEdit, Layout, Machine, Move, Project, ProjectEdit, Receipt,
         wire::{self, Request, Response},
     },
 };
@@ -174,6 +174,32 @@ impl Remote {
             .await
     }
 
+    /// Places, moves or connects an item. The result arrives through [`WorldWatch`].
+    pub async fn put_item(&mut self, attempt: Attempt, item: &ItemEdit) -> Result<(), Error> {
+        self.edit_projects(
+            attempt,
+            item.valid(),
+            Request::PutItem { item: item.clone() },
+        )
+        .await
+    }
+
+    /// Nothing happens to the resource the item shows.
+    pub async fn remove_item(
+        &mut self,
+        attempt: Attempt,
+        id: &str,
+        base: u64,
+        gentle: bool,
+    ) -> Result<(), Error> {
+        let request = Request::RemoveItem {
+            id: id.into(),
+            base,
+            gentle,
+        };
+        self.edit_projects(attempt, id.len() <= 64, request).await
+    }
+
     async fn edit_projects(
         &mut self,
         attempt: Attempt,
@@ -246,8 +272,13 @@ impl Remote {
             self.shared = Some(session);
             return Err(Error::World(reason.into()));
         }
-        if let (Response::Done, Request::SaveProject { .. } | Request::RemoveProject { .. }) =
-            (&response, &request)
+        if let (
+            Response::Done,
+            Request::SaveProject { .. }
+            | Request::RemoveProject { .. }
+            | Request::PutItem { .. }
+            | Request::RemoveItem { .. },
+        ) = (&response, &request)
         {
             self.shared = Some(session);
             return Ok((false, None));
@@ -300,6 +331,7 @@ impl Remote {
 pub struct WorldUpdate {
     pub machine: Option<Machine>,
     pub projects: Option<Vec<Project>>,
+    pub items: Option<Vec<Item>>,
     pub layout: Option<Layout>,
     pub editable: bool,
 }
@@ -337,12 +369,13 @@ impl WorldWatch {
                     .map_err(|_| Error::Transport)
             })
             .await?;
-            let (machine, projects, delta) = match response {
+            let (machine, projects, items, delta) = match response {
                 Response::World {
                     machine,
                     projects,
+                    items,
                     layout,
-                } => (machine, projects, layout),
+                } => (machine, projects, items, layout),
                 Response::Denied => return Err(Error::AgentDenied),
                 _ => return Err(Error::AgentUnavailable),
             };
@@ -351,16 +384,20 @@ impl WorldWatch {
                 || projects
                     .as_ref()
                     .is_some_and(|list| !list.iter().all(Project::valid))
+                || items
+                    .as_ref()
+                    .is_some_and(|list| !list.iter().all(Item::valid))
                 || delta.is_some_and(|delta| !self.layout.merge(delta))
             {
                 return Err(Error::AgentUnavailable);
             }
             self.stream = Some(stream);
             self.started = true;
-            if changed || machine.is_some() || projects.is_some() {
+            if changed || machine.is_some() || projects.is_some() || items.is_some() {
                 return Ok(WorldUpdate {
                     machine,
                     projects,
+                    items,
                     layout: changed.then(|| self.layout.clone()),
                     editable: self.editable,
                 });

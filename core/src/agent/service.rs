@@ -11,7 +11,7 @@ use tokio::{
 };
 
 use super::{
-    Access, Agent, Error, Machine, Member, Move, Project, ProjectEdit, Report,
+    Access, Agent, Error, Item, ItemEdit, Machine, Member, Move, Project, ProjectEdit, Report,
     machine::{Meter, PERIOD},
     people::People,
     wire::{self, Refusal, Request, Response},
@@ -65,6 +65,7 @@ struct Seen {
     revision: u64,
     machine: Option<Machine>,
     projects: Option<Vec<Project>>,
+    items: Option<Vec<Item>>,
 }
 
 impl Service {
@@ -230,6 +231,8 @@ impl Service {
                 Request::Move { edit } => Some(Edit::Move(edit)),
                 Request::SaveProject { project } => Some(Edit::Save(project)),
                 Request::RemoveProject { name } => Some(Edit::Remove(name)),
+                Request::PutItem { item } => Some(Edit::Put(item)),
+                Request::RemoveItem { id, base, gentle } => Some(Edit::Take(id, base, gentle)),
                 Request::Deploy { report } => Some(Edit::Report(report)),
             };
             // Mark before querying. A commit during or after the read must
@@ -275,6 +278,12 @@ impl Service {
                 Some(Edit::Remove(name)) => {
                     return done(agent.remove_project(&member, &name), &signal);
                 }
+                Some(Edit::Put(item)) => {
+                    return quiet_done(agent.put_item(&member, &item), &signal);
+                }
+                Some(Edit::Take(id, base, gentle)) => {
+                    return quiet_done(agent.remove_item(&member, &id, base, gentle), &signal);
+                }
                 Some(Edit::Report(report)) => {
                     return done(agent.report(&member, &report), &signal);
                 }
@@ -309,10 +318,11 @@ impl Service {
                 return Ok(Response::Denied);
             }
             let (reader, after) = (member.clone(), seen.revision);
-            let (projects, layout) = self
+            let (projects, items, layout) = self
                 .database(move |agent| {
                     Ok((
                         agent.projects(&reader)?,
+                        agent.items(&reader)?,
                         agent.changes_since(&reader, after)?,
                     ))
                 })
@@ -324,8 +334,10 @@ impl Service {
 
             let machine = machine.filter(|new| seen.machine.as_ref() != Some(new));
             let projects = Some(projects).filter(|new| seen.projects.as_ref() != Some(new));
+            let items = Some(items).filter(|new| seen.items.as_ref() != Some(new));
             let layout = Some(layout).filter(|new| !new.placements.is_empty());
-            let quiet = machine.is_none() && projects.is_none() && layout.is_none();
+            let quiet =
+                machine.is_none() && projects.is_none() && items.is_none() && layout.is_none();
             if !quiet || !wait || Instant::now() >= deadline {
                 if let Some(machine) = &machine {
                     seen.machine = Some(machine.clone());
@@ -333,12 +345,16 @@ impl Service {
                 if let Some(projects) = &projects {
                     seen.projects = Some(projects.clone());
                 }
+                if let Some(items) = &items {
+                    seen.items = Some(items.clone());
+                }
                 if let Some(layout) = &layout {
                     seen.revision = layout.snapshot.revision;
                 }
                 return Ok(Response::World {
                     machine,
                     projects,
+                    items,
                     layout,
                 });
             }
@@ -355,12 +371,22 @@ enum Edit {
     Move(Move),
     Save(ProjectEdit),
     Remove(String),
+    Put(ItemEdit),
+    Take(String, u64, bool),
     Report(Report),
 }
 
 fn refuse(error: Error) -> Result<Response, Error> {
     let reason = Refusal::of(&error).ok_or(error)?;
     Ok(Response::Refused { reason })
+}
+
+/// An edit that changed nothing wakes nobody.
+fn quiet_done(result: Result<bool, Error>, changed: &watch::Sender<()>) -> Result<Response, Error> {
+    match result {
+        Ok(false) => Ok(Response::Done),
+        other => done(other.map(|_| ()), changed),
+    }
 }
 
 fn done(result: Result<(), Error>, changed: &watch::Sender<()>) -> Result<Response, Error> {
@@ -501,7 +527,7 @@ mod tests {
             // Even a waiting first request has something to say at once.
             assert!(matches!(
                 wire::exchange(channel, &watch(true)).await.unwrap(),
-                Response::World { machine: Some(_), projects: Some(list), layout: None }
+                Response::World { machine: Some(_), projects: Some(list), items: Some(_), layout: None }
                     if list.is_empty()
             ));
             assert!(matches!(
@@ -509,6 +535,7 @@ mod tests {
                 Response::World {
                     machine: None,
                     projects: None,
+                    items: None,
                     layout: None
                 }
             ));
@@ -521,6 +548,7 @@ mod tests {
                 room: "A".into(),
                 floor: 1,
                 path: "/srv".into(),
+                bare: false,
             },
         };
         let waiting = watch(true);

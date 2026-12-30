@@ -19,8 +19,18 @@ signal install_changed(data: Dictionary)
 ## Агент сообщил новые сведения о машине или проектах.
 signal world_changed(id: String)
 signal racks_changed(id: String)
+## Прочитан каталог сервера или место в папках.
+signal room_changed(id: String)
 ## Итог правки проекта: {id, name, error}.
 signal project_changed(data: Dictionary)
+## Итог правки предмета в комнате: {id, item, error}.
+signal item_changed(data: Dictionary)
+## Рубильник: планы действий или, при done, итог. Поля id, serial, done, data.
+signal control_answered(data: Dictionary)
+## Новое показание экрана: журнал или нагрузка процесса. key — ключ источника.
+signal reading_changed(id: String, key: String)
+## Журнал, открытый вблизи: новые строки, более старые или другое состояние.
+signal journal_changed(id: String)
 signal files_changed(data: Dictionary)
 ## Кто-то пришёл на сервер, ушёл или сдвинулся.
 signal people_changed(id: String)
@@ -76,8 +86,18 @@ func tick() -> void:
 				world_changed.emit(event.id)
 			"racks":
 				racks_changed.emit(event.id)
+			"room":
+				room_changed.emit(event.id)
 			"project":
 				project_changed.emit(event)
+			"item":
+				item_changed.emit(event)
+			"reading":
+				reading_changed.emit(event.id, event.key)
+			"journal":
+				journal_changed.emit(event.id)
+			"control":
+				control_answered.emit(event)
 			"files":
 				files_changed.emit(event)
 			"people":

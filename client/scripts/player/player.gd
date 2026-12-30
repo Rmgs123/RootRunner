@@ -79,12 +79,14 @@ func _ready() -> void:
 	_probe.shape = tall
 	_probe.exclude = [get_rid()]
 	_probe.margin = 0.0
+	_probe.collision_mask = 1
 	var thin := CapsuleShape3D.new()
 	thin.radius = SLIM.x
 	thin.height = SLIM.y
 	_slim.shape = thin
 	_slim.exclude = [get_rid()]
 	_slim.margin = 0.0
+	_slim.collision_mask = 1
 	floor_snap_length = 0.15
 	add_child(avatar)
 	avatar.name = "Avatar"

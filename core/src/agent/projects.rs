@@ -49,7 +49,10 @@ pub struct Project {
     pub name: String,
     pub room: String,
     pub floor: i16,
+    /// Empty only for a bare room that belongs to no folder.
     pub path: String,
+    /// The room starts empty, editors furnish it.
+    pub bare: bool,
     pub active: Option<String>,
     pub release: Option<String>,
     pub stage: Option<Stage>,
@@ -64,6 +67,7 @@ pub struct ProjectEdit {
     pub room: String,
     pub floor: i16,
     pub path: String,
+    pub bare: bool,
 }
 
 /// A deploy script telling what it does. The agent never runs the deploy.
@@ -89,20 +93,21 @@ pub(super) fn label(value: &str, limit: usize) -> bool {
     (1..=limit).contains(&value.len()) && !value.chars().any(char::is_control)
 }
 
-fn described(name: &str, room: &str, path: &str) -> bool {
-    token(name) && label(room, 128) && label(path, 256) && path.starts_with('/')
+fn described(name: &str, room: &str, path: &str, bare: bool) -> bool {
+    let placed = label(path, 256) && path.starts_with('/');
+    token(name) && label(room, 128) && (placed || bare && path.is_empty())
 }
 
 impl ProjectEdit {
     pub fn valid(&self) -> bool {
-        described(&self.name, &self.room, &self.path)
+        described(&self.name, &self.room, &self.path, self.bare)
     }
 }
 
 #[cfg(any(feature = "ssh", test))]
 impl Project {
     pub(crate) fn valid(&self) -> bool {
-        described(&self.name, &self.room, &self.path)
+        described(&self.name, &self.room, &self.path, self.bare)
             && [&self.active, &self.release]
                 .into_iter()
                 .flatten()
@@ -125,6 +130,7 @@ fn read_project(row: &Row<'_>) -> rusqlite::Result<Project> {
         room: row.get("room")?,
         floor: row.get("floor")?,
         path: row.get("path")?,
+        bare: row.get("bare")?,
         active: row.get("active")?,
         release: row.get("release")?,
         stage: stage.as_deref().and_then(Stage::parse),
@@ -168,10 +174,10 @@ impl Agent {
             return Err(Error::Full);
         }
         tx.execute(
-            "INSERT INTO projects(name,room,floor,path) VALUES (?1,?2,?3,?4)
+            "INSERT INTO projects(name,room,floor,path,bare) VALUES (?1,?2,?3,?4,?5)
              ON CONFLICT(name) DO UPDATE
-             SET room=excluded.room, floor=excluded.floor, path=excluded.path",
-            params![edit.name, edit.room, edit.floor, edit.path],
+             SET room=excluded.room, floor=excluded.floor, path=excluded.path, bare=excluded.bare",
+            params![edit.name, edit.room, edit.floor, edit.path, edit.bare],
         )?;
         tx.commit()?;
         Ok(())

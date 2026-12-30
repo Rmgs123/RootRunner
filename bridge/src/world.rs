@@ -9,7 +9,7 @@ use std::{
 
 use rootrunner_core::{
     Attempt, Phase, Version,
-    agent::{self, Machine, Project, ProjectEdit},
+    agent::{self, Item, ItemEdit, Machine, Project, ProjectEdit, Source, SourceKind},
     ssh::{Error, Facts, InstallError, InstallStep, Package, Remote, WorldUpdate},
 };
 use serde_json::{Value, json};
@@ -28,6 +28,7 @@ const LOCAL: &str = "ROOTRUNNER_AGENT_PACKAGE";
 pub(crate) struct World {
     machine: Option<Machine>,
     projects: Vec<Project>,
+    items: Vec<Item>,
     editable: bool,
     /// Наблюдение идёт. Иначе сведения устарели.
     pub(crate) fresh: bool,
@@ -43,8 +44,43 @@ impl World {
         if let Some(projects) = update.projects {
             self.projects = projects;
         }
+        if let Some(items) = update.items {
+            self.items = items;
+        }
         self.editable = update.editable;
         self.fresh = true;
+    }
+
+    /// К чему такого вида подключены предметы комнаты, без повторов и в постоянном порядке.
+    pub(crate) fn sources(&self, project: &str, kind: agent::SourceKind) -> Vec<String> {
+        let names: std::collections::BTreeSet<_> = self
+            .items
+            .iter()
+            .filter(|item| item.project == project)
+            .filter_map(|item| item.source.as_ref())
+            .filter(|source| source.kind == kind)
+            .map(|source| source.name.clone())
+            .collect();
+        names.into_iter().collect()
+    }
+
+    /// Что экраны комнаты читают сверх каталога: журналы и нагрузка процессов. Нагрузка остального приходит со стойками.
+    pub(crate) fn readings(&self, project: &str) -> (Vec<Source>, Vec<Source>) {
+        let (mut logs, mut loads) = (Vec::new(), Vec::new());
+        for item in self.items.iter().filter(|item| item.project == project) {
+            let Some(source) = &item.source else { continue };
+            let list = match (source.kind, item.view.as_str()) {
+                (SourceKind::Process, "load") => &mut loads,
+                (SourceKind::Compose | SourceKind::Container | SourceKind::Unit, "log") => {
+                    &mut logs
+                }
+                _ => continue,
+            };
+            if !list.contains(source) {
+                list.push(source.clone());
+            }
+        }
+        (logs, loads)
     }
 
     fn view(&self) -> Value {
@@ -60,12 +96,23 @@ impl World {
             .iter()
             .map(|p| {
                 json!({
-                    "name": p.name, "room": p.room, "floor": p.floor, "path": p.path, "active": p.active, "release": p.release,
+                    "name": p.name, "room": p.room, "floor": p.floor, "path": p.path, "bare": p.bare, "active": p.active, "release": p.release,
                     "stage": p.stage.map(|stage| stage.as_str()), "changed_at": p.changed_at,
                 })
             })
             .collect();
-        json!({ "machine": machine, "projects": projects, "editable": self.editable, "fresh": self.fresh })
+        let items: Vec<_> = self
+            .items
+            .iter()
+            .map(|i| {
+                json!({
+                    "id": i.id, "project": i.project, "kind": i.kind, "look": i.look, "view": i.view, "mark": i.mark, "revision": i.revision,
+                    "source": i.source.as_ref().map(|s| json!({ "kind": s.kind.as_str(), "name": s.name, "path": s.path })),
+                    "at": i.pose.position_mm.map(|mm| f64::from(mm) / 1000.0), "yaw": i.pose.yaw_deg,
+                })
+            })
+            .collect();
+        json!({ "machine": machine, "projects": projects, "items": items, "editable": self.editable, "fresh": self.fresh })
     }
 }
 
@@ -105,6 +152,8 @@ fn refusal(error: &Error) -> &'static str {
         Error::World(agent::Error::Invalid) => "invalid",
         Error::World(agent::Error::Full) => "full",
         Error::World(agent::Error::Missing) => "missing",
+        Error::World(agent::Error::Conflict) => "conflict",
+        Error::World(agent::Error::Occupied) => "occupied",
         Error::World(_) => "failed",
         other => code(other).1,
     }
@@ -227,18 +276,57 @@ impl Engine {
         world.map_or_else(|| World::default().view(), |open| held(&open.world).view())
     }
 
-    /// Пустой edit удаляет проект name. Итог приходит событием, новый список — через наблюдение.
-    pub fn edit_project(&self, id: u64, name: String, edit: Option<ProjectEdit>) {
-        let shared = self.shared.clone();
+    /// Соединение для правки мира. Пока ставится пакет, правка ждала бы конца установки и не пускала новые терминалы.
+    pub(crate) fn editing(&self, id: u64) -> Result<(Arc<RwLock<Remote>>, Attempt), &'static str> {
         let working = held(&self.shared.slots)
             .get(&id)
             .and_then(|slot| slot.work.as_ref())
             .is_some_and(|task| !task.is_finished());
-        // Правка ждала бы конца установки и не пускала новые терминалы.
-        let site = self.site(id).filter(|_| !working);
-        let Some((remote, attempt)) = site else {
-            let error = if working { "busy" } else { "link_lost" };
-            return shared.say(Event::Project { id, name, error });
+        if working {
+            return Err("busy");
+        }
+        self.site(id).ok_or("link_lost")
+    }
+
+    /// None — данные из клиента не складываются в правку.
+    pub fn put_item(&self, id: u64, item: String, edit: Option<ItemEdit>) {
+        let shared = self.shared.clone();
+        let (site, edit) = match (self.editing(id), edit) {
+            (Ok(site), Some(edit)) => (site, edit),
+            (Err(error), _) => return shared.say(Event::Item { id, item, error }),
+            (_, None) => {
+                let error = "invalid";
+                return shared.say(Event::Item { id, item, error });
+            }
+        };
+        self.runtime.spawn(async move {
+            let done = site.0.write().await.put_item(site.1, &edit).await;
+            let error = done.as_ref().err().map_or("", refusal);
+            shared.say(Event::Item { id, item, error });
+        });
+    }
+
+    pub fn remove_item(&self, id: u64, item: String, base: u64) {
+        let shared = self.shared.clone();
+        let site = match self.editing(id) {
+            Ok(site) => site,
+            Err(error) => return shared.say(Event::Item { id, item, error }),
+        };
+        self.runtime.spawn(async move {
+            let mut remote = site.0.write().await;
+            let done = remote.remove_item(site.1, &item, base, false).await;
+            drop(remote);
+            let error = done.as_ref().err().map_or("", refusal);
+            shared.say(Event::Item { id, item, error });
+        });
+    }
+
+    /// Пустой edit удаляет проект name. Итог приходит событием, новый список — через наблюдение.
+    pub fn edit_project(&self, id: u64, name: String, edit: Option<ProjectEdit>) {
+        let shared = self.shared.clone();
+        let (remote, attempt) = match self.editing(id) {
+            Ok(site) => site,
+            Err(error) => return shared.say(Event::Project { id, name, error }),
         };
         self.runtime.spawn(async move {
             let done = {
@@ -344,6 +432,7 @@ mod tests {
         world.take(WorldUpdate {
             machine: Some(machine),
             projects: None,
+            items: None,
             layout: None,
             editable: true,
         });

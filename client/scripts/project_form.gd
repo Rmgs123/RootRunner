@@ -25,6 +25,9 @@ var _yes: Button
 var _drop: Button
 var _server := ""
 var _known := false
+## Комната пустая, её обставляют сами. Готовая обстановка осталась у проектов, созданных раньше.
+var _bare := true
+var _style: Button
 ## Ждём ответа сервера об этом проекте.
 var _waits := ""
 var _sure := false
@@ -45,6 +48,13 @@ func setup(who: Node, source: RefCounted) -> void:
 		one.text_changed.connect(func(_text: String) -> void: _touched())
 		one.text_submitted.connect(func(_text: String) -> void: _save())
 		_fields[item[0]] = one
+	var strip := row(column, 12)
+	var label := _text("Обстановка", 17, SOFT)
+	label.custom_minimum_size.x = 170
+	strip.add_child(label)
+	_style = button(strip, "", func() -> void:
+		_bare = not _bare
+		_touched())
 	_fields.name.max_length = 64
 	_fields.floor.max_length = 4
 	_note = line(column, 15, SOFT)
@@ -65,6 +75,7 @@ func show_project(record: Dictionary, item := {}) -> void:
 	_where.text = "%s · %s" % [plain(record.get("name", "")), plain(record.get("address", ""))]
 	for key: String in _fields:
 		_fields[key].text = str(item.get(key, ""))
+	_bare = item.get("bare", not _known)
 	if not _known:
 		_fields.floor.text = "1"
 	_fields.name.editable = not _known
@@ -80,6 +91,7 @@ func _touched() -> void:
 	_yes.disabled = _waits != ""
 	_drop.disabled = _waits != ""
 	_drop.text = "Убрать из RootRunner"
+	_style.text = "Пустая комната, расставлю сам" if _bare else "Готовая обстановка"
 	var name: String = _fields.name.text.strip_edges()
 	_note.text = "Папку и файлы на сервере это не меняет. Этапы выпуска присылает ваш скрипт выкладки:\n" + REPORT % (plain(name) if name else "ИМЯ")
 
@@ -104,10 +116,11 @@ func _save() -> void:
 		_fail("Укажите комнату: номер или короткое название.", "room")
 	elif not data.floor.is_valid_int() or absi(data.floor.to_int()) > 99:
 		_fail("Этаж — целое число от −99 до 99.", "floor")
-	elif not data.path.begins_with("/"):
-		_fail("Путь к папке начинается с /.", "path")
+	elif not data.path.begins_with("/") and not (_bare and data.path.is_empty()):
+		_fail("Путь к папке начинается с /. Без папки может быть только пустая комната.", "path")
 	else:
 		data.floor = data.floor.to_int()
+		data.bare = _bare
 		_waits = data.name
 		_touched()
 		core.api.save_project(_server, data)

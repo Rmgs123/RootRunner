@@ -118,6 +118,21 @@ fn unit(raw: &str) -> Option<(&str, Resource)> {
     ))
 }
 
+/// How a container ended. A stop on purpose ends with 143, or with 137 when
+/// the program ignored the request. The probe marks those out of memory.
+pub(super) fn ended(status: &str) -> Option<(&'static str, String)> {
+    if status.starts_with("OOM (137)") {
+        return Some(("failed", "exit 137 · OOM".into()));
+    }
+    let (code, _) = status.strip_prefix("Exited (")?.split_once(')')?;
+    let code: i32 = code.parse().ok()?;
+    let calm = matches!(code, 0 | 137 | 143);
+    Some((
+        if calm { "stopped" } else { "failed" },
+        format!("exit {code}"),
+    ))
+}
+
 fn container(raw: &str) -> Option<(&str, Resource)> {
     let [id, name, phase, status]: [&str; 4] =
         raw.split('|').collect::<Vec<_>>().try_into().ok()?;
@@ -125,10 +140,6 @@ fn container(raw: &str) -> Option<(&str, Resource)> {
     {
         return None;
     }
-    let exit = status
-        .strip_prefix("Exited (")
-        .and_then(|s| s.split_once(')'))
-        .and_then(|(v, _)| v.parse::<i32>().ok());
     // Do not surface arbitrary status strings (or changes of "Up N seconds").
     let (state, detail) = match phase {
         "running" if status.contains("(unhealthy)") => ("failed", "running · unhealthy".into()),
@@ -139,10 +150,7 @@ fn container(raw: &str) -> Option<(&str, Resource)> {
         "running" => ("running", phase.into()),
         "restarting" => ("restarting", phase.into()),
         "dead" => ("failed", phase.into()),
-        "exited" if exit.is_some() => (
-            if exit == Some(0) { "stopped" } else { "failed" },
-            format!("exit {}", exit?),
-        ),
+        "exited" if let Some(end) = ended(status) => end,
         "exited" | "created" | "paused" => ("stopped", phase.into()),
         "removing" => ("changing", phase.into()),
         _ => ("unknown", phase.into()),
@@ -323,7 +331,10 @@ mod tests {
             ("running|Up 1 minute (unhealthy)", "failed"),
             ("running|Up 1 minute (healthy)", "running"),
             ("exited|Exited (0)", "stopped"),
-            ("exited|Exited (137)", "failed"),
+            ("exited|Exited (137)", "stopped"),
+            ("exited|Exited (143)", "stopped"),
+            ("exited|Exited (1)", "failed"),
+            ("exited|OOM (137) 2 seconds ago", "failed"),
             ("restarting|Restarting (1)", "restarting"),
         ] {
             let item = container(&format!("{id}|worker|{state}")).unwrap().1;

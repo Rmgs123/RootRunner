@@ -45,7 +45,7 @@ func read_live(machine: Dictionary, items: Array) -> void:
 	for item: Dictionary in items:
 		var stage := Hub.clean(item, "stage")
 		projects.append({"name": Hub.clean(item, "name"), "floor": int(_number(item.get("floor"), 1.0)), "room": Hub.clean(item, "room"), "object": "", "active": Hub.clean(item, "active"), "release": Hub.clean(item, "release"),
-			"stage": stage if STAGES.has(stage) else "unknown", "path": Hub.clean(item, "path"), "when": _clock(item.get("changed_at"))})
+			"stage": stage if STAGES.has(stage) else "unknown", "path": Hub.clean(item, "path"), "bare": item.get("bare") == true, "when": _clock(item.get("changed_at"))})
 	problem = ""
 
 
@@ -76,7 +76,7 @@ func read_projects(text: String) -> bool:
 		var last: Dictionary = item.last if item.get("last") is Dictionary else {}
 		var stage := Hub.clean(last, "stage")
 		found.append({"name": name, "floor": int(_number(item.get("floor"), 0.0)), "room": Hub.clean(item, "room"), "object": Hub.clean(item, "object"), "active": Hub.clean(item, "active"),
-			"release": Hub.clean(last, "release"), "stage": stage if STAGES.has(stage) else "unknown"})
+			"release": Hub.clean(last, "release"), "stage": stage if STAGES.has(stage) else "unknown", "bare": item.get("bare") == true})
 	projects = found
 	problem = ""
 	return true

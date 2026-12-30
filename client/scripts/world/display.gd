@@ -5,6 +5,7 @@ extends Node3D
 const Kit := preload("res://scripts/world/mesh_kit.gd")
 const Page := preload("res://scripts/page.gd")
 const Feeds := preload("res://scripts/feeds.gd")
+const Graphics := preload("res://scripts/graphics.gd")
 const SCREEN := preload("res://shaders/screen.gdshader")
 const SHRINK := preload("res://shaders/shrink.gdshader")
 
@@ -24,6 +25,10 @@ var _rest := 0.0
 
 ## Кадр, в котором уже перерисован какой-нибудь терминал: за кадр меняется один.
 static var _busy := -1
+## Остальные экраны после общего обновления показаний перерисовываются по несколько за кадр.
+const PER_FRAME := 3
+static var _frame := -1
+static var _count := 0
 
 
 ## across — точек по ширине, columns — знаков в строке терминала, rim — ширина рамки.
@@ -39,6 +44,10 @@ func setup(name_id: String, area: Vector2, across: int, columns: int, rim := 0.0
 	add_child(_tiny)
 	# Вложенное изображение готовится раньше внешнего, поэтому копия берётся с того же кадра.
 	_tiny.add_child(_view)
+	_view.size_2d_override = pixels
+	_view.size_2d_override_stretch = true
+	add_to_group(Graphics.GROUP)
+	apply_graphics(Graphics.current)
 	_page.columns = columns
 	_page.size = pixels
 	_view.add_child(_page)
@@ -67,6 +76,14 @@ func setup(name_id: String, area: Vector2, across: int, columns: int, rim := 0.0
 	glass.set_shader_parameter("tiny", _tiny.get_texture())
 	_panel.material_override = glass
 	add_child(_panel)
+
+
+## На лёгком уровне картинка экрана занимает меньше видеопамяти, раскладка на ней прежняя.
+func apply_graphics(settings: Dictionary) -> void:
+	var pixels := Vector2i(Vector2(_view.size_2d_override) * settings.screens)
+	if pixels != _view.size:
+		_view.size = pixels
+		_dirty = true
 
 
 func bind(feeds: Feeds) -> void:
@@ -117,14 +134,22 @@ func _process(dt: float) -> void:
 	_rest -= dt
 	if not _dirty or _rest > 0.0:
 		return
+	var now := Engine.get_process_frames()
 	var running := drawn > 0 and _feeds != null and _feeds.terminal(_page.feed) != null
-	if running and _busy == Engine.get_process_frames():
+	if running and _busy == now:
+		return
+	if _frame != now:
+		_frame = now
+		_count = 0
+	if drawn > 0 and not running and _count >= PER_FRAME:
 		return
 	var camera := get_viewport().get_camera_3d()
 	if camera and not _seen(camera):
 		return
 	if running:
-		_busy = Engine.get_process_frames()
+		_busy = now
+	elif drawn > 0:
+		_count += 1
 	# Бегущий вывод терминала дальний экран обновляет реже: разницы не видно, а кадр легче.
 	_rest = 0.12 if camera and _nearest(to_local(camera.global_position)) > maxf(size.x, size.y) * 2.5 else 0.03
 	_dirty = false

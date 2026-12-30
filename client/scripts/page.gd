@@ -7,6 +7,7 @@ const Keys := preload("res://scripts/keys.gd")
 const Terminal := preload("res://scripts/terminal.gd")
 const LiveTerminal := preload("res://scripts/live_terminal.gd")
 const Overview := preload("res://scripts/overview.gd")
+const Widget := preload("res://scripts/widgets/widget.gd")
 const Fit := preload("res://scripts/world/fit.gd")
 
 const BACK := Color(0.040, 0.058, 0.078)
@@ -74,6 +75,9 @@ func _draw() -> void:
 		_overview()
 	elif kind == Feeds.PROJECTS:
 		_projects_page()
+	elif kind == "widget" and feeds.has(feed):
+		var data: Array = feeds.widget(feed.get_slice(":", 1))
+		said.append_array(Widget.paint(self, Rect2(Vector2.ZERO, size), data[0], data[1]))
 	elif kind == "deploy" and project:
 		_deploy(project)
 	elif kind == "files" and project:

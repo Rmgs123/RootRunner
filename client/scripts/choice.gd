@@ -21,7 +21,7 @@ func setup(who: Node) -> void:
 	column.add_child(_text("↑ ↓  выбрать      Enter  подтвердить      Esc  закрыть", 15, SOFT))
 
 
-## Ключи пункта: title, note, sign — короткая метка слева, here — пункт, где игрок уже находится.
+## Ключи пункта: title, note, sign — короткая метка слева, here — пункт, где игрок уже находится, now — слова об этом вместо «вы здесь».
 func show_items(title: String, list: Array[Dictionary]) -> void:
 	items = list
 	_title.text = title
@@ -46,7 +46,7 @@ func show_items(title: String, list: Array[Dictionary]) -> void:
 		var words := VBoxContainer.new()
 		words.mouse_filter = MOUSE_FILTER_IGNORE
 		words.add_theme_constant_override("separation", 1)
-		words.add_child(_text(item.title + (" · вы здесь" if item.get("here", false) else ""), 20, INK))
+		words.add_child(_text(item.title + (" · " + item.get("now", "вы здесь") if item.get("here", false) else ""), 20, INK))
 		words.add_child(_text(item.get("note", ""), 15, SOFT))
 		strip.add_child(words)
 		_rows.add_child(card)

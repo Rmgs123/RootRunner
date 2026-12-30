@@ -1,0 +1,267 @@
+{
+  "schema": "rootrunner.room.v1",
+  "demo": true,
+  "catalog": {
+    "measured_at": 1798500000,
+    "docker": {
+      "status": "ok",
+      "cut": false
+    },
+    "units": {
+      "status": "ok",
+      "cut": false
+    },
+    "processes": {
+      "status": "ok",
+      "cut": false
+    },
+    "apps": [
+      {
+        "key": "app:/opt/shop:shop",
+        "name": "shop",
+        "path": "/opt/shop",
+        "inside": null,
+        "sources": [
+          {
+            "key": "compose:/opt/shop:shop/web",
+            "kind": "compose",
+            "ref": "shop/web",
+            "path": "/opt/shop",
+            "name": "web",
+            "state": "running",
+            "detail": "running · healthy",
+            "user": null,
+            "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          {
+            "key": "compose:/opt/shop:shop/api",
+            "kind": "compose",
+            "ref": "shop/api",
+            "path": "/opt/shop",
+            "name": "api",
+            "state": "running",
+            "detail": "running",
+            "user": null,
+            "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          {
+            "key": "compose:/opt/shop:shop/db",
+            "kind": "compose",
+            "ref": "shop/db",
+            "path": "/opt/shop",
+            "name": "db",
+            "state": "failed",
+            "detail": "exit 1",
+            "user": null,
+            "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          }
+        ]
+      },
+      {
+        "key": "app:/srv/apps/blog:blog",
+        "name": "blog",
+        "path": "/srv/apps/blog",
+        "inside": "/srv/apps",
+        "sources": [
+          {
+            "key": "unit:/srv/apps/blog:blog.service",
+            "kind": "unit",
+            "ref": "blog.service",
+            "path": "/srv/apps/blog",
+            "name": "blog.service",
+            "state": "running",
+            "detail": "active · running",
+            "user": "www-data",
+            "id": null
+          }
+        ]
+      },
+      {
+        "key": "app:/srv/apps/bot:bot",
+        "name": "bot",
+        "path": "/srv/apps/bot",
+        "inside": "/srv/apps",
+        "sources": [
+          {
+            "key": "process:/srv/apps/bot:python3",
+            "kind": "process",
+            "ref": "python3",
+            "path": "/srv/apps/bot",
+            "name": "python3",
+            "state": "running",
+            "detail": "2 процесса",
+            "user": "operator1",
+            "id": null
+          }
+        ]
+      }
+    ],
+    "loose": [
+      {
+        "key": "unit::nginx.service",
+        "kind": "unit",
+        "ref": "nginx.service",
+        "path": null,
+        "name": "nginx.service",
+        "state": "running",
+        "detail": "active · running",
+        "user": null,
+        "id": null
+      },
+      {
+        "key": "container::cache",
+        "kind": "container",
+        "ref": "cache",
+        "path": null,
+        "name": "cache",
+        "state": "stopped",
+        "detail": "exit 0",
+        "user": null,
+        "id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      }
+    ]
+  },
+  "folders": [
+    {
+      "key": "folder:/opt/shop:",
+      "path": "/opt/shop",
+      "status": "ok",
+      "used": 19327352832,
+      "partial": false,
+      "measured_at": 1798499900,
+      "limit": 26843545600,
+      "disk": {
+        "mount": "/",
+        "total": 85899345920,
+        "free": 22548578304
+      },
+      "top": [
+        {
+          "name": "db-data",
+          "bytes": 11811160064
+        },
+        {
+          "name": "uploads",
+          "bytes": 5368709120
+        },
+        {
+          "name": "logs",
+          "bytes": 1610612736
+        }
+      ]
+    },
+    {
+      "key": "folder:/srv/private:",
+      "path": "/srv/private",
+      "status": "denied",
+      "used": null,
+      "partial": false,
+      "measured_at": null,
+      "limit": null,
+      "disk": null,
+      "top": []
+    },
+    {
+      "key": "folder:/srv/apps:",
+      "path": "/srv/apps",
+      "status": "ok",
+      "used": 3221225472,
+      "partial": true,
+      "measured_at": 1798499700,
+      "limit": null,
+      "disk": {
+        "mount": "/srv",
+        "total": 42949672960,
+        "free": 1073741824
+      },
+      "top": [
+        {
+          "name": "blog",
+          "bytes": 2147483648
+        }
+      ]
+    }
+  ],
+  "widgets": [
+    {
+      "view": "space",
+      "title": "/opt/shop",
+      "freshness": "fresh",
+      "folder": "folder:/opt/shop:"
+    },
+    {
+      "view": "space",
+      "title": "/srv/private",
+      "freshness": "denied",
+      "folder": "folder:/srv/private:"
+    },
+    {
+      "view": "space",
+      "title": "/srv/apps",
+      "freshness": "stale",
+      "folder": "folder:/srv/apps:"
+    },
+    {
+      "view": "state",
+      "title": "db",
+      "freshness": "fresh",
+      "state": "failed",
+      "detail": "exit 1",
+      "restarts": 4
+    },
+    {
+      "view": "load",
+      "title": "api",
+      "freshness": "fresh",
+      "cpu_pct": 37.5,
+      "memory": 432013312,
+      "cpu_history": [
+        12.0,
+        15.5,
+        null,
+        31.0,
+        44.0,
+        37.5
+      ],
+      "memory_history": [
+        398458880,
+        408944640,
+        null,
+        420478976,
+        429916160,
+        432013312
+      ]
+    },
+    {
+      "view": "load",
+      "title": "web",
+      "freshness": "waiting",
+      "cpu_pct": null,
+      "memory": null,
+      "cpu_history": [],
+      "memory_history": []
+    },
+    {
+      "view": "log",
+      "title": "api",
+      "freshness": "fresh",
+      "lines": [
+        "GET /cart 200 12 ms",
+        "POST /order 201 48 ms",
+        "db: connection refused"
+      ]
+    },
+    {
+      "view": "log",
+      "title": "db",
+      "freshness": "denied",
+      "lines": []
+    },
+    {
+      "view": "app",
+      "title": "shop",
+      "freshness": "fresh",
+      "app": "app:/opt/shop:shop"
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 //! Local model of one per-host agent. Only the trusted SSH adapter may supply
 //! an authenticated principal and grants. These are never fields of a request.
+mod items;
 mod layout;
 pub mod local;
 mod machine;
@@ -13,6 +14,7 @@ use std::{path::Path, sync::Arc};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 use crate::{Block, Version, admission::check_version};
+pub use items::{Item, ItemEdit, Source, SourceKind};
 pub use layout::{Layout, Move, Placement, Pose, Receipt};
 pub use machine::Machine;
 pub use people::{Person, Presence, Stance};
@@ -44,6 +46,8 @@ pub enum Error {
     Conflict,
     #[error("the world has reached the prototype limit")]
     Full,
+    #[error("the item is already connected to something")]
+    Occupied,
     #[error("no such project, add it in RootRunner first")]
     Missing,
 }
@@ -92,7 +96,7 @@ impl Agent {
     fn load(mut db: Connection, version: Version) -> Result<Self, Error> {
         let format: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let application: u32 = db.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-        if !matches!(format, 1 | 2) || application != 0x52525731 {
+        if !matches!(format, 1..=3) || application != 0x52525731 {
             return Err(Error::Format);
         }
         let integrity: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
@@ -138,8 +142,12 @@ impl Agent {
 /// Checked again inside the transaction: another process may have won.
 fn migrate(db: &mut Connection) -> Result<(), Error> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? == 1 {
+    let format: u32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if format < 2 {
         tx.execute_batch(include_str!("projects.sql"))?;
+    }
+    if format < 3 {
+        tx.execute_batch(include_str!("items.sql"))?;
     }
     tx.commit()?;
     Ok(())

@@ -18,6 +18,10 @@ const Tablet := preload("res://scripts/world/tablet.gd")
 const Core := preload("res://scripts/core.gd")
 const Feeds := preload("res://scripts/feeds.gd")
 const Crowd := preload("res://scripts/crowd.gd")
+const Builder := preload("res://scripts/builder.gd")
+const Breaker := preload("res://scripts/breaker.gd")
+const Journal := preload("res://scripts/journal.gd")
+const BareRoom := preload("res://scripts/world/bare_room.gd")
 const People := preload("res://scripts/people.gd")
 
 ## Home. Прежняя маленькая комната открывается только ключом --place home.
@@ -84,6 +88,12 @@ var _feeds := {}
 var _tablet := Tablet.new()
 ## Другие участники.
 var crowd := Crowd.new()
+## Расстановка предметов в комнате проекта.
+var builder := Builder.new()
+var breaker := Breaker.new()
+## Журнал, который читают вблизи, и подпись его окна.
+var journal := Journal.new()
+var _reading := {}
 ## Только что сохранённая запись: выбирается, как только появится в списке.
 var _saved := ""
 ## Откуда открыта форма записи: туда она и вернётся.
@@ -164,6 +174,15 @@ func _ready() -> void:
 		Graphics.save())
 	hud.handbook.can_insert = func() -> bool: return _typing_into() != null or (target != "" and not hud.screen.visible)
 	hud.handbook.insert.connect(_insert)
+	builder.setup(self)
+	breaker.setup(self)
+	add_child(builder)
+	add_child(breaker)
+	journal.arrived.connect(hud.journal.add_lines)
+	journal.turned.connect(hud.journal.set_state)
+	journal.restarted.connect(func() -> void: hud.journal.show_journal(_reading))
+	hud.journal.more_wanted.connect(journal.older)
+	hud.journal.closed.connect(journal.close)
 	# Крестик окна сначала спрашивает, не идёт ли копирование.
 	get_tree().auto_accept_quit = false
 	hud.farewell.leave.connect(func() -> void: get_tree().quit())
@@ -216,13 +235,16 @@ func open(where: String, id := "", spawn := "start", project_name := "") -> void
 		elif feeds.overview.find(project_name).is_empty() or not feeds.known():
 			where = LOBBY
 	project = project_name if where == PROJECT else ""
+	builder.leave()
+	hud.journal.open(false)
 	if room:
 		remove_child(room)
 		room.free()
 	place = where
 	target = "" if where in [HOME, HANGAR] else id
 	var record: Dictionary = hub.find(target)
-	room = PLACES[where][0].new()
+	var bare: bool = where == PROJECT and feeds_of(id).overview.find(project).get("bare", false)
+	room = BareRoom.new() if bare else PLACES[where][0].new()
 	room.name = PLACES[where][1]
 	room.target = record
 	room.hub = hub
@@ -239,7 +261,10 @@ func open(where: String, id := "", spawn := "start", project_name := "") -> void
 		room.feeds = feeds_of(target)
 		if where == SERVER and link.sessions.get(target) == Link.SHARED:
 			room.feeds.watch_racks()
+	for one: String in _feeds:
+		_feeds[one].watch_room(project if one == target and bare else "")
 	add_child(room)
+	room.sights()
 	_environment.ambient_light_color = room.ambient
 	var haze: Variant = room.get("haze")
 	_environment.background_color = haze.color if haze else _sky
@@ -444,7 +469,7 @@ func _arrive(id: String) -> void:
 		feeds_of(id).revive()
 		hud.say("Связь восстановлена", 2.0)
 		return
-	for layer: Control in [hud.list, hud.places, hud.route, hud.screen, hud.install, hud.files, hud.racks]:
+	for layer: Control in [hud.list, hud.places, hud.shelf, hud.breaker, hud.journal, hud.route, hud.screen, hud.install, hud.files, hud.racks]:
 		layer.open(false)
 	_due = id
 
@@ -576,6 +601,8 @@ func _rebuild(id: String) -> void:
 	elif place == PROJECT and feeds_of(id).overview.find(project).is_empty():
 		hud.say("Проекта %s больше нет" % project, 3.0)
 		go(LOBBY, id, "start")
+	elif place == PROJECT and feeds_of(id).overview.find(project).bare != ("goods" in room):
+		go(PROJECT, id, "start", project)
 
 
 ## Терминал, который открыт вблизи и принимает ввод.
@@ -647,6 +674,21 @@ func places() -> Array[Dictionary]:
 	return out
 
 
+## Журнал с экрана комнаты крупно. Сервер читается, только пока окно открыто.
+func _read(id: String) -> void:
+	var good: Dictionary = room.feeds.good(id)
+	if good.is_empty() or not good.source:
+		return
+	if room.feeds.status() == "unknown" or (core.live and room.feeds.status() != "fresh"):
+		hud.say("Журнал откроется, когда восстановится связь", 3.0)
+		return
+	_reading = {"title": good.source.name, "kind": good.source.kind, "server": "%s · %s" % [room.target.name, room.target.address]}
+	hud.journal.show_journal(_reading)
+	if not journal.open(room.feeds, good.source):
+		hud.journal.open(false)
+		hud.say("Экран ещё подключается к журналу, попробуйте через секунду", 3.0)
+
+
 ## Переход с затемнением. Второй запрос во время перехода не принимается.
 func go(where: String, id: String, spawn: String, project_name := "") -> void:
 	if _moving:
@@ -676,6 +718,10 @@ func act(spot: Dictionary) -> void:
 			hud.places.show_items("Куда ехать", places())
 		"screen":
 			hud.screen.show_screen(room.feeds, spot.screen)
+		"breaker":
+			breaker.ask(spot.good)
+		"journal":
+			_read(spot.good)
 		"route":
 			hud.route.show_route()
 		"gate":
@@ -714,6 +760,8 @@ func act(spot: Dictionary) -> void:
 			hud.racks.show_for(feeds, spot.get("code", ""))
 		"wardrobe":
 			hud.wardrobe.show_stand(room.stand)
+		"build":
+			builder.act(spot)
 		"seat":
 			player.sit(spot.seat)
 		"stand":
@@ -794,7 +842,7 @@ func _process(dt: float) -> void:
 			act(through)
 	if _moving:
 		return
-	var spot := _spot_now()
+	var spot := builder.tick() if builder.on else _spot_now()
 	var id: String = spot.get("id", "")
 	if id != _spot:
 		_spot = id
@@ -849,7 +897,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		hud.list.open(true)
 		get_viewport().set_input_as_handled()
 	elif player.active and event.is_action_pressed("interact"):
-		act(_spot_now())
+		act(builder.tick() if builder.on else _spot_now())
 	elif player.active and event.is_action_pressed("places"):
 		if place in [HOME, HANGAR]:
 			hud.list.open(true)
@@ -865,6 +913,9 @@ func _unhandled_input(event: InputEvent) -> void:
 		files()
 	elif player.active and event.is_action_pressed("people"):
 		people()
+		get_viewport().set_input_as_handled()
+	elif player.active and event.is_action_pressed("build"):
+		builder.toggle()
 		get_viewport().set_input_as_handled()
 	elif player.active and event.is_action_pressed("go_home"):
 		travel()

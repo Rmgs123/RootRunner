@@ -53,6 +53,7 @@ var screens: Array[Display] = []
 
 ## Предмет на другом уровне не предлагается, даже если стоит прямо над игроком или под ним.
 const LEVEL := 2.0
+const LEAFY := ["Leaves", "Greens", "Vines"]
 
 var _body: StaticBody3D
 
@@ -166,6 +167,9 @@ func screen_aimed(eye: Transform3D, body: Vector3) -> Dictionary:
 
 
 func _screen_spot(screen: Display) -> Dictionary:
+	var good: Dictionary = feeds.good(screen.feed().trim_prefix("widget:"))
+	if good and good.source and feeds.view_of(good) == "log":
+		return {"id": "journal:%s:%d" % [good.id, good.get("revision", 0)], "kind": "journal", "good": good.id, "title": "Журнал · " + feeds.name_of(good.source), "note": "Экран · прочитать вблизи"}
 	return {"id": "screen:%s:%s" % [screen.id, screen.feed()], "kind": "screen", "screen": screen.id, "title": feeds.title(screen.feed()), "note": "Экран · открыть или сменить"}
 
 
@@ -263,6 +267,46 @@ func _veil(center: Vector3, size: Vector3) -> void:
 	body.add_child(shape)
 	body.position = center
 	add_child(body)
+
+
+## Слой того, что видно: по нему камера от третьего лица не режет предметы без преграды. Персонажу он не мешает.
+## Листья не входят: их много, и камера проходит между ними. Вызывает main.gd, когда комната стоит на месте.
+func sights() -> void:
+	add_child(skin_of(self))
+
+
+## Тот же слой для одной ветки сцены. У расставленных предметов он свой и движется вместе с ними.
+func skin_of(root: Node3D) -> StaticBody3D:
+	var body := StaticBody3D.new()
+	var apart: Node = get("goods")
+	body.name = "Sights"
+	body.collision_layer = 4
+	body.collision_mask = 0
+	for node: MeshInstance3D in root.find_children("*", "MeshInstance3D", true, false):
+		if apart and root == self and apart.is_ancestor_of(node):
+			continue
+		if node.mesh == null or not node.is_visible_in_tree() or str(node.name) in LEAFY or str(node.get_parent().name).begins_with("Chair"):
+			continue
+		# Одинаковые предметы делят одну сетку, поэтому и преграда для взгляда у них общая.
+		if not node.mesh.has_meta("skin"):
+			var made := node.mesh.create_trimesh_shape()
+			if made == null:
+				continue
+			made.backface_collision = true
+			node.mesh.set_meta("skin", made)
+		var skin: Shape3D = node.mesh.get_meta("skin")
+		var shape := CollisionShape3D.new()
+		shape.shape = skin
+		shape.transform = root.global_transform.affine_inverse() * node.global_transform
+		body.add_child(shape)
+	return body
+
+
+## Предмет, поставленный после постройки, попадает в слой света своей комнаты.
+func light_up(root: Node3D) -> void:
+	for node: VisualInstance3D in root.find_children("*", "VisualInstance3D", true, false):
+		if not node is Light3D:
+			node.layers = 1 << zone
 
 
 func _slab(center: Vector3, size: Vector3, material: Material, solid := true) -> MeshInstance3D:

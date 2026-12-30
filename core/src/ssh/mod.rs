@@ -3,7 +3,9 @@
 //! input, remote output and file names are never interpolated into commands.
 
 mod channels;
+mod control;
 mod install;
+mod journal;
 mod login;
 mod on_jump;
 mod people;
@@ -11,6 +13,8 @@ mod profile;
 mod racks;
 mod route;
 mod shared;
+mod sources;
+mod usage;
 
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -21,7 +25,14 @@ use crate::{
     Version, agent, connection::LossReporter,
 };
 pub use channels::Terminal;
+pub use control::{
+    ControlAction, ControlError, ControlOutcome, ControlPlan, ControlPreview, ControlState,
+    Controller,
+};
 pub use install::{Account, Facts, InstallError, InstallStep, Package, WORLD_DATA};
+pub use journal::{
+    Journal, JournalCursor, JournalEdge, JournalLine, JournalReader, JournalStatus, ReadingError,
+};
 pub use login::Secrets;
 pub use people::Attendance;
 pub use profile::Profile;
@@ -29,6 +40,8 @@ pub use racks::{RackReader, RackReport};
 use route::Link;
 pub use route::inspect_host_key;
 pub use shared::{WorldUpdate, WorldWatch};
+pub use sources::{Catalog, Folder, FolderError, SourceReader, Status};
+pub use usage::{ProcessTarget, Usage, UsageReader};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecretKind {

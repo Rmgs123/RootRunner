@@ -138,6 +138,7 @@ mod tests {
             room: "A05".into(),
             floor: 2,
             path: "/srv/api".into(),
+            bare: false,
             active: None,
             release: None,
             stage: None,

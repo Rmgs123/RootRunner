@@ -1,11 +1,14 @@
 //! Класс Godot поверх движка. Здесь только перевод значений, правила живут в engine и store.
 //! Методы и события описаны в README.md рядом.
 
+mod breaker;
 mod desk;
 mod engine;
 mod lines;
 mod people;
 mod racks;
+mod readings;
+mod room;
 mod screen;
 mod store;
 mod world;
@@ -14,7 +17,7 @@ use std::path::Path;
 
 use godot::prelude::*;
 use rootrunner_core::{
-    agent::{Access, Person, Presence, ProjectEdit, Stance},
+    agent::{Access, ItemEdit, Person, Pose, Presence, ProjectEdit, Source, SourceKind, Stance},
     ssh::Secrets,
 };
 use rootrunner_guide::{Catalog, Handbook, TRAINING_EXAMPLE_LABEL};
@@ -90,6 +93,45 @@ fn integer(data: &VarDictionary, key: &str) -> Option<i64> {
 
 fn flag(data: &VarDictionary, key: &str) -> bool {
     data.get(key).is_some_and(|v| v.booleanize())
+}
+
+fn source_of(data: &VarDictionary) -> Option<Source> {
+    Some(Source {
+        kind: SourceKind::parse(&text(data, "kind"))?,
+        name: text(data, "name"),
+        path: Some(text(data, "path")).filter(|path| !path.is_empty()),
+    })
+}
+
+/// Предмет комнаты из сцены: место в метрах, поворот в градусах. Незнакомый вид источника не превращается в свободный предмет.
+fn item_edit(data: &VarDictionary) -> Option<ItemEdit> {
+    let source = data
+        .get("source")
+        .and_then(|v| v.try_to::<VarDictionary>().ok())
+        .filter(|source| !source.is_empty());
+    let source = match source {
+        Some(source) => Some(source_of(&source)?),
+        None => None,
+    };
+    let at: Vector3 = data.get("at")?.try_to().ok()?;
+    if !at.is_finite() {
+        return None;
+    }
+    Some(ItemEdit {
+        id: text(data, "id"),
+        project: text(data, "project"),
+        kind: text(data, "kind"),
+        look: text(data, "look"),
+        view: text(data, "view"),
+        source,
+        mark: integer(data, "mark").and_then(|v| u64::try_from(v).ok()),
+        pose: Pose {
+            position_mm: [at.x, at.y, at.z].map(|v| (v * 1000.0).round() as i32),
+            yaw_deg: integer(data, "yaw").unwrap_or(0).rem_euclid(360) as u16,
+        },
+        base: integer(data, "base").unwrap_or(0).max(0) as u64,
+        gentle: false,
+    })
 }
 
 /// Угол в десятых долях градуса.
@@ -257,6 +299,24 @@ fn event_out(event: Event) -> VarDictionary {
         }
         Event::World { id } => vdict! { "kind" => "world", "id" => &name(id) },
         Event::Racks { id } => vdict! { "kind" => "racks", "id" => &name(id) },
+        Event::Room { id } => vdict! { "kind" => "room", "id" => &name(id) },
+        Event::Journal { id } => vdict! { "kind" => "journal", "id" => &name(id) },
+        Event::Reading { id, key } => {
+            vdict! { "kind" => "reading", "id" => &name(id), "key" => key.as_str() }
+        }
+        Event::Control {
+            id,
+            serial,
+            done,
+            data,
+        } => {
+            let mut out = vdict! { "kind" => "control", "id" => &name(id), "serial" => serial, "done" => done };
+            out.set("data", &variant(data));
+            out
+        }
+        Event::Item { id, item, error } => {
+            vdict! { "kind" => "item", "id" => &name(id), "item" => item.as_str(), "error" => error }
+        }
         Event::Project {
             id,
             name: project,
@@ -730,6 +790,77 @@ impl RootRunnerCore {
     }
 
     #[func]
+    fn watch_room(&self, id: GString, project: GString) {
+        if let Some(engine) = &self.engine {
+            engine.watch_room(number(&id), project.to_string());
+        }
+    }
+
+    #[func]
+    fn room(&self, id: GString) -> Variant {
+        self.ask(|e| e.room(number(&id)))
+    }
+
+    /// Журнал или нагрузка процесса для экрана. key — ключ источника.
+    #[func]
+    fn reading(&self, id: GString, key: GString) -> Variant {
+        self.ask(|e| e.reading(number(&id), &key.to_string()))
+    }
+
+    /// Журнал вблизи. key — ключ источника с экрана комнаты. Ложь — такого экрана здесь нет или нет связи.
+    #[func]
+    fn open_journal(&self, id: GString, key: GString) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|e| e.open_journal(number(&id), &key.to_string()))
+    }
+
+    /// Прочитать строки старше показанных. Ответ — событие journal.
+    #[func]
+    fn older_journal(&self, id: GString) {
+        if let Some(engine) = &self.engine {
+            engine.older_journal(number(&id));
+        }
+    }
+
+    #[func]
+    fn close_journal(&self, id: GString) {
+        if let Some(engine) = &self.engine {
+            engine.close_journal(number(&id));
+        }
+    }
+
+    /// Строки, которых у клиента с номерами low..high ещё нет.
+    #[func]
+    fn journal(&self, id: GString, low: i64, high: i64) -> Variant {
+        self.ask(|e| e.journal(number(&id), low, high))
+    }
+
+    /// Рубильник: прочитать, что сделают действия с источником {kind, name, path}. Ответ — событие control с тем же serial.
+    #[func]
+    fn plan_control(&self, id: GString, serial: i64, source: VarDictionary) {
+        if let Some(engine) = &self.engine {
+            engine.plan_control(number(&id), serial, source_of(&source));
+        }
+    }
+
+    /// Выполнить подтверждённое действие по прочитанному плану. План расходуется одним вызовом.
+    #[func]
+    fn run_control(&self, id: GString, serial: i64, action: GString) {
+        if let Some(engine) = &self.engine {
+            engine.run_control(number(&id), serial, breaker::action(&action.to_string()));
+        }
+    }
+
+    /// Забыть прочитанные планы.
+    #[func]
+    fn drop_control(&self, id: GString) {
+        if let Some(engine) = &self.engine {
+            engine.drop_control(number(&id));
+        }
+    }
+
+    #[func]
     fn save_project(&self, id: GString, data: VarDictionary) {
         if let Some(engine) = &self.engine {
             let edit = ProjectEdit {
@@ -737,8 +868,25 @@ impl RootRunnerCore {
                 room: text(&data, "room"),
                 floor: integer(&data, "floor").unwrap_or(1).clamp(-99, 999) as i16,
                 path: text(&data, "path"),
+                bare: flag(&data, "bare"),
             };
             engine.edit_project(number(&id), edit.name.clone(), Some(edit));
+        }
+    }
+
+    /// Ставит, двигает или подключает предмет. base — номер правки, которую видел клиент, ноль у нового.
+    #[func]
+    fn put_item(&self, id: GString, data: VarDictionary) {
+        if let Some(engine) = &self.engine {
+            engine.put_item(number(&id), text(&data, "id"), item_edit(&data));
+        }
+    }
+
+    /// Убирает предмет из комнаты. С контейнером, службой или папкой ничего не происходит.
+    #[func]
+    fn remove_item(&self, id: GString, item: GString, base: i64) {
+        if let Some(engine) = &self.engine {
+            engine.remove_item(number(&id), item.to_string(), base.max(0) as u64);
         }
     }
 

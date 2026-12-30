@@ -3,6 +3,11 @@ extends CanvasLayer
 
 const ServerList := preload("res://scripts/server_list.gd")
 const Choice := preload("res://scripts/choice.gd")
+const Shelf := preload("res://scripts/shelf.gd")
+const SourcePicker := preload("res://scripts/source_picker.gd")
+const LimitPanel := preload("res://scripts/limit_panel.gd")
+const BreakerPanel := preload("res://scripts/breaker_panel.gd")
+const JournalPanel := preload("res://scripts/journal_panel.gd")
 const Wheel := preload("res://scripts/wheel.gd")
 const Keys := preload("res://scripts/keys.gd")
 const RoutePanel := preload("res://scripts/route_panel.gd")
@@ -31,6 +36,14 @@ var core: RefCounted
 var list := ServerList.new()
 ## Выбор этажа и комнаты.
 var places := Choice.new()
+var shelf := Shelf.new()
+## К чему подключить предмет комнаты.
+var sources := SourcePicker.new()
+## Предупреждение о размере папки.
+var limit := LimitPanel.new()
+var breaker := BreakerPanel.new()
+## Журнал приложения вблизи.
+var journal := JournalPanel.new()
 ## Цель и путь на главном терминале Home.
 var route := RoutePanel.new()
 ## Действия и эмоции персонажа.
@@ -109,6 +122,11 @@ func bind(player: Node, hub: RefCounted, link: RefCounted, path: RefCounted) -> 
 	list.demo = not core.live
 	list.setup(hub, player, link)
 	places.setup(player)
+	shelf.setup(player)
+	sources.setup(player)
+	limit.setup(player)
+	breaker.setup(player)
+	journal.setup(player)
 	route.setup(player, hub, path)
 	wheel.setup(player)
 	screen.setup(player)
@@ -134,7 +152,7 @@ func bind(player: Node, hub: RefCounted, link: RefCounted, path: RefCounted) -> 
 	handbook.beside = func() -> bool: return screen.visible
 	handbook.keys_taken.connect(func(_on: bool) -> void: _share())
 	# Порядок важен: кто добавлен позже, тот первым получает клавиши.
-	_layers = [list, places, route, wheel, screen, wardrobe, form, install, inventory, handbook, files, project, people, racks, key, secret, farewell]
+	_layers = [list, places, shelf, sources, limit, breaker, journal, route, wheel, screen, wardrobe, form, install, inventory, handbook, files, project, people, racks, key, secret, farewell]
 	for layer in _layers:
 		add_child(layer)
 		layer.visibility_changed.connect(_share)
@@ -153,7 +171,7 @@ func _share() -> void:
 	_pause.visible = not _player.active and not busy()
 	# Вопрос о ключе или пароле важнее открытого раньше.
 	if key.visible or secret.visible:
-		for layer: Control in [list, places, route, wheel, inventory]:
+		for layer: Control in [list, places, shelf, sources, limit, breaker, route, wheel, inventory]:
 			layer.open(false)
 	_hints.modulate.a = 0.0 if wardrobe.visible or racks.visible else 1.0
 	_prompt.modulate.a = 0.0 if wheel.visible or racks.visible else 1.0
@@ -167,6 +185,8 @@ func _share() -> void:
 	panel.set_process_input(not farewell.visible)
 	# Крупный экран читает клавиши раньше полей ввода, поэтому на время уступает их тому, кто открыт поверх.
 	screen.set_process_input(not (farewell.visible or key.visible or secret.visible or form.visible or install.visible or inventory.visible or (handbook.visible and handbook.keys)))
+	# Журнал остаётся открытым, пока восстанавливают связь, но букв пароля не берёт.
+	journal.set_process_input(not (farewell.visible or key.visible or secret.visible))
 	var free := Handbook.DOCK if beside else 0.0
 	if "dock" in screen:
 		screen.set("dock", free)
@@ -324,7 +344,7 @@ func _hint_rows() -> Array:
 		[key.call("places"), "куда пойти"], [key.call("go_home"), "домой"], [key.call("tablet"), "планшет с терминалом"]]
 	if core.live:
 		out.append([key.call("files"), "файлы и флешка"])
-	return out + [["Esc", "вернуть курсор"], [key.call("people"), "кто на сервере"], [key.call("cycle_graphics"), "графика"], [key.call("toggle_hints"), "скрыть подсказки"]]
+	return out + [["Esc", "вернуть курсор"], [key.call("people"), "кто на сервере"], [key.call("build"), "расставить предметы"], [key.call("cycle_graphics"), "графика"], [key.call("toggle_hints"), "скрыть подсказки"]]
 
 
 func _build_hints() -> PanelContainer:

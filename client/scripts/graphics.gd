@@ -8,13 +8,14 @@ const ORDER := ["low", "medium", "high"]
 ## pixels — предел точек трёхмерной картинки, 0 — без предела. Full HD рисуется точка в точку на любом уровне.
 ## На более плотных экранах лёгкий уровень считает мельче и растягивает с сохранением резких краёв,
 ## подсказки и текст интерфейса всегда в полном разрешении.
+## screens — доля точек по стороне у экранов в мире.
 ## near — расстояние, ближе которого стойка показывается с мелкими деталями.
 const LEVELS := {
-	"low": {"title": "лёгкая", "msaa": Viewport.MSAA_2X, "pixels": 2.1e6, "near": 4.2, "ambient": 0.62,
+	"low": {"title": "лёгкая", "msaa": Viewport.MSAA_2X, "pixels": 2.1e6, "near": 4.2, "screens": 0.67, "ambient": 0.62,
 		"reflections": false, "glow": false, "ssao": false, "bounce": false, "shadows": false},
-	"medium": {"title": "средняя", "msaa": Viewport.MSAA_4X, "pixels": 0.0, "near": 5.5, "ambient": 0.56,
+	"medium": {"title": "средняя", "msaa": Viewport.MSAA_4X, "pixels": 0.0, "near": 5.5, "screens": 1.0, "ambient": 0.56,
 		"reflections": true, "glow": true, "ssao": false, "bounce": false, "shadows": false},
-	"high": {"title": "высокая", "msaa": Viewport.MSAA_4X, "pixels": 0.0, "near": 9.0, "ambient": 0.36,
+	"high": {"title": "высокая", "msaa": Viewport.MSAA_4X, "pixels": 0.0, "near": 9.0, "screens": 1.0, "ambient": 0.36,
 		"reflections": true, "glow": true, "ssao": true, "bounce": true, "shadows": true},
 }
 

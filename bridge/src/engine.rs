@@ -29,9 +29,12 @@ use tokio::{
 };
 
 use crate::{
+    breaker::Ready,
     desk::Desk,
     lines::{Lines, Seat},
     people::{Crowd, attend, mark},
+    readings::Readings,
+    room::Room,
     store::{Path as Route, Refusal, Server, Store},
     world::{World, follow},
 };
@@ -104,6 +107,26 @@ pub enum Event {
     Racks {
         id: u64,
     },
+    /// Прочитан каталог сервера или место в папках.
+    Room {
+        id: u64,
+    },
+    /// Журнал, открытый вблизи: новые строки, более старые или другое состояние.
+    Journal {
+        id: u64,
+    },
+    /// Новое показание экрана: журнал или нагрузка процесса.
+    Reading {
+        id: u64,
+        key: String,
+    },
+    /// Рубильник: прочитанные планы или, при done, итог действия.
+    Control {
+        id: u64,
+        serial: i64,
+        done: bool,
+        data: Value,
+    },
     /// Кто-то пришёл, ушёл или сдвинулся.
     People {
         id: u64,
@@ -114,6 +137,12 @@ pub enum Event {
         uid: i64,
         error: &'static str,
         list: Value,
+    },
+    /// Итог правки предмета в комнате.
+    Item {
+        id: u64,
+        item: String,
+        error: &'static str,
     },
     /// Итог правки проекта.
     Project {
@@ -208,6 +237,9 @@ pub(crate) struct Open {
     pub files: Arc<OnceCell<(Machine, String)>>,
     pub world: Arc<Mutex<World>>,
     pub racks: Arc<Mutex<Value>>,
+    pub room: Arc<Mutex<Room>>,
+    pub readings: Arc<Mutex<Readings>>,
+    pub control: Arc<Ready>,
     pub crowd: Arc<Crowd>,
     lines: Arc<Lines>,
     /// Для нового входа после установки, чтобы не спрашивать пароль второй раз. Живёт вместе с соединением.
@@ -230,6 +262,10 @@ pub(crate) struct Slot {
     /// Наблюдение за миром.
     follow: Option<AbortHandle>,
     pub racks: Option<AbortHandle>,
+    /// Каталог и папки комнаты, в которой стоит человек.
+    pub room: Option<AbortHandle>,
+    /// Журналы и нагрузка процессов этой комнаты.
+    pub readings: Option<AbortHandle>,
     /// Канал участников.
     attend: Option<AbortHandle>,
     /// Работа с пакетом.
@@ -243,6 +279,8 @@ impl Drop for Slot {
             &self.watch,
             &self.follow,
             &self.racks,
+            &self.room,
+            &self.readings,
             &self.attend,
             &self.work,
         ];
@@ -772,6 +810,9 @@ impl Open {
             files: Arc::default(),
             world: Arc::default(),
             racks: Arc::default(),
+            room: Arc::default(),
+            readings: Arc::default(),
+            control: Arc::default(),
             crowd: Arc::default(),
             secrets,
             hops,
@@ -956,7 +997,8 @@ async fn guard(shared: Weak<Shared>, id: u64, remote: Arc<RwLock<Remote>>, attem
         let open = slot.open.take();
         slot.watch = None;
         slot.follow = None;
-        if let Some(task) = slot.racks.take() {
+        let tasks = [slot.racks.take(), slot.room.take(), slot.readings.take()];
+        for task in tasks.into_iter().flatten() {
             task.abort();
         }
         slot.attend = None;

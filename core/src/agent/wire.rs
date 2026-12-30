@@ -8,14 +8,15 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{
-    Error, Layout, Machine, Move, Person, Presence, Project, ProjectEdit, Receipt, Report,
+    Error, Item, ItemEdit, Layout, Machine, Move, Person, Presence, Project, ProjectEdit, Receipt,
+    Report,
 };
 #[cfg(any(feature = "ssh", test))]
 use super::{MAX_PLACEMENTS, identifier};
 
 pub const SUBSYSTEM: &str = "rootrunner-v1";
 const REQUEST_LIMIT: usize = 2048;
-const RESPONSE_LIMIT: usize = 512 * 1024;
+const RESPONSE_LIMIT: usize = 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -38,6 +39,14 @@ pub(crate) enum Request {
     },
     RemoveProject {
         name: String,
+    },
+    PutItem {
+        item: ItemEdit,
+    },
+    RemoveItem {
+        id: String,
+        base: u64,
+        gentle: bool,
     },
     Deploy {
         report: Report,
@@ -64,6 +73,7 @@ pub(crate) enum Refusal {
     Full,
     WorldChanged,
     Missing,
+    Occupied,
 }
 
 impl Refusal {
@@ -77,6 +87,7 @@ impl Refusal {
             Error::Full => Self::Full,
             Error::WorldChanged => Self::WorldChanged,
             Error::Missing => Self::Missing,
+            Error::Occupied => Self::Occupied,
             Error::Create | Error::Storage | Error::Format | Error::Session => return None,
         })
     }
@@ -92,6 +103,7 @@ impl From<Refusal> for Error {
             Refusal::Full => Self::Full,
             Refusal::WorldChanged => Self::WorldChanged,
             Refusal::Missing => Self::Missing,
+            Refusal::Occupied => Self::Occupied,
         }
     }
 }
@@ -115,6 +127,7 @@ pub(crate) enum Response {
     World {
         machine: Option<Machine>,
         projects: Option<Vec<Project>>,
+        items: Option<Vec<Item>>,
         layout: Option<Layout>,
     },
     /// Only those who changed, and the IDs of those who left.
@@ -252,7 +265,9 @@ mod tests {
     use super::*;
     use crate::{
         Snapshot,
-        agent::{Placement, Pose, Stage, projects::MAX_PROJECTS},
+        agent::{
+            Placement, Pose, Source, SourceKind, Stage, items::MAX_ITEMS, projects::MAX_PROJECTS,
+        },
     };
 
     fn sample(index: usize) -> Placement {
@@ -292,6 +307,7 @@ mod tests {
             room: "\"".repeat(128),
             floor: i16::MIN,
             path: format!("/{}", "\"".repeat(255)),
+            bare: false,
             active: Some("1".repeat(64)),
             release: Some("1".repeat(64)),
             stage: Some(Stage::Applying),
@@ -305,6 +321,43 @@ mod tests {
                 room: projects[0].room.clone(),
                 floor: i16::MIN,
                 path: projects[0].path.clone(),
+                bare: false,
+            },
+        };
+        assert!(serde_json::to_vec(&edit).unwrap().len() <= REQUEST_LIMIT);
+        let item = |index| Item {
+            id: format!("{index:064}"),
+            project: "a".repeat(64),
+            kind: "k".repeat(24),
+            look: "l".repeat(24),
+            view: "v".repeat(24),
+            source: Some(Source {
+                kind: SourceKind::Container,
+                name: "\"".repeat(256),
+                path: Some(format!("/{}", "\"".repeat(255))),
+            }),
+            mark: Some(i64::MAX as u64),
+            pose: Pose {
+                position_mm: [-1_000_000; 3],
+                yaw_deg: 359,
+            },
+            revision: i64::MAX as u64,
+        };
+        let items: Vec<_> = (0..MAX_ITEMS).map(item).collect();
+        assert!(items.iter().all(Item::valid));
+        let one = items[0].clone();
+        let edit = Request::PutItem {
+            item: ItemEdit {
+                id: one.id,
+                project: one.project,
+                kind: one.kind,
+                look: one.look,
+                view: one.view,
+                source: one.source,
+                mark: one.mark,
+                pose: one.pose,
+                base: one.revision,
+                gentle: false,
             },
         };
         assert!(serde_json::to_vec(&edit).unwrap().len() <= REQUEST_LIMIT);
@@ -322,6 +375,7 @@ mod tests {
                 disk_total: u64::MAX,
             }),
             projects: Some(projects),
+            items: Some(items),
             layout: Some(layout),
         };
         assert!(serde_json::to_vec(&reply).unwrap().len() <= RESPONSE_LIMIT);
