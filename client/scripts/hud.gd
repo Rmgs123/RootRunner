@@ -73,6 +73,8 @@ var racks := RackPanel.new()
 var farewell := Farewell.new()
 var access := preload("res://scripts/access_panel.gd").new()
 var leave := preload("res://scripts/leave_panel.gd").new()
+## Новая версия программы.
+var update := preload("res://scripts/update_panel.gd").new()
 
 var _hints: PanelContainer
 var _pause: Control
@@ -148,6 +150,7 @@ func bind(player: Node, hub: RefCounted, link: RefCounted, path: RefCounted) -> 
 	farewell.setup(player, core)
 	access.setup(player)
 	leave.setup(player)
+	update.setup(player)
 	key.setup(player, core)
 	secret.setup(player)
 	login.setup(core, link, hub, key, secret)
@@ -159,7 +162,7 @@ func bind(player: Node, hub: RefCounted, link: RefCounted, path: RefCounted) -> 
 	handbook.beside = func() -> bool: return screen.visible
 	handbook.keys_taken.connect(func(_on: bool) -> void: _share())
 	# Порядок важен: кто добавлен позже, тот первым получает клавиши.
-	_layers = [list, places, shelf, sources, limit, breaker, journal, route, wheel, screen, wardrobe, form, install, inventory, handbook, files, project, people, racks, key, secret, farewell, access, leave]
+	_layers = [list, places, shelf, sources, limit, breaker, journal, route, wheel, screen, wardrobe, form, install, inventory, handbook, files, project, people, racks, key, secret, farewell, access, update, leave]
 	for layer in _layers:
 		add_child(layer)
 		layer.visibility_changed.connect(_share)
@@ -187,7 +190,7 @@ func _share() -> void:
 		handbook.open(false)
 	var beside: bool = handbook.visible and handbook.docked
 	# Пока решают, закрывать ли программу, клавиши принадлежат только этому вопросу.
-	var top: Control = leave if leave.visible else (access if access.visible else farewell)
+	var top: Control = leave if leave.visible else (update if update.visible else (access if access.visible else farewell))
 	for layer in _layers:
 		layer.set_process_input(layer == top or not top.visible)
 	panel.set_process_input(not top.visible)

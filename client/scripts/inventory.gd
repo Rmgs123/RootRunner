@@ -5,6 +5,8 @@ extends "res://scripts/sheet.gd"
 signal opened(item: String)
 signal graphics(level: String)
 signal close_mode
+## Проверять ли обновления самой программе.
+signal auto_update
 signal hints(on: bool)
 ## Имя и цвет куртки, которые видят другие участники.
 signal looks(name: String, tint: int)
@@ -34,6 +36,11 @@ var _marks := {}
 var _levels := {}
 var access: Button
 var cross: Button
+## Строка настроек об обновлениях.
+var updates: HBoxContainer
+var _update: Button
+var _check: Button
+var _auto: Button
 var _hint_switch: Button
 var _name: LineEdit
 var _jackets: Array[Button] = []
@@ -102,6 +109,8 @@ func setup(who: Node, source: RefCounted) -> void:
 	var head := row(column)
 	_title.size_flags_horizontal = SIZE_EXPAND_FILL
 	head.add_child(_title)
+	_update = button(head, "", func() -> void: opened.emit("update"))
+	_update.visible = false
 	access = button(head, "Доступ ИИ…", func() -> void: opened.emit("access"))
 	access.visible = false
 	_grid.add_theme_constant_override("separation", 12)
@@ -160,6 +169,10 @@ func _build_settings() -> void:
 	strip.add_child(_marks.toggle_hints)
 	cross = button(_setting("Окно"), "Крестик: в трей", func() -> void: close_mode.emit())
 	cross.get_parent().hide()
+	updates = _setting("Обновления")
+	_check = button(updates, "Проверить сейчас", func() -> void: opened.emit("update"))
+	_auto = button(updates, "", func() -> void: auto_update.emit())
+	updates.hide()
 	_build_looks()
 	_folder = line(_setting("Персонаж"), 16, SOFT)
 	_folder.size_flags_horizontal = SIZE_EXPAND_FILL
@@ -168,6 +181,14 @@ func _build_settings() -> void:
 	strip.get_child(0).size_flags_vertical = SIZE_SHRINK_BEGIN
 	line(strip, 16, SOFT, "RootRunner %s · Godot %s\n%s" % [plain(core.api.release()), Engine.get_version_info().string,
 		"Подключения настоящие." if core.live else "Подключения учебные" + (": %s." % plain(core.problem) if core.problem else ", серверы вымышлены.")]).size_flags_horizontal = SIZE_EXPAND_FILL
+
+
+## version — новая версия или пусто, auto — проверяет ли программа сама.
+func show_updates(version: String, auto: bool) -> void:
+	_update.visible = version != ""
+	_update.text = "Обновить до " + version
+	_check.text = _update.text if version else "Проверить сейчас"
+	_auto.text = "Узнавать о новых версиях: %s" % ("да" if auto else "нет")
 
 
 ## Как вас видят другие. Свои модели к ним не передаются.

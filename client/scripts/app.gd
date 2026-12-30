@@ -5,6 +5,11 @@ const Core := preload("res://scripts/core.gd")
 const Tray := preload("res://scripts/tray.gd")
 const Leave := preload("res://scripts/leave_panel.gd")
 const Scene := preload("res://scenes/main.tscn")
+const Updater := preload("res://scripts/updater.gd")
+const Update := preload("res://scripts/update_panel.gd")
+## Первая проверка обновлений после запуска и повтор, мс.
+const UPDATE_FIRST := 4000
+const UPDATE_AGAIN := 12 * 3600 * 1000
 
 var desktop := DisplayServer.get_name() != "headless"
 var data := Main._folder()
@@ -22,6 +27,9 @@ var _watch := {}
 var _waiting := false
 var _quitting := false
 var _ask_quit := false
+var updater := Updater.new()
+var _update_at := UPDATE_FIRST
+var _update_said := false
 
 
 func _ready() -> void:
@@ -48,6 +56,12 @@ func _ready() -> void:
 	tray.open_wanted.connect(restore)
 	tray.access_wanted.connect(restore.bind(true))
 	tray.quit_wanted.connect(request_close.bind(true))
+	tray.update_wanted.connect(func() -> void:
+		restore()
+		show_update())
+	add_child(updater)
+	updater.setup(core.api.release(), data.path_join("updates"))
+	updater.changed.connect(_update_news)
 	_create(false)
 
 
@@ -71,6 +85,16 @@ func _create(home: bool) -> void:
 		if item == "access":
 			show_access())
 	hud.inventory.close_mode.connect(_toggle)
+	hud.inventory.opened.connect(func(item: String) -> void:
+		if item == "update":
+			show_update())
+	hud.inventory.auto_update.connect(func() -> void: _keep("updates", "auto", not _auto_update()))
+	hud.update.check_wanted.connect(updater.check)
+	hud.update.download_wanted.connect(updater.download)
+	hud.update.cancel_wanted.connect(updater.cancel)
+	hud.update.install_wanted.connect(_install)
+	hud.update.page_wanted.connect(func() -> void: OS.shell_open(updater.page()))
+	hud.inventory.updates.visible = core.live
 	_mode()
 	if core.live:
 		hud.form.access_wanted.connect(show_access)
@@ -83,13 +107,67 @@ func _can_hide() -> bool:
 
 func _mode() -> void:
 	main.hud.inventory.cross.text = "Крестик: в трей" if settings.get_value("window", "tray", true) else "Крестик: выйти"
+	main.hud.inventory.show_updates(updater.version, _auto_update())
 
 
 func _toggle() -> void:
-	settings.set_value("window", "tray", not settings.get_value("window", "tray", true))
+	_keep("window", "tray", not settings.get_value("window", "tray", true))
+
+
+func _keep(section: String, key: String, value: Variant) -> void:
+	settings.set_value(section, key, value)
 	if settings.save(_path) != OK:
 		main.hud.say("Не удалось сохранить настройку. Она действует до выхода.")
 	_mode()
+
+
+func _auto_update() -> bool:
+	return settings.get_value("updates", "auto", true)
+
+
+## Окно обновления. Если о новой версии ещё не известно, сначала спрашивает GitHub.
+func show_update(unasked := false) -> void:
+	if main == null or main.hud.leave.visible or _moving:
+		return
+	if not updater.offered() and not updater.busy():
+		updater.check()
+	main.hud.update.show_update(updater, _about(), unasked)
+
+
+func _update_news() -> void:
+	tray.show_update(updater.version)
+	if main == null:
+		return
+	_mode()
+	if not main.hud.update.visible:
+		return
+	var about := _about()
+	main.hud.update.update(about)
+	# Согласие уже дано кнопкой «Обновить». Ещё раз спрашиваем, только если есть что терять.
+	if updater.state == "ready" and not Update.losses(about):
+		_install()
+
+
+## Сам предлагает каждую версию один раз, дома и пока человек никуда не идёт. На сервере не отвлекает.
+func _offer_update() -> void:
+	if updater.state != "found" or settings.get_value("updates", "seen", "") == updater.version:
+		return
+	if main.place != main.HANGAR or main.hud.busy():
+		return
+	if not main.player.active:
+		_keep("updates", "seen", updater.version)
+		show_update(true)
+	elif not _update_said:
+		_update_said = true
+		main.hud.say("Вышла RootRunner %s. Обновить: инвентарь, клавиша %s" % [updater.version, main.hud.Keys.name_of("inventory")], 5.0)
+
+
+func _install() -> void:
+	if _moving or _quitting or main == null:
+		return
+	# Установщик ждёт, пока программа закроется.
+	if updater.launch():
+		_finish(true)
 
 
 func _state(details := false) -> Dictionary:
@@ -142,6 +220,13 @@ func _process(_dt: float) -> void:
 	if Time.get_ticks_msec() >= _next:
 		_next = Time.get_ticks_msec() + 300
 		_update()
+		if core.live and _auto_update() and Time.get_ticks_msec() >= _update_at:
+			_update_at = Time.get_ticks_msec() + UPDATE_AGAIN
+			updater.check()
+		if main:
+			_offer_update()
+			if main.hud.update.visible:
+				main.hud.update.update(_about())
 		if main and main.hud.leave.visible:
 			var about := _about()
 			if _waiting and about.copies.is_empty() and not about.failed:

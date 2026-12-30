@@ -14,6 +14,7 @@ extends Node
 signal open_wanted
 signal access_wanted
 signal quit_wanted
+signal update_wanted
 
 const ICON_PATH := "res://icon.svg"
 
@@ -21,6 +22,7 @@ const ITEM_OPEN := 1
 const ITEM_ACCESS := 2
 const ITEM_STATUS := 3
 const ITEM_QUIT := 4
+const ITEM_UPDATE := 5
 
 ## Частота тиков _process в трее: хватает для опроса событий моста и MCP при почти нулевой нагрузке CPU.
 const TRAY_FPS := 10
@@ -42,6 +44,8 @@ var _menu: PopupMenu
 var _ready_done := false
 var _state := {"servers": 0, "sessions": 0, "busy": false}
 var _icon_key := ""
+## Версия, до которой можно обновиться.
+var _update := ""
 var _icon_cache := {}
 static var _svg_source := ""
 
@@ -76,15 +80,30 @@ func _build_menu() -> void:
 	_menu = PopupMenu.new()
 	_menu.name = "TrayMenu"
 	_menu.prefer_native_menu = true
+	_fill_menu()
+	_menu.id_pressed.connect(_on_menu_id)
+	add_child(_menu)
+
+
+func _fill_menu() -> void:
+	_menu.clear()
 	_menu.add_item("Открыть RootRunner", ITEM_OPEN)
+	if _update:
+		_menu.add_item("Обновить до %s…" % _update, ITEM_UPDATE)
 	_menu.add_item("Доступ ИИ…", ITEM_ACCESS)
 	_menu.add_separator()
 	_menu.add_item("ИИ не подключён", ITEM_STATUS)
 	_menu.set_item_disabled(_menu.get_item_index(ITEM_STATUS), true)
 	_menu.add_separator()
 	_menu.add_item("Полностью выйти", ITEM_QUIT)
-	_menu.id_pressed.connect(_on_menu_id)
-	add_child(_menu)
+
+
+## Пустая версия убирает пункт.
+func show_update(version: String) -> void:
+	if version != _update:
+		_update = version
+		_fill_menu()
+		show_state(_state)
 
 
 ## Обновляет строку состояния в меню, подсказку и значок. data: {servers, sessions, busy}.
@@ -249,6 +268,8 @@ func _on_menu_id(id: int) -> void:
 			access_wanted.emit()
 		ITEM_QUIT:
 			quit_wanted.emit()
+		ITEM_UPDATE:
+			update_wanted.emit()
 
 
 func _remember_window() -> void:
