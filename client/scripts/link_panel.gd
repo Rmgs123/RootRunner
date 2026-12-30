@@ -62,7 +62,7 @@ func setup(source: Link, records: RefCounted) -> void:
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	add_theme_constant_override("margin_right", 28)
 	var card := PanelContainer.new()
-	card.add_theme_stylebox_override("panel", Base._box(Color(0.035, 0.043, 0.055, 0.94), 8, 22))
+	card.add_theme_stylebox_override("panel", Base.plate(Base.BACK, 22))
 	card.custom_minimum_size.x = WIDTH
 	card.size_flags_horizontal = SIZE_SHRINK_END
 	card.size_flags_vertical = SIZE_SHRINK_CENTER
@@ -98,10 +98,10 @@ func setup(source: Link, records: RefCounted) -> void:
 	row.mouse_filter = MOUSE_FILTER_IGNORE
 	row.add_theme_constant_override("separation", 10)
 	column.add_child(row)
-	_again = Base.button(row, "Enter   повторить", func() -> void: link.retry(), false)
-	_check = Base.button(row, "Enter   сверить ключ", func() -> void: verify.emit(), false)
-	_fix = Base.button(row, "", func() -> void: repair.emit(), false)
-	_close = Base.button(row, "", func() -> void: link.cancel(), false)
+	_again = Base.primary(Base.button(row, "Enter   повторить", func() -> void: link.retry(), false))
+	_check = Base.primary(Base.button(row, "Enter   сверить ключ", func() -> void: verify.emit(), false))
+	_fix = Base.button(row, "U   ", func() -> void: repair.emit(), false)
+	_close = Base.button(row, "Esc   закрыть", func() -> void: link.cancel(), false)
 	link.changed.connect(refresh)
 	link.stepped.connect(refresh)
 

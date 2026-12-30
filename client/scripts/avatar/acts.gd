@@ -14,8 +14,16 @@ const LIGHT := ["wave", "nod", "shake", "clap", "think", "tablet"]
 const FACE := {"wave": "smile", "clap": "joy", "cheer": "laugh", "stretch": "shut", "bow": "smile", "nod": "smile"}
 
 
+## Ладонь на боку у пояса, локоть в сторону.
+static func hip_hand(m: RefCounted, side: float, chest: Basis) -> Dictionary:
+	var hand: Dictionary = m.palm_on_body(side, deg_to_rad(84.0), deg_to_rad(38.0))
+	hand.pole = chest * Vector3(side, -0.05, -0.55)
+	hand.curl = 0.45
+	return hand
+
+
 ## m — motion.gd: замеры, поза груди и головы. Возвращает {"left": рука, "right": рука, "head": Vector3(поворот, наклон, крен), "chest": Vector3, "drop": опускание таза}.
-## Рука: at — запястье, pole — куда смотрит локоть, tip — пальцы, palm — куда смотрит ладонь, curl — сгиб пальцев.
+## Рука: at — запястье, pole — куда смотрит локоть, tip — пальцы, palm — куда смотрит ладонь, curl — сгиб пальцев, share — доля жеста у этой руки.
 static func pose(name: String, t: float, m: RefCounted, chest: Basis, head: Transform3D) -> Dictionary:
 	var out := {"head": Vector3.ZERO, "chest": Vector3.ZERO, "drop": 0.0}
 	var arm: float = m.arm_length()
@@ -45,17 +53,19 @@ static func pose(name: String, t: float, m: RefCounted, chest: Basis, head: Tran
 			out.head = Vector3(0, 0.10, 0)
 		"think":
 			var chin: Vector3 = head * (m.chin as Vector3)
-			var touch := chin + chest * Vector3(-0.035, -0.085, 0.045)
-			out.right = {"at": touch, "pole": chest * Vector3(-0.35, -1.0, 0.15), "tip": chest * Vector3(0.22, 0.92, -0.10), "palm": chest * Vector3(0.75, 0.10, -0.65), "curl": 2.2}
-			var elbow: Vector3 = m.elbow(-1.0, touch, out.right.pole)
-			out.left = {"at": elbow + chest * Vector3(0.075, -0.035, 0.030), "pole": chest * Vector3(0.75, -0.75, 0.0), "tip": chest * Vector3(-0.95, 0.10, 0.10), "palm": chest * Vector3(0.05, 0.75, -0.65), "curl": 0.9}
+			# Голова опущена — кисть стоит прямее и ниже, иначе пальцы уходят в ворот и закрывают лицо.
+			var bowed := clampf(m.head_down() / 0.6, 0.0, 1.0)
+			var touch := chin + chest * Vector3(-0.045, lerpf(-0.038, -0.046, bowed), 0.060)
+			out.right = {"at": touch, "pole": chest * Vector3(-0.22, -1.0, 0.20), "tip": chest * Vector3(0.25, 0.85, lerpf(-0.50, 0.0, bowed)), "palm": chest * Vector3(0.70, -0.20, -0.68), "curl": 2.2}
+			# Вторая ладонь лежит на боку. На ходу, сидя и на корточках эта рука свободна.
+			out.left = hip_hand(m, 1.0, chest)
+			out.left.share = m.at_ease()
+			out.joined = 1.0
 			out.head = Vector3(-0.10 + 0.05 * sin(t * 0.7), -0.10, 0.07)
 			out.chest = Vector3(0.0, 0.05, 0)
 		"hips":
 			for side: float in [1.0, -1.0]:
-				var waist: Vector3 = m.waist
-				out["left" if side > 0.0 else "right"] = {"at": m.on_hips(Vector3(side * (waist.x + 0.030), waist.y, waist.z - 0.055)), "pole": chest * Vector3(side, -0.05, -0.55),
-					"tip": chest * Vector3(-side * 0.30, -0.42, 0.85), "palm": chest * Vector3(-side, -0.10, -0.25), "curl": 0.8}
+				out["left" if side > 0.0 else "right"] = hip_hand(m, side, chest)
 			out.chest = Vector3(0, -0.03, 0)
 		"stretch":
 			var up := smoothstep(0.1, 1.1, t) * (1.0 - smoothstep(2.7, 3.4, t))

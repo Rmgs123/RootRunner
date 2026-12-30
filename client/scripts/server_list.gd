@@ -24,7 +24,7 @@ var demo := true:
 
 var _rows := VBoxContainer.new()
 var _scroll: ScrollContainer
-var _order: Label
+var _order: KeyLine
 var _tag: Label
 var _cards := {}
 var _needs: Array[Button] = []
@@ -75,7 +75,7 @@ func setup(source: Hub, who: Node, state: RefCounted) -> void:
 	button(tools, "A   добавить", func() -> void: _edit(""), false)
 	_needs = [button(tools, "E   изменить", func() -> void: _edit(hub.selected), false), button(tools, "Delete   удалить", func() -> void: _ask("delete"), false),
 		button(tools, "X   отключиться", func() -> void: _ask("x"), false)]
-	_order = line(column, 15, SOFT)
+	_order = foot(column)
 	hub.changed.connect(_build)
 	hub.chosen.connect(_mark)
 	link.changed.connect(_build)
@@ -143,7 +143,7 @@ func _mark() -> void:
 			_order.text = "Ещё раз Delete — удалить запись «%s».%s На самом сервере ничего не изменится." % [hub.find(hub.selected).get("name", ""), " Соединение закроется." if linked else ""]
 		_:
 			_order.text = "↑ ↓  выбрать    Enter  войти    S  порядок: %s    Esc  закрыть" % ("по имени" if hub.by_name else "как сохранены")
-	_order.add_theme_color_override("font_color", STOP if _sure else SOFT)
+	_order.tone(STOP if _sure else DIM)
 	for id: String in _cards:
 		mark(_cards[id], id == hub.selected)
 	if visible and _cards.has(hub.selected):

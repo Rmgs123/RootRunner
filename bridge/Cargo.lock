@@ -1515,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "rootrunner-bridge"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "futures-util",
  "godot",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "rootrunner-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "fs4",
  "hmac",

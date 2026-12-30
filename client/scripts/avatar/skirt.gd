@@ -143,6 +143,8 @@ var _fresh := true
 var _world := Transform3D.IDENTITY
 var _gone := Transform3D.IDENTITY
 var _late := false
+## Насколько тело замерло, от 0 до 1. В покое ткань сползает на место без разгона, иначе у сидящего она прыгала бы между двумя положениями.
+var still := 0.0
 
 
 ## bone: имя в профиле человека → кость, rest: то же → поза покоя.
@@ -397,7 +399,7 @@ func update(dt: float, world: Transform3D, g: Dictionary, rest: Dictionary) -> v
 				var speed := (goal - chain.goal[k]) / dt
 				var gone := chain.pos[k] - goal
 				var push := gone * -330.0 - (chain.vel[k] - speed) * 17.0 - chain.vel[k] * 2.6
-				chain.vel[k] += push * dt
+				chain.vel[k] = (chain.vel[k] + push * dt) * (1.0 - 0.9 * still)
 				chain.pos[k] += chain.vel[k] * dt
 				var loose := 0.30 * chain.rest[0].distance_to(chain.rest[k])
 				gone = chain.pos[k] - goal

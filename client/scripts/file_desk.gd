@@ -11,18 +11,18 @@ const Hub := preload("res://scripts/hub.gd")
 const Page := preload("res://scripts/page.gd")
 const Fit := preload("res://scripts/world/fit.gd")
 
-const INK := Color(0.96, 0.97, 1.0)
-const SOFT := Color(0.72, 0.78, 0.84)
-const DIM := Color(0.50, 0.56, 0.62)
-const GO := Color(0.36, 0.86, 0.94)
-const AMBER := Color(1.0, 0.70, 0.32)
-const STOP := Color(1.0, 0.60, 0.36)
+const INK := Base.INK
+const SOFT := Base.SOFT
+const DIM := Base.DIM
+const GO := Base.GO
+const AMBER := Base.AMBER
+const STOP := Base.STOP
 const STAY := "Дождитесь окончания действия в этой папке, затем переходите дальше"
 const ROOT_WARN := Color(1.0, 0.36, 0.32)
-const DONE := Color(0.42, 0.90, 0.66)
+const DONE := Base.DONE
 const ROW := 27.0
 const LETTERS := 16
-const HINT := "Tab панель  Enter открыть  Backspace выше  Пробел отметить  F2 место  F3 просмотр  F5–F7 флешка  Shift+F4 файл  Shift+F7 папка  Shift+F6 имя  Del удалить  / фильтр  Ctrl+. скрытые  Esc закрыть"
+const HINT := "Tab  панель    Enter  открыть    Backspace  выше    Пробел  отметить    F2  место    F3  просмотр    F5–F7  флешка    Shift+F4  файл    Shift+F7  папка    Shift+F6  имя    Del  удалить    /  фильтр    Ctrl+.  скрытые    Esc  закрыть"
 const SORTS := [["name", "Имя"], ["size", "Размер"], ["modified", "Изменён"]]
 const CHOICES := {
 	"": "что делать?",
@@ -40,7 +40,7 @@ var core: RefCounted
 
 var _panes: Array[Pane] = []
 var _active := 0
-var _hint: Label
+var _hint: Base.KeyLine
 var _stick: Label
 var _bar: Label
 var _tools: HBoxContainer
@@ -83,7 +83,7 @@ var _deed_modal_sig := ""
 var _del_focus := 0
 var _del_btn_cancel: Button
 var _del_btn_yes: Button
-var _del_hint: Label
+var _del_hint: Base.KeyLine
 var _preview_meta := {}
 var _resume := false
 var _places: Array[Dictionary] = []
@@ -126,9 +126,9 @@ class Pane extends Control:
 
 	func _draw() -> void:
 		var mine: bool = desk._active == side
-		draw_rect(Rect2(Vector2.ZERO, size), Color(0.050, 0.062, 0.078))
-		draw_rect(Rect2(0, 0, size.x, ROW * 2.0), Color(0.12, 0.165, 0.21) if mine else Color(0.075, 0.092, 0.112))
-		draw_rect(Rect2(0, 0, 4, ROW * 2.0), Color(1.0, 0.84, 0.60) if mine else Color(0.075, 0.092, 0.112))
+		draw_rect(Rect2(Vector2.ZERO, size), Color(0.067, 0.073, 0.083))
+		draw_rect(Rect2(0, 0, size.x, ROW * 2.0), Color(0.159, 0.174, 0.198) if mine else Color(0.093, 0.102, 0.116))
+		draw_rect(Rect2(0, 0, 4, ROW * 2.0), Base.CHOSEN if mine else Color(0.093, 0.102, 0.116))
 		var wide := size.x - 24.0
 		if not view.get("open", false):
 			var err: String = view.get("error", "")
@@ -178,7 +178,7 @@ class Pane extends Control:
 			var row: Dictionary = rows[k]
 			var y := ROW * (3.0 + k)
 			if first + k == int(view.cursor):
-				draw_rect(Rect2(4, y, size.x - 8, ROW), Color(0.15, 0.22, 0.29) if mine else Color(0.085, 0.105, 0.13))
+				draw_rect(Rect2(4, y, size.x - 8, ROW), Color(0.208, 0.228, 0.259) if mine else Color(0.105, 0.115, 0.131))
 			var ambig: bool = row.get("visually_ambiguous", false)
 			var bad_utf8: bool = row.get("invalid_utf8", false)
 			var ctrl: bool = row.get("control_chars", false)
@@ -228,7 +228,7 @@ class Pane extends Control:
 			draw_rect(Rect2(0, fy, size.x, ROW), Color(0.06, 0.12, 0.16))
 			_say("Загружаем список… получено %d" % int(view.get("received_entries", view.total)), 14, fy, wide, GO, false, 14)
 			return
-		draw_rect(Rect2(0, fy, size.x, ROW), Color(0.040, 0.050, 0.064))
+		draw_rect(Rect2(0, fy, size.x, ROW), Color(0.056, 0.061, 0.070))
 		var cur := _cursor_row()
 		if cur.is_empty():
 			return
@@ -301,10 +301,11 @@ func setup(who: Node, records: Hub, state: RefCounted, source: RefCounted) -> vo
 	link = state
 	core = source
 	visible = false
+	theme = Base.skin()
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	mouse_filter = MOUSE_FILTER_STOP
 	var shade := ColorRect.new()
-	shade.color = Color(0.01, 0.014, 0.02, 0.60)
+	shade.color = Color(0.024, 0.026, 0.029, 0.60)
 	shade.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	shade.mouse_filter = MOUSE_FILTER_IGNORE
 	add_child(shade)
@@ -314,7 +315,7 @@ func setup(who: Node, records: Hub, state: RefCounted, source: RefCounted) -> vo
 	panel.offset_right = -40
 	panel.offset_top = 54
 	panel.offset_bottom = -26
-	panel.add_theme_stylebox_override("panel", Base._box(Color(0.035, 0.043, 0.055, 0.97), 8, 16))
+	panel.add_theme_stylebox_override("panel", Base.plate(Base.BACK, 16))
 	add_child(panel)
 	var column := VBoxContainer.new()
 	column.add_theme_constant_override("separation", 8)
@@ -373,7 +374,7 @@ func setup(who: Node, records: Hub, state: RefCounted, source: RefCounted) -> vo
 		_panes.append(pane)
 	_deed_bar = PanelContainer.new()
 	_deed_bar.visible = false
-	var db_box := Base._box(Color(0.065, 0.082, 0.105, 0.96), 6, 8)
+	var db_box := Base._box(Color(0.085, 0.092, 0.105, 0.96), 6, 8)
 	db_box.content_margin_top = 5
 	db_box.content_margin_bottom = 5
 	_deed_bar.add_theme_stylebox_override("panel", db_box)
@@ -391,15 +392,13 @@ func setup(who: Node, records: Hub, state: RefCounted, source: RefCounted) -> vo
 	_bar = Base._text("", 15, SOFT)
 	_bar.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	column.add_child(_bar)
-	_hint = Base._text(HINT, 13, SOFT)
-	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	column.add_child(_hint)
+	_hint = Base.foot(column, HINT)
 	var centre := CenterContainer.new()
 	centre.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	centre.mouse_filter = MOUSE_FILTER_IGNORE
 	add_child(centre)
 	_over = PanelContainer.new()
-	_over_box_normal = Base._box(Color(0.055, 0.070, 0.088, 0.99), 8, 20)
+	_over_box_normal = Base._box(Color(0.074, 0.081, 0.092, 0.99), 8, 20)
 	_over_box_normal.set_border_width_all(1)
 	_over_box_normal.border_color = Color(0.24, 0.32, 0.40)
 	_over_box_warn = Base._box(Color(0.068, 0.058, 0.062, 0.99), 8, 20)
@@ -887,7 +886,7 @@ func _open_deed_input(what: String) -> void:
 	var submit_txt: String = {"mkdir": "Создать папку (Enter)", "touch": "Создать файл (Enter)", "rename": "Переименовать (Enter)"}.get(what, "Применить (Enter)")
 	_deed_submit = _button(btns, submit_txt, func() -> void: _submit_deed_name())
 	_deed_cancel = _button(btns, "Отмена (Esc)", func() -> void: _close_over())
-	_wrapped("Enter  подтвердить    Esc  отменить", DIM, 13, rw)
+	_tips("Enter  подтвердить    Esc  отменить", rw)
 	var sel_end := _stem_end(initial, is_dir) if what == "rename" else -1
 	_focus_deed_edit.call_deferred(sel_end)
 
@@ -1005,7 +1004,7 @@ func _draw_delete(deed: Dictionary) -> void:
 
 	var details: Array = deed.get("details", [])
 	var list_box := PanelContainer.new()
-	var lb := Base._box(Color(0.036, 0.044, 0.056, 0.96), 6, 8)
+	var lb := Base._box(Color(0.050, 0.055, 0.063, 0.96), 6, 8)
 	list_box.add_theme_stylebox_override("panel", lb)
 	var scroll := ScrollContainer.new()
 	var max_list_h := clampf(size.y * 0.22, 72.0, 210.0)
@@ -1040,7 +1039,7 @@ func _draw_delete(deed: Dictionary) -> void:
 	_body.add_child(btns)
 	_del_btn_cancel = _button(btns, "›  Отмена (Esc)", func() -> void: _cancel_delete())
 	_del_btn_yes = _button(btns, "Удалить навсегда", func() -> void: _confirm_delete())
-	_del_hint = _wrapped("", SOFT, 13, dw)
+	_del_hint = _tips("", dw)
 	_set_del_focus(0)
 
 
@@ -1055,10 +1054,10 @@ func _set_del_focus(which: int) -> void:
 	if _del_hint:
 		if _del_focus == 0:
 			_del_hint.text = "Enter  отменить (по умолчанию)    ← → / Tab  перейти к кнопке удаления    Esc  отмена"
-			_del_hint.add_theme_color_override("font_color", SOFT)
+			_del_hint.tone(DIM)
 		else:
 			_del_hint.text = "Enter / Пробел  подтвердить удаление навсегда    ← → / Tab  вернуться к отмене    Esc  отмена"
-			_del_hint.add_theme_color_override("font_color", ROOT_WARN)
+			_del_hint.tone(ROOT_WARN)
 
 
 func _cancel_delete() -> void:
@@ -1126,7 +1125,7 @@ func _draw_deed_result(deed: Dictionary) -> void:
 	var details: Array = deed.get("details", [])
 	if not details.is_empty():
 		var list_box := PanelContainer.new()
-		var lb := Base._box(Color(0.036, 0.044, 0.056, 0.96), 6, 8)
+		var lb := Base._box(Color(0.050, 0.055, 0.063, 0.96), 6, 8)
 		list_box.add_theme_stylebox_override("panel", lb)
 		var scroll := ScrollContainer.new()
 		var max_list_h := clampf(size.y * 0.28, 84.0, 260.0)
@@ -1153,7 +1152,7 @@ func _draw_deed_result(deed: Dictionary) -> void:
 	btns.add_theme_constant_override("separation", 8)
 	_body.add_child(btns)
 	_button(btns, "Закрыть (Esc)", func() -> void: _close_over())
-	_wrapped("Esc / Enter  закрыть", DIM, 13, rw)
+	_tips("Esc / Enter  закрыть", rw)
 
 
 func _sync_deed_modal() -> void:
@@ -1212,6 +1211,14 @@ func _wrapped(text: String, color := SOFT, px := 15, max_w := -1.0) -> Label:
 	return label
 
 
+## Клавиши окна поверх списка.
+func _tips(text: String, max_w := -1.0) -> Base.KeyLine:
+	var tips := Base.KeyLine.new(text)
+	tips.custom_minimum_size.x = max_w if max_w > 0.0 else minf(_modal_width(), 560.0)
+	_body.add_child(tips)
+	return tips
+
+
 func _button(parent: Control, caption: String, pressed_cb: Callable, disabled_now := false) -> Button:
 	var btn := Button.new()
 	btn.text = caption
@@ -1252,7 +1259,7 @@ func _draw_places() -> void:
 				_take_place.call_deferred())
 	if not _places.any(func(item: Dictionary) -> bool: return item.id != ""):
 		_line("Серверы появятся здесь после входа на них", DIM)
-	_line("↑ ↓  выбрать    Enter  открыть    Esc  закрыть", DIM, 14)
+	_tips("↑ ↓  выбрать    Enter  открыть    Esc  закрыть")
 
 
 func _take_place() -> void:
@@ -1293,7 +1300,7 @@ func _show_text() -> void:
 		"ready":
 			if data.get("empty", false):
 				_line("Файл пуст (0 Б).", SOFT, 16)
-				_line("Только чтение    Esc  закрыть", DIM, 14)
+				_tips("Только чтение    Esc  закрыть")
 			else:
 				var label := RichTextLabel.new()
 				label.bbcode_enabled = false
@@ -1311,7 +1318,7 @@ func _show_text() -> void:
 					head_note = ("Показано начало файла (%s из %s). " % [amount(shown_b), amount(fsize)]) if fsize >= 0 and shown_b >= 0 else "Показано начало файла. "
 				elif fsize >= 0:
 					head_note = "%s · " % amount(fsize)
-				_line(head_note + "Только чтение    Esc  закрыть", DIM, 14)
+				_tips(head_note + "Только чтение    Esc  закрыть")
 		"binary":
 			var bsize: int = int(data.get("size", -1))
 			_line("Двоичный файл (%s), текстовый просмотр недоступен." % (amount(bsize) if bsize >= 0 else "размер неизвестен"), SOFT, 16)
@@ -1319,9 +1326,9 @@ func _show_text() -> void:
 			if hex_sample:
 				var hex_lbl := _wrapped("Начало (hex): " + hex_sample.left(192), DIM, 13, minf(mw, 780.0))
 				hex_lbl.add_theme_font_override("font", Page.mono())
-			_line("Только чтение    Esc  закрыть", DIM, 14)
+			_tips("Только чтение    Esc  закрыть")
 		"loading":
-			_line("Читаем…    Esc  закрыть")
+			_tips("Читаем…    Esc  закрыть")
 		_:
 			_wrapped("Файл не прочитан: %s    Esc  закрыть" % data.get("error", "нет ответа"), STOP, 16, minf(mw, 720.0))
 	(_body.get_child(0) as Label).text = title
@@ -1398,11 +1405,11 @@ func _draw_plan() -> void:
 	_line("Куда:    " + _fmt_endpoint(to_ep, str(view.get("address", "")), str(view.get("path", "")), mw), INK, 15)
 	if str(plan.get("error", "")):
 		_wrapped(str(plan.error), STOP, 15, mw)
-		_line("Esc  закрыть", DIM, 14)
+		_tips("Esc  закрыть")
 		return
 	if pstate == "asking":
 		_line("Смотрим, что уже есть в папке назначения…", SOFT, 15)
-		_line("Esc  отменить", DIM, 14)
+		_tips("Esc  отменить")
 		return
 	var checking: bool = pstate == "checking" or plan.get("checking", false)
 	var notice: String = plan.get("notice", "")
@@ -1489,10 +1496,10 @@ func _draw_plan() -> void:
 	_button(controls, "Копировать (Enter)", func() -> void: _confirm_plan_start(), checking or not plan.get("ready", false))
 	_button(controls, "Отмена (Esc)", func() -> void: _close_over(), false)
 	if checking:
-		_wrapped("Идёт проверка назначения…   Esc  отменить", DIM, 13, mw)
+		_tips("Идёт проверка назначения…    Esc  отменить", mw)
 	else:
 		var hint_plan := "Enter  копировать    ↑ ↓  файл    ← →  способ    N  своё имя    A  ко всем спорным    Esc  отменить" if clash else "Enter  копировать    ↑ ↓  файл    N  своё имя    Esc  отменить"
-		_wrapped(hint_plan, GO if plan.get("ready", false) else DIM, 13, mw)
+		_tips(hint_plan, mw)
 	if items.any(func(item: Dictionary) -> bool: return item.get("choice", "") == "replace"):
 		_wrapped("Прежние файлы с отмеченными именами будут заменены без возможности вернуть.", AMBER, 13, mw)
 
@@ -1542,7 +1549,7 @@ func _open_rename() -> void:
 	_body.add_child(btns)
 	_button(btns, "Применить (Enter)", func() -> void: _submit_rename())
 	_button(btns, "Назад к плану (Esc)", func() -> void: _draw_plan())
-	_wrapped("Enter  применить новое имя    Esc  вернуться к плану без изменений", DIM, 13, rw)
+	_tips("Enter  применить новое имя    Esc  вернуться к плану без изменений", rw)
 	_rename_edit.grab_focus.call_deferred()
 	_rename_edit.caret_column = _rename_edit.text.length()
 
@@ -1595,7 +1602,7 @@ func _search() -> void:
 		core.api.files_set(_active, "filter", text)
 		_panes[_active].read())
 	_body.add_child(_find)
-	_line("Enter  оставить фильтр    Esc  убрать фильтр", DIM, 14)
+	_tips("Enter  оставить фильтр    Esc  убрать фильтр")
 	_find.grab_focus.call_deferred()
 	_find.caret_column = _find.text.length()
 

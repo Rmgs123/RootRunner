@@ -42,10 +42,11 @@ var _from := Transform3D.IDENTITY
 func setup(who: Node) -> void:
 	player = who
 	visible = false
+	theme = Base.skin()
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	mouse_filter = MOUSE_FILTER_STOP
 	var panel := PanelContainer.new()
-	panel.add_theme_stylebox_override("panel", Base._box(Color(0.035, 0.043, 0.055, 0.92), 8, 22))
+	panel.add_theme_stylebox_override("panel", Base.plate(Base.BACK, 22))
 	panel.set_anchors_and_offsets_preset(PRESET_CENTER_LEFT, PRESET_MODE_MINSIZE, 48)
 	panel.grow_vertical = GROW_DIRECTION_BOTH
 	add_child(panel)
@@ -69,7 +70,7 @@ func setup(who: Node) -> void:
 	_status = Base._text("", 17, SOFT)
 	_status.custom_minimum_size.y = 26
 	column.add_child(_status)
-	column.add_child(Base._text("↑ ↓  персонаж      ← →  скин      Q  E  повернуть\nEnter  надеть      Esc  оставить прежнего", 15, SOFT))
+	Base.foot(column, "↑ ↓  персонаж      ← →  скин      Q E  повернуть      Enter  надеть      Esc  оставить прежнего")
 	_camera = Camera3D.new()
 	_camera.fov = 34.0
 	_camera.near = 0.05
@@ -103,6 +104,8 @@ func open(value: bool) -> void:
 	if value == visible:
 		return
 	visible = value
+	# Игрок стоит перед подиумом и закрывал бы того, кого выбирает. После переодевания это уже новый персонаж.
+	player.avatar.visible = not value
 	if value:
 		_resume = player.active
 		player.set_active(false)
@@ -170,10 +173,7 @@ func _reveal() -> void:
 
 
 static func _plate(on: bool) -> StyleBoxFlat:
-	var box := Base._box(Color(0.13, 0.17, 0.21) if on else Color(0.065, 0.078, 0.095), 6, 9)
-	box.border_width_left = 5
-	box.border_color = Color(1.0, 0.84, 0.60) if on else Color(0.065, 0.078, 0.095)
-	return box
+	return Base.item_box(on, 6, 10)
 
 
 func choose(who: int, look: int) -> void:

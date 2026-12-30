@@ -11,14 +11,14 @@ const Kit := preload("res://scripts/widgets/kit.gd")
 
 const FIRST_HINT := "RootRunner свернулся в значок рядом с часами. Нажмите на него, чтобы открыть окно снова."
 
-const CARD_BG := Color(0.058, 0.072, 0.092)
-const CARD_BORDER := Color(0.17, 0.22, 0.28)
+const CARD_BG := CARD
+const CARD_BORDER := EDGE
 const WARN_BORDER := Color(0.86, 0.56, 0.24)
 const DONE_BG := Color(0.055, 0.125, 0.095)
 const DONE_BORDER := Color(0.32, 0.78, 0.56)
 const INFO_BG := Color(0.048, 0.082, 0.106)
 const INFO_BORDER := Color(0.22, 0.54, 0.64)
-const TRACK_BG := Color(0.11, 0.15, 0.19)
+const TRACK_BG := Color(0.145, 0.159, 0.181)
 const DANGER_RED := Color(0.96, 0.40, 0.34)
 const PANEL_W := 680.0
 
@@ -47,7 +47,7 @@ var _btn_stay: Button
 var _btn_wait: Button
 var _btn_tray: Button
 var _btn_quit: Button
-var _foot: Label
+var _foot: KeyLine
 
 ## Пул строк копирования: переиспользуются при обновлениях и повторных открытиях без роста числа узлов.
 var _copy_rows: Array[Dictionary] = []
@@ -139,10 +139,10 @@ func setup(who: Node) -> void:
 	# Кнопки действий: безопасная «Вернуться» — первая и под фокусом по умолчанию.
 	var actions := row(column, 8)
 	_btn_stay = button(actions, "Вернуться", _choose.bind("stay"))
-	_style_button(_btn_stay, Color(0.14, 0.24, 0.30), Color(0.32, 0.72, 0.84), INK)
+	_style_button(_btn_stay, Color(0.226, 0.247, 0.282), Color(0.32, 0.72, 0.84), INK)
 
 	_btn_wait = button(actions, "Дождаться и свернуть", _choose.bind("wait"))
-	_style_button(_btn_wait, Color(0.10, 0.16, 0.20), Color(0.28, 0.56, 0.66), INK)
+	_style_button(_btn_wait, Color(0.154, 0.169, 0.192), Color(0.28, 0.56, 0.66), INK)
 
 	_btn_tray = button(actions, "Прервать и свернуть", _choose.bind("tray"))
 	_style_button(_btn_tray, Color(0.19, 0.13, 0.08), WARN_BORDER, Color(1.0, 0.86, 0.68))
@@ -155,7 +155,7 @@ func setup(who: Node) -> void:
 	_btn_quit = button(actions, "Полностью выйти", _choose.bind("quit"))
 	_style_button(_btn_quit, Color(0.18, 0.08, 0.08), DANGER_RED, Color(1.0, 0.76, 0.72))
 
-	_foot = line(column, 13, DIM, "← → / Tab  выбрать    Enter  подтвердить    Esc  вернуться")
+	_foot = foot(column, "← → / Tab  выбрать    Enter  подтвердить    Esc  вернуться")
 
 
 ## Нужно ли спрашивать пользователя перед сворачиванием в трей.
@@ -447,7 +447,7 @@ static func _clean_cap(value: Variant, max_len: int) -> String:
 static func _card_box(bg: Color, border: Color, left_w: int, pad: float) -> PanelContainer:
 	var p := PanelContainer.new()
 	var sb := _box(bg, 6, pad)
-	sb.border_width_left = left_w
+	sb.border_width_left = mini(left_w, 2)
 	sb.border_width_top = 1
 	sb.border_width_right = 1
 	sb.border_width_bottom = 1

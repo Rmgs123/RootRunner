@@ -60,7 +60,7 @@ func setup(who: Node, source: RefCounted) -> void:
 	_note = line(column, 15, SOFT)
 	_problem = line(column, 17, STOP)
 	var last := row(column)
-	_yes = button(last, "Сохранить", _save)
+	_yes = primary(button(last, "Сохранить", _save))
 	_drop = button(last, "", _remove)
 	button(last, "Закрыть", _back)
 	core.project_changed.connect(_on_answer)

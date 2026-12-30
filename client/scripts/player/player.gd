@@ -12,7 +12,7 @@ signal control_changed(active: bool)
 signal view_changed(third: bool)
 
 const WALK := 1.6
-const RUN := 3.6
+const RUN := 4.0
 ## От первого лица назад и вбок бегом не ходят: там Shift даёт быстрый шаг.
 const BRISK := 2.3
 const CREEP := 1.05

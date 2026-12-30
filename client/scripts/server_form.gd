@@ -22,7 +22,7 @@ var _jumps: Array[Hop] = []
 var _list := VBoxContainer.new()
 var _more: Button
 var _problem: Label
-var _hint: Label
+var _hint: KeyLine
 var _id := ""
 var _before := ""
 var _sure := false
@@ -252,14 +252,11 @@ func setup(who: Node, source: RefCounted) -> void:
 	scroll(column, inset, 610.0)
 	_problem = Sheet.line(column, 16, STOP)
 	var last := row(column)
-	button(last, "Сохранить", _save)
+	primary(button(last, "Сохранить", _save))
 	button(last, "Отмена", _back)
 	access = button(last, "Доступ ИИ…", func() -> void: access_wanted.emit(_id))
 	access.visible = false
-	_hint = _text("", 15, SOFT)
-	_hint.size_flags_horizontal = SIZE_EXPAND_FILL
-	_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	last.add_child(_hint)
+	_hint = foot(column)
 	_hop.touched.connect(_touched)
 	_hop.far_key.connect(func() -> void:
 		_far.visible = true
@@ -334,7 +331,7 @@ func _touched() -> void:
 	_sure = false
 	_problem.visible = false
 	_hint.text = "Tab  следующее поле    Enter  сохранить    Esc  закрыть"
-	_hint.add_theme_color_override("font_color", SOFT)
+	_hint.tone(DIM)
 
 
 func _read() -> Dictionary:
@@ -379,4 +376,4 @@ func _back() -> void:
 		return
 	_sure = true
 	_hint.text = "Есть несохранённые изменения. Esc ещё раз — закрыть без них."
-	_hint.add_theme_color_override("font_color", STOP)
+	_hint.tone(STOP)

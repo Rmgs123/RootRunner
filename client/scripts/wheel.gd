@@ -23,7 +23,7 @@ var page := 0
 var action := ""
 
 var _title: Label
-var _foot: Label
+var _foot := KeyLine.new()
 var _dial := Control.new()
 var _view := SubViewport.new()
 var _camera := Camera3D.new()
@@ -47,12 +47,14 @@ func setup(who: Node) -> void:
 	_dial.mouse_filter = MOUSE_FILTER_IGNORE
 	_dial.draw.connect(_paint)
 	column.add_child(_dial)
-	_foot = _text("", 15, SOFT)
-	_foot.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	column.add_child(_foot)
-	for words: Label in [_title, _foot]:
-		words.add_theme_stylebox_override("normal", _box(BACK, 6, 8))
-		words.size_flags_horizontal = SIZE_SHRINK_CENTER
+	var low := PanelContainer.new()
+	low.mouse_filter = MOUSE_FILTER_IGNORE
+	low.add_theme_stylebox_override("panel", plate(BACK, 12))
+	low.add_child(_foot)
+	_foot.alignment = FlowContainer.ALIGNMENT_CENTER
+	column.add_child(low)
+	_title.add_theme_stylebox_override("normal", plate(BACK, 10))
+	_title.size_flags_horizontal = SIZE_SHRINK_CENTER
 	# Портрет смотрит на того же персонажа в том же мире, но видит только его слой.
 	_view.size = Vector2i.ONE * int(FACE * 3.0)
 	_view.msaa_3d = Viewport.MSAA_4X
@@ -224,14 +226,14 @@ func _paint() -> void:
 			shape.append(c + Vector2.from_angle(mid - half + half * j / 6.0) * outer)
 		for j in 13:
 			shape.append(c + Vector2.from_angle(mid + half - half * j / 6.0) * INNER)
-		_dial.draw_colored_polygon(shape, Color(0.16, 0.21, 0.26, 0.97) if on else Color(0.045, 0.055, 0.07, 0.94))
+		_dial.draw_colored_polygon(shape, CARD_ON if on else BACK)
 		if on:
-			_dial.draw_arc(c, outer - 2.0, mid - half, mid + half, 24, CHOSEN if not off else DIM, 4.0, true)
+			_dial.draw_arc(c, outer - 2.0, mid - half, mid + half, 24, CHOSEN if not off else DIM, 2.0, true)
 		if item.get("here", false):
-			_dial.draw_arc(c, INNER + 3.0, mid - half, mid + half, 24, DONE, 4.0, true)
+			_dial.draw_arc(c, INNER + 3.0, mid - half, mid + half, 24, DONE, 3.0, true)
 		var spot := c + Vector2.from_angle(mid) * (INNER + OUTER) * 0.5
-		var ink := DIM if off else (INK if on else Color(0.84, 0.88, 0.92))
-		_word(font, str(k + 1), spot + Vector2(0, -12), 15, AMBER if not off else DIM)
+		var ink := DIM if off else (INK if on else Color(0.84, 0.865, 0.90))
+		_word(font, str(k + 1), spot + Vector2(0, -12), 13, SOFT if on and not off else DIM)
 		var words: PackedStringArray = (item.title as String).split("\n")
 		for j in words.size():
 			_word(font, words[j], spot + Vector2(0, 10 + j * 20), 17, ink)
@@ -252,12 +254,12 @@ func _centre(font: Font, c: Vector2) -> void:
 			ring.append(c + way * FACE)
 			uvs.append(Vector2(0.5, 0.5) + way * 0.5)
 		_dial.draw_colored_polygon(ring, Color.WHITE, uvs, _view.get_texture())
-		_dial.draw_arc(c, FACE, 0, TAU, 64, CHOSEN if at < 0 else Color(0.20, 0.25, 0.30), 3.0, true)
+		_dial.draw_arc(c, FACE, 0, TAU, 64, CHOSEN if at < 0 else EDGE, 2.0, true)
 		var wide := font.get_string_size(title, HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x + 24
 		_dial.draw_style_box(_box(BACK, 6, 0), Rect2(c + Vector2(-wide * 0.5, FACE - 42), Vector2(wide, 30)))
 		_word(font, title, c + Vector2(0, FACE - 27), 17, INK)
 		return
-	_dial.draw_circle(c, FACE, Color(0.03, 0.037, 0.048, 0.94), true, -1.0, true)
+	_dial.draw_circle(c, FACE, BACK, true, -1.0, true)
 	_word(font, title, c + Vector2(0, -12 if at >= 0 else 0), 20, INK if at >= 0 else SOFT)
 	if at >= 0:
 		var off: String = items[at].get("off", "")

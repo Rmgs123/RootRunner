@@ -60,7 +60,7 @@ func setup(who: Node) -> void:
 	_tree.set_column_custom_minimum_width(2, 146)
 	_tree.add_theme_constant_override("v_separation", 6)
 	_tree.add_theme_font_size_override("font_size", 17)
-	_tree.add_theme_stylebox_override("panel", _box(Color(0.055, 0.073, 0.095), 6, 8))
+	_tree.add_theme_stylebox_override("panel", _box(Color(0.076, 0.084, 0.095), 6, 8))
 	_tree.item_selected.connect(_picked)
 	body.add_child(_tree)
 	var side := VBoxContainer.new()
@@ -85,7 +85,7 @@ func setup(who: Node) -> void:
 	_status = _single(foot, 16, SOFT)
 	_status.size_flags_horizontal = SIZE_EXPAND_FILL
 	button(foot, "Справочник", _help)
-	button(foot, "Закрыть   Esc", open.bind(false))
+	button(foot, "Esc   закрыть", open.bind(false))
 
 
 func _single(parent: Control, size: int, tone: Color) -> Label:
@@ -99,7 +99,7 @@ func _single(parent: Control, size: int, tone: Color) -> Label:
 
 func _metric(parent: Control, title: String) -> Label:
 	var face := PanelContainer.new()
-	face.add_theme_stylebox_override("panel", _box(Color(0.075, 0.10, 0.13), 6, 12))
+	face.add_theme_stylebox_override("panel", _box(Color(0.101, 0.110, 0.125), 6, 12))
 	face.size_flags_horizontal = SIZE_EXPAND_FILL
 	parent.add_child(face)
 	var col := VBoxContainer.new()

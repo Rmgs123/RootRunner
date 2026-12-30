@@ -95,7 +95,7 @@ func setup(who: Node, source: RefCounted) -> void:
 	_facts = line(column, 16, SOFT)
 	_wrong = line(column, 17, STOP)
 	var last := row(column)
-	_yes = button(last, "", _go)
+	_yes = primary(button(last, "", _go))
 	_drop = button(last, "", _remove)
 	_no = button(last, "", _back)
 	core.install_changed.connect(_on_step)

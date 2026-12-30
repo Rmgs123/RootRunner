@@ -9,6 +9,8 @@ uniform float cutoff = 0.0;
 uniform float unlit_mix = 0.0;
 // Показывать изнанку всей ткани. Нужно широким штанинам: в согнутом колене их складка вывернута.
 uniform bool inside = false;
+// Внутренний слой закрыт верхним целиком: его изнанка не видна никогда, даже в складке сидя.
+uniform bool covered = false;
 #include "res://shaders/cloth.gdshaderinc"
 #include "res://shaders/vanish.gdshaderinc"
 varying vec3 outside;

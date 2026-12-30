@@ -2,6 +2,7 @@ extends RefCounted
 ## Общие материалы стен, пола и мягких теней у основания.
 ## Зерно и пятна лежат в текстуре с уменьшенными копиями: дешевле расчёта в шейдере и не рябит вдали.
 
+const Kit := preload("res://scripts/world/mesh_kit.gd")
 const WALL := preload("res://shaders/wall.gdshader")
 const FLOOR := preload("res://shaders/floor.gdshader")
 const WOOD := preload("res://shaders/wood.gdshader")
@@ -84,6 +85,7 @@ static func ground(rects: Array, spread := 0.32, strength := 0.62) -> MeshInstan
 	arrays[Mesh.ARRAY_COLOR] = c
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	Kit.remember(mesh, arrays)
 	if _ground == null:
 		_ground = ShaderMaterial.new()
 		_ground.shader = GROUND

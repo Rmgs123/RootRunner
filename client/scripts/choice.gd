@@ -18,7 +18,7 @@ func setup(who: Node) -> void:
 	column.add_child(_title)
 	_rows.add_theme_constant_override("separation", 6)
 	_scroll = scroll(column, _rows, 560.0)
-	column.add_child(_text("↑ ↓  выбрать      Enter  подтвердить      Esc  закрыть", 15, SOFT))
+	foot(column, "↑ ↓  выбрать      Enter  подтвердить      Esc  закрыть")
 
 
 ## Ключи пункта: title, note, sign — короткая метка слева, here — пункт, где игрок уже находится, now — слова об этом вместо «вы здесь».

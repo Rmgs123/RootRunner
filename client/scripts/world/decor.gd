@@ -61,6 +61,7 @@ static func flames() -> MeshInstance3D:
 	node.name = "Flames"
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	Kit.remember(mesh, arrays)
 	node.mesh = mesh
 	var mat := ShaderMaterial.new()
 	mat.shader = FLAME

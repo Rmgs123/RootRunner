@@ -32,11 +32,11 @@ const UNIT_ALIASES := {
 	"тиб": "ТиБ", "тб": "ТиБ", "т": "ТиБ", "tib": "ТиБ", "tb": "ТиБ", "t": "ТиБ",
 }
 
-const CARD_BG := Color(0.062, 0.078, 0.100)
-const CARD_BORDER := Color(0.168, 0.216, 0.270)
-const INSPECTOR_BG := Color(0.048, 0.062, 0.082)
-const CHIP_BG := Color(0.082, 0.102, 0.128)
-const CHIP_ACTIVE_BG := Color(0.160, 0.215, 0.275)
+const CARD_BG := CARD
+const CARD_BORDER := EDGE
+const INSPECTOR_BG := Color(0.067, 0.073, 0.083)
+const CHIP_BG := Color(0.102, 0.112, 0.128)
+const CHIP_ACTIVE_BG := Color(0.204, 0.223, 0.254)
 const WARN_BG := Color(0.165, 0.115, 0.055)
 const ERR_BG := Color(0.175, 0.070, 0.070)
 const INFO_BG := Color(0.055, 0.100, 0.135)
@@ -109,7 +109,7 @@ class LimitPreview extends Control:
 		var bar_h := 24.0
 		var bar := Rect2(ix, bar_y, iw, bar_h)
 		draw_rect(bar, Kit.TRACK, true)
-		draw_rect(bar, Color(0.20, 0.26, 0.32), false, 1.0)
+		draw_rect(bar, Color(0.244, 0.267, 0.304), false, 1.0)
 
 		var scale_max := _compute_scale(over_disk)
 		var show_disk_mark := disk_known and disk_total > 0.0 and disk_total <= scale_max * 1.01 and (over_disk or (has_limit and limit_valid and disk_total <= scale_max))
@@ -137,7 +137,7 @@ class LimitPreview extends Control:
 			# Диагональные штрихи: размер папки неизвестен.
 			var sx := bar.position.x + 6.0
 			while sx < bar.end.x - 6.0:
-				draw_line(Vector2(sx, bar.end.y - 2.0), Vector2(minf(sx + 10.0, bar.end.x - 2.0), bar.position.y + 2.0), Color(0.22, 0.28, 0.35, 0.55), 2.0, true)
+				draw_line(Vector2(sx, bar.end.y - 2.0), Vector2(minf(sx + 10.0, bar.end.x - 2.0), bar.position.y + 2.0), Color(0.262, 0.286, 0.326, 0.55), 2.0, true)
 				sx += 18.0
 
 		# Вертикальная пунктирная граница раздела диска (если умещается на шкале).
@@ -283,7 +283,7 @@ var _disclaimer_box: PanelContainer
 
 var _save_btn: Button
 var _cancel_btn: Button
-var _foot: Label
+var _foot: KeyLine
 
 
 func setup(who: Node) -> void:
@@ -302,7 +302,7 @@ func setup(who: Node) -> void:
 	head.add_child(_path_label)
 
 	_full_path_box = PanelContainer.new()
-	_full_path_box.add_theme_stylebox_override("panel", _card_style(Color(0.040, 0.052, 0.068), CARD_BORDER, 5, 7))
+	_full_path_box.add_theme_stylebox_override("panel", _card_style(Color(0.058, 0.063, 0.072), CARD_BORDER, 5, 7))
 	_full_path_box.visible = false
 	var fp_scroll := ScrollContainer.new()
 	fp_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
@@ -407,11 +407,11 @@ func setup(who: Node) -> void:
 
 	# 6. Кнопки и подсказка клавиш.
 	var actions := row(column, 10)
-	_foot = line(actions, 13, SOFT, "Enter  сохранить      Esc  отмена")
-	_foot.size_flags_horizontal = SIZE_EXPAND_FILL
-	_save_btn = button(actions, "Сохранить   Enter", _save, true)
+	_foot = KeyLine.new("Enter  сохранить      Esc  отмена")
+	actions.add_child(_foot)
+	_save_btn = primary(button(actions, "Сохранить", _save, true))
 	_save_btn.custom_minimum_size.x = 180
-	_cancel_btn = button(actions, "Отмена   Esc", _back, true)
+	_cancel_btn = button(actions, "Esc   отмена", _back, true)
 
 
 func _ready() -> void:
@@ -803,7 +803,7 @@ func _refresh_state_ui() -> void:
 	_warn_label.text = "\n".join(warns)
 
 	_save_btn.disabled = not _valid
-	_save_btn.text = "Сохранить без предела   Enter" if (_valid and _no_limit) else "Сохранить   Enter"
+	_save_btn.text = "Enter   сохранить без предела" if (_valid and _no_limit) else "Enter   сохранить"
 
 
 func _setup_slider_bounds(init_bytes: int) -> void:

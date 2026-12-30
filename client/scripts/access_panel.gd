@@ -24,11 +24,11 @@ const APP_DOCS := {
 
 const MAX_ABOUT_LEN := 120
 
-const CARD_BG := Color(0.056, 0.070, 0.090)
-const CARD_OPEN_BG := Color(0.054, 0.082, 0.096)
-const CARD_BORDER := Color(0.165, 0.215, 0.270)
-const CODE_BG := Color(0.018, 0.024, 0.033)
-const SIDE_BG := Color(0.046, 0.058, 0.076)
+const CARD_BG := CARD
+const CARD_OPEN_BG := CARD_ON
+const CARD_BORDER := EDGE
+const CODE_BG := Color(0.033, 0.036, 0.040)
+const SIDE_BG := Color(0.063, 0.069, 0.078)
 const DANGER_RED := Color(0.96, 0.38, 0.32)
 const WARN_BG := Color(0.165, 0.110, 0.052)
 const ERR_BG := Color(0.180, 0.068, 0.068)
@@ -94,7 +94,7 @@ var _copy_btn: Button
 var _command_btn: Button
 var _copy_status: Label
 var _doc_lbl: Label
-var _foot_lbl: Label
+var _foot_lbl: KeyLine
 
 
 func setup(who: Node) -> void:
@@ -236,7 +236,7 @@ func setup(who: Node) -> void:
 
 	_doc_lbl = line(side, 12, DIM, "")
 
-	_foot_lbl = line(column, 13, DIM, "Tab  переход по полям    Пробел  флажок    Enter в описании  сохранить    Esc  закрыть")
+	_foot_lbl = foot(column, "Tab  переход по полям    Пробел  флажок    Enter в описании  сохранить    Esc  закрыть")
 
 	_app_tabs[_selected_app].set_pressed_no_signal(true)
 	_refresh_connect_section()
@@ -927,7 +927,7 @@ static func _card_box(bg: Color, border: Color, left_w: int, pad: float) -> Pane
 func _set_card_style_cached(p: PanelContainer, bg: Color, border: Color, left_w: int, pad: float, key: String) -> void:
 	if not _card_styles.has(key):
 		var sb := _box(bg, 6, pad)
-		sb.border_width_left = left_w
+		sb.border_width_left = mini(left_w, 2)
 		sb.border_width_top = 1
 		sb.border_width_right = 1
 		sb.border_width_bottom = 1
@@ -952,7 +952,7 @@ func _set_pill_cached(p: PanelContainer, bg: Color, border: Color, rec: Dictiona
 
 static func _set_card_style(p: PanelContainer, bg: Color, border: Color, left_w: int, pad: float) -> void:
 	var sb := _box(bg, 6, pad)
-	sb.border_width_left = left_w
+	sb.border_width_left = mini(left_w, 2)
 	sb.border_width_top = 1
 	sb.border_width_right = 1
 	sb.border_width_bottom = 1
@@ -988,7 +988,7 @@ static func _make_check_icon(checked: bool, disabled: bool) -> ImageTexture:
 	var sz := 18
 	var img := Image.create(sz, sz, false, Image.FORMAT_RGBA8)
 	img.fill(Color(0, 0, 0, 0))
-	var fill := Color(0.24, 0.78, 0.56) if (checked and not disabled) else (Color(0.62, 0.44, 0.18) if (checked and disabled) else Color(0.05, 0.07, 0.10))
+	var fill := Color(0.24, 0.78, 0.56) if (checked and not disabled) else (Color(0.62, 0.44, 0.18) if (checked and disabled) else Color(0.074, 0.081, 0.092))
 	var edge := Color(0.42, 0.94, 0.70) if (checked and not disabled) else (Color(0.95, 0.68, 0.30) if disabled else Color(0.56, 0.66, 0.76))
 	for y in range(1, sz - 1):
 		for x in range(1, sz - 1):

@@ -53,27 +53,48 @@ func _push(p: Vector3, n: Vector3, uv: Vector2) -> int:
 
 ## Лицевая сторона в Godot обходится по часовой стрелке.
 func _tri(a: int, b: int, c: int) -> void:
-	var cross := (_v[b] - _v[a]).cross(_v[c] - _v[a])
-	if cross.dot(_n[a] + _n[b] + _n[c]) > 0.0:
-		_i.append_array([a, c, b])
+	var from := _v[a]
+	_i.append(a)
+	if (_v[b] - from).cross(_v[c] - from).dot(_n[a] + _n[b] + _n[c]) > 0.0:
+		_i.append(c)
+		_i.append(b)
 	else:
-		_i.append_array([a, b, c])
+		_i.append(b)
+		_i.append(c)
 
 
 func quad(a: Vector3, b: Vector3, c: Vector3, d: Vector3, n: Vector3, uvs := []) -> void:
-	var points := [a, b, c, d]
-	var ids := []
-	var an := n.abs()
+	# Из четырёхугольников состоит почти всё в комнатах, поэтому здесь нет временных массивов.
+	var first := _v.size()
+	var turned_n := (at.basis * n).normalized()
+	_v.append(at * a)
+	_v.append(at * b)
+	_v.append(at * c)
+	_v.append(at * d)
 	for k in 4:
-		var p: Vector3 = points[k]
-		var uv: Vector2
-		if uvs.is_empty():
-			uv = Vector2(p.z, p.y) if an.x > 0.7 else (Vector2(p.x, p.z) if an.y > 0.7 else Vector2(p.x, p.y))
-		else:
-			uv = uvs[k]
-		ids.append(_push(p, n, uv))
-	_tri(ids[0], ids[1], ids[2])
-	_tri(ids[0], ids[2], ids[3])
+		_n.append(turned_n)
+		_c.append(_color)
+		_uv2.append(_style)
+	if not uvs.is_empty():
+		for k in 4:
+			_uv.append(uvs[k])
+	elif absf(n.x) > 0.7:
+		_uv.append(Vector2(a.z, a.y))
+		_uv.append(Vector2(b.z, b.y))
+		_uv.append(Vector2(c.z, c.y))
+		_uv.append(Vector2(d.z, d.y))
+	elif absf(n.y) > 0.7:
+		_uv.append(Vector2(a.x, a.z))
+		_uv.append(Vector2(b.x, b.z))
+		_uv.append(Vector2(c.x, c.z))
+		_uv.append(Vector2(d.x, d.z))
+	else:
+		_uv.append(Vector2(a.x, a.y))
+		_uv.append(Vector2(b.x, b.y))
+		_uv.append(Vector2(c.x, c.y))
+		_uv.append(Vector2(d.x, d.y))
+	_tri(first, first + 1, first + 2)
+	_tri(first, first + 2, first + 3)
 
 
 ## Коробка с фаской. Фаска ловит блик и убирает «бумажный» край вблизи.
@@ -302,7 +323,45 @@ func commit() -> ArrayMesh:
 	arrays[Mesh.ARRAY_INDEX] = _i
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	mesh.surface_set_material(0, surface_material())
+	remember(mesh, arrays)
 	return mesh
+
+
+## Сетка помнит свои точки, пока по ней не сделана преграда. Иначе их пришлось бы считывать обратно из видеокарты, а та на это время встаёт.
+static func remember(mesh: Mesh, arrays: Array) -> void:
+	mesh.set_meta("raw", [arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_INDEX]])
+
+
+## Преграда по треугольникам сетки, одна на все её копии. null — в сетке нет треугольников.
+static func skin(mesh: Mesh) -> Shape3D:
+	if mesh.has_meta("skin"):
+		return mesh.get_meta("skin")
+	var raw: Array = mesh.get_meta("raw", [])
+	if raw.is_empty() and mesh is PrimitiveMesh:
+		var arrays := (mesh as PrimitiveMesh).get_mesh_arrays()
+		raw = [arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_INDEX]]
+	var out: ConcavePolygonShape3D
+	if raw.is_empty():
+		out = mesh.create_trimesh_shape()
+	else:
+		var faces: PackedVector3Array = raw[0]
+		if raw[1] != null:
+			var points := faces
+			var order: PackedInt32Array = raw[1]
+			faces = PackedVector3Array()
+			faces.resize(order.size())
+			for k in order.size():
+				faces[k] = points[order[k]]
+		if faces.is_empty():
+			return null
+		out = ConcavePolygonShape3D.new()
+		out.set_faces(faces)
+	if out == null:
+		return null
+	out.backface_collision = true
+	mesh.set_meta("skin", out)
+	mesh.remove_meta("raw")
+	return out
 
 
 func instance(name: String) -> MeshInstance3D:

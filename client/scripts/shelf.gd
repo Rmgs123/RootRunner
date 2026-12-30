@@ -42,12 +42,12 @@ const BIND_NAMES := {
 	"folder": "папки",
 }
 
-const CARD_BG := Color(0.068, 0.084, 0.106)
-const CARD_ACTIVE_BG := Color(0.132, 0.176, 0.226)
-const CARD_BORDER := Color(0.165, 0.212, 0.264)
-const CHIP_BG := Color(0.082, 0.102, 0.128)
-const CHIP_ACTIVE_BG := Color(0.165, 0.220, 0.278)
-const INSPECTOR_BG := Color(0.052, 0.066, 0.086)
+const CARD_BG := CARD
+const CARD_ACTIVE_BG := CARD_ON
+const CARD_BORDER := EDGE
+const CHIP_BG := Color(0.102, 0.112, 0.128)
+const CHIP_ACTIVE_BG := Color(0.208, 0.228, 0.259)
+const INSPECTOR_BG := Color(0.070, 0.077, 0.087)
 
 var _all_items: Array[Dictionary] = []
 var _visible_items: Array[Dictionary] = []
@@ -96,7 +96,7 @@ var _size_value: Label
 var _place_value: Label
 var _pick_btn: Button
 var _cancel_btn: Button
-var _foot: Label
+var _foot: KeyLine
 
 
 func setup(who: Node) -> void:
@@ -199,7 +199,7 @@ func setup(who: Node) -> void:
 	_preview_frame = PanelContainer.new()
 	_preview_frame.size_flags_horizontal = SIZE_EXPAND_FILL
 	_preview_frame.size_flags_vertical = SIZE_EXPAND_FILL
-	_preview_frame.custom_minimum_size = Vector2(300, 200)
+	_preview_frame.custom_minimum_size = Vector2(300, 170)
 	var pbox := _card_style(Preview.STUDIO_BG, CARD_BORDER, 6, 2)
 	_preview_frame.add_theme_stylebox_override("panel", pbox)
 	_right_col.add_child(_preview_frame)
@@ -250,7 +250,7 @@ func setup(who: Node) -> void:
 
 	# Блок характеристик: что подключается, размер в метрах, куда ставится.
 	_info_card = PanelContainer.new()
-	_info_card.add_theme_stylebox_override("panel", _card_style(Color(0.042, 0.054, 0.070), Color(0.13, 0.17, 0.22), 6, 11))
+	_info_card.add_theme_stylebox_override("panel", _card_style(Color(0.059, 0.065, 0.074), Color(0.163, 0.179, 0.204), 6, 11))
 	_right_col.add_child(_info_card)
 	var info_grid := GridContainer.new()
 	info_grid.columns = 2
@@ -265,12 +265,12 @@ func setup(who: Node) -> void:
 
 	# Кнопки выбора.
 	var actions := row(_right_col, 10)
-	_pick_btn = button(actions, "Выбрать   Enter", _pick, false)
+	_pick_btn = primary(button(actions, "Enter   выбрать", _pick, false))
 	_pick_btn.size_flags_horizontal = SIZE_EXPAND_FILL
-	_cancel_btn = button(actions, "Отмена   Esc", open.bind(false), false)
+	_cancel_btn = button(actions, "Esc   отмена", open.bind(false), false)
 
 	# Нижняя подсказка клавиш.
-	_foot = line(column, 14, SOFT, "↑ ↓ ← →  выбрать      Q / E или Tab  вид      Буквы  поиск      Enter  выбрать      Esc  закрыть")
+	_foot = foot(column, "↑ ↓ ← →  выбрать      Q / E или Tab  вид      Буквы  поиск      Enter  выбрать      Esc  закрыть")
 
 
 func _ready() -> void:
@@ -364,7 +364,7 @@ func _fit() -> void:
 	column.custom_minimum_size = Vector2(wide - 44.0, tall - 44.0)
 
 	var new_cols := 4 if wide >= 1420.0 else 3
-	_preview_frame.custom_minimum_size = Vector2(300.0, clampf(tall * 0.36, 200.0, 340.0))
+	_preview_frame.custom_minimum_size = Vector2(300.0, clampf(minf(tall * 0.36, tall - 470.0), 170.0, 340.0))
 	_search.custom_minimum_size = Vector2(clampf(wide * 0.27, 250.0, 380.0), 38.0)
 
 	if new_cols != _grid_cols:
@@ -550,7 +550,7 @@ func _build_tile(idx: int, entry: Dictionary, look: String) -> Dictionary:
 	var pic_frame := PanelContainer.new()
 	pic_frame.mouse_filter = MOUSE_FILTER_IGNORE
 	pic_frame.custom_minimum_size = Vector2(0, 96)
-	pic_frame.add_theme_stylebox_override("panel", _card_style(Preview.THUMB_BG, Color(0.11, 0.14, 0.18), 5, 2))
+	pic_frame.add_theme_stylebox_override("panel", _card_style(Preview.THUMB_BG, Color(0.137, 0.149, 0.170), 5, 2))
 	box.add_child(pic_frame)
 
 	var thumb := TextureRect.new()
@@ -576,7 +576,7 @@ func _build_tile(idx: int, entry: Dictionary, look: String) -> Dictionary:
 	var look_count: int = (entry.looks as Array).size()
 	if look_count > 1:
 		var badge := _text("%d" % look_count, 12, SOFT)
-		badge.add_theme_stylebox_override("normal", _pill_style(Color(0.10, 0.13, 0.17), Color(0.22, 0.28, 0.35)))
+		badge.add_theme_stylebox_override("normal", _pill_style(Color(0.128, 0.139, 0.159), Color(0.262, 0.286, 0.326)))
 		cap_row.add_child(badge)
 
 	card.gui_input.connect(func(event: InputEvent) -> void:
@@ -956,8 +956,6 @@ static func _tile_style(active: bool) -> StyleBoxFlat:
 	var box := _box(CARD_ACTIVE_BG if active else CARD_BG, 7, 8)
 	box.set_border_width_all(2 if active else 1)
 	box.border_color = CHOSEN if active else CARD_BORDER
-	if active:
-		box.border_width_left = 5
 	return box
 
 

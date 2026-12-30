@@ -107,12 +107,15 @@ func _materials(node: MeshInstance3D) -> void:
 				mat.set_shader_parameter(key, rule[key])
 		if rule.get("inside", false):
 			mat.set_shader_parameter("inside", true)
+		if rule.get("covered", false):
+			mat.set_shader_parameter("covered", true)
 		if rule.has("shade_tint"):
 			mat.set_shader_parameter("shade_tint", Color(rule.shade_tint))
 		if rule.has("outline"):
 			var line := ShaderMaterial.new()
 			line.shader = OUTLINE
 			line.set_shader_parameter("width", rule.outline)
+			line.set_shader_parameter("covered", rule.get("covered", false))
 			line.set_shader_parameter("tint", Color(rule.get("outline_tint", "#1a1218")))
 			mat.next_pass = line
 		mat.render_priority = int(rule.get("priority", 0))
@@ -157,3 +160,8 @@ func _springs() -> void:
 		sim.set_drag(k, chain.get("drag", 0.4))
 		sim.set_gravity(k, chain.get("gravity", 0.0))
 		sim.set_enable_all_child_collisions(k, chain.get("collide", false))
+		# Рукав качается от взмаха руки. От самой ходьбы его сносило бы назад, и рука выходила бы сквозь стенку.
+		var hips := skeleton.find_bone(data.get("bones", {}).get("Hips", ""))
+		if chain.get("on_body", false) and hips >= 0:
+			sim.set_center_from(k, SpringBoneSimulator3D.CENTER_FROM_BONE)
+			sim.set_center_bone(k, hips)

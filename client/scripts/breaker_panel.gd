@@ -17,9 +17,9 @@ const STAGE_SENDING := "sending"
 const STAGE_PROGRESS := "progress"
 const STAGE_RESULT := "result"
 
-const CARD_BG := Color(0.062, 0.078, 0.100)
-const CARD_ACTIVE_BG := Color(0.118, 0.156, 0.204)
-const CARD_BORDER := Color(0.175, 0.222, 0.278)
+const CARD_BG := CARD
+const CARD_ACTIVE_BG := CARD_ON
+const CARD_BORDER := EDGE
 const DANGER_RED := Color(0.98, 0.34, 0.28)
 const DANGER_BG := Color(0.17, 0.07, 0.07)
 const WARN_BG := Color(0.16, 0.115, 0.055)
@@ -195,7 +195,7 @@ class LeverConsole extends Control:
 		var accent: Color = DANGER_RED if is_stop else (RESTART_GOLD if is_restart else (START_GREEN if is_start else DIM))
 
 		# Стальной корпус щитка.
-		var bg := Color(0.052, 0.064, 0.082)
+		var bg := Color(0.068, 0.075, 0.085)
 		var border := accent if (holding or locked) else (CHOSEN if (hovered and not disabled) else CARD_BORDER)
 		draw_rect(r, bg, true)
 		draw_rect(r.grow(-1.0), border, false, 2.5 if (holding or locked or hovered) else 1.5)
@@ -208,7 +208,7 @@ class LeverConsole extends Control:
 
 		# Верхняя табличка типа механизма (различает форму и смысл без цвета).
 		var head_rect := Rect2(24.0, 14.0, size.x - 48.0, 30.0)
-		draw_rect(head_rect, Color(0.085, 0.105, 0.132), true)
+		draw_rect(head_rect, Color(0.105, 0.115, 0.131), true)
 		draw_rect(head_rect, accent.darkened(0.35), false, 1.0)
 		var top_txt := "РЫЧАГ · ОСТАНОВКА" if is_stop else ("КНОПКА ПОД КРЫШКОЙ" if is_restart else ("РЫЧАГ · ЗАПУСК" if is_start else "НЕТ ДЕЙСТВИЙ"))
 		_center_text(font, top_txt, Vector2(size.x * 0.5, 34.0), 14, accent if not disabled else DIM)
@@ -223,7 +223,7 @@ class LeverConsole extends Control:
 		# Нижняя шкала удержания (0..0,8 с).
 		var bar_y := size.y - 66.0
 		var bar := Rect2(18.0, bar_y, size.x - 36.0, 14.0)
-		draw_rect(bar, Color(0.11, 0.14, 0.18), true)
+		draw_rect(bar, Color(0.137, 0.149, 0.170), true)
 		if progress > 0.005:
 			var fill := Rect2(bar.position, Vector2(bar.size.x * clampf(progress, 0.0, 1.0), bar.size.y))
 			draw_rect(fill, accent, true)
@@ -259,7 +259,7 @@ class LeverConsole extends Control:
 			draw_rect(top_zone, Color(0.06, 0.17, 0.12, 0.90), true)
 			draw_rect(top_zone, START_GREEN.darkened(0.15), false, 1.5)
 		else:
-			draw_rect(top_zone, Color(0.075, 0.095, 0.120, 0.80), true)
+			draw_rect(top_zone, Color(0.096, 0.105, 0.120, 0.80), true)
 			draw_rect(top_zone, CARD_BORDER, false, 1.0)
 
 		if is_stop:
@@ -272,7 +272,7 @@ class LeverConsole extends Control:
 				stripe_x += 16.0
 			draw_rect(bot_zone, DANGER_RED.darkened(0.10), false, 1.5)
 		else:
-			draw_rect(bot_zone, Color(0.075, 0.095, 0.120, 0.80), true)
+			draw_rect(bot_zone, Color(0.096, 0.105, 0.120, 0.80), true)
 			draw_rect(bot_zone, CARD_BORDER, false, 1.0)
 
 		_center_text(font, "▲  ВКЛ" + ("  (цель)" if is_start else ""), Vector2(cx, top_zone.position.y + 17.0), 13, START_GREEN if is_start else SOFT)
@@ -283,7 +283,7 @@ class LeverConsole extends Control:
 		var slot_bot := bot_zone.position.y - 8.0
 		var slot_h := maxf(slot_bot - slot_top, 44.0)
 		var slot := Rect2(cx - 16.0, slot_top, 32.0, slot_h)
-		draw_rect(slot, Color(0.018, 0.024, 0.032), true)
+		draw_rect(slot, Color(0.033, 0.036, 0.040), true)
 		draw_rect(slot.grow(3.0), Color(0.28, 0.34, 0.42), false, 2.0)
 
 		# Направляющие шевроны движения внутри прорези.
@@ -324,7 +324,7 @@ class LeverConsole extends Control:
 		draw_rect(Rect2(grip.end.x, grip.position.y + 2.0, 8.0, grip.size.y - 4.0), brass, true)
 		for frac: float in [-0.28, -0.14, 0.14, 0.28]:
 			var gx := cx + grip_w * frac
-			draw_line(Vector2(gx, grip.position.y + 3.0), Vector2(gx, grip.end.y - 3.0), Color(0.08, 0.10, 0.12, 0.65), 3.0, true)
+			draw_line(Vector2(gx, grip.position.y + 3.0), Vector2(gx, grip.end.y - 3.0), Color(0.101, 0.110, 0.125, 0.65), 3.0, true)
 
 	func _draw_restart_button(mech: Rect2, font: Font, accent: Color) -> void:
 		var usable_h := maxf(mech.size.y - 22.0, 80.0)
@@ -332,9 +332,9 @@ class LeverConsole extends Control:
 		var outer_r := clampf(minf(mech.size.x * 0.30, usable_h * 0.34), 28.0, 56.0)
 
 		# Круглый защитный колодец вокруг кнопки.
-		draw_circle(center, outer_r + 10.0, Color(0.15, 0.18, 0.23), true, -1.0, true)
+		draw_circle(center, outer_r + 10.0, Color(0.172, 0.188, 0.215), true, -1.0, true)
 		draw_circle(center, outer_r + 10.0, Color(0.36, 0.42, 0.50), false, 2.0, true)
-		draw_circle(center, outer_r + 3.0, Color(0.025, 0.032, 0.042), true, -1.0, true)
+		draw_circle(center, outer_r + 3.0, Color(0.040, 0.043, 0.049), true, -1.0, true)
 
 		# Дуга прогресса вокруг колодца.
 		if progress > 0.005:
@@ -400,7 +400,7 @@ class OutcomeEmblem extends Control:
 		var w := 3.4
 		match kind:
 			"progress":
-				draw_arc(c, r, 0.0, TAU, 36, Color(0.16, 0.22, 0.28), w, true)
+				draw_arc(c, r, 0.0, TAU, 36, Color(0.208, 0.228, 0.259), w, true)
 				draw_arc(c, r, spin, spin + PI * 1.15, 28, tone, w + 0.6, true)
 			"done":
 				draw_circle(c, r, tone, false, w, true)
@@ -534,7 +534,7 @@ var _result_detail_box: PanelContainer
 var _result_detail_label: Label
 
 ## Нижняя строка.
-var _foot_hint: Label
+var _foot_hint: KeyLine
 var _close_btn: Button
 
 
@@ -571,7 +571,7 @@ func setup(who: Node) -> void:
 
 	# Полное имя цели, если заголовок был обрезан многоточием (доступно для чтения без наведения мыши).
 	_target_full_box = PanelContainer.new()
-	_target_full_box.add_theme_stylebox_override("panel", _card_style(Color(0.045, 0.058, 0.076), CARD_BORDER, 5, 7))
+	_target_full_box.add_theme_stylebox_override("panel", _card_style(Color(0.063, 0.069, 0.078), CARD_BORDER, 5, 7))
 	_target_full_box.visible = false
 	var full_scroll := ScrollContainer.new()
 	full_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
@@ -719,7 +719,7 @@ func setup(who: Node) -> void:
 	res_head.add_child(res_titles)
 
 	var next_card := PanelContainer.new()
-	next_card.add_theme_stylebox_override("panel", _card_style(Color(0.048, 0.062, 0.082), CARD_BORDER, 6, 12))
+	next_card.add_theme_stylebox_override("panel", _card_style(Color(0.067, 0.073, 0.083), CARD_BORDER, 6, 12))
 	var next_col := VBoxContainer.new()
 	next_col.add_theme_constant_override("separation", 4)
 	next_col.add_child(_text("Что делать дальше", 14, SOFT))
@@ -728,7 +728,7 @@ func setup(who: Node) -> void:
 	res_col.add_child(next_card)
 
 	_result_detail_box = PanelContainer.new()
-	_result_detail_box.add_theme_stylebox_override("panel", _card_style(Color(0.036, 0.046, 0.060), CARD_BORDER, 6, 10))
+	_result_detail_box.add_theme_stylebox_override("panel", _card_style(Color(0.052, 0.057, 0.065), CARD_BORDER, 6, 10))
 	_result_detail_box.size_flags_vertical = SIZE_EXPAND_FILL
 	_result_detail_box.visible = false
 	var det_wrap := VBoxContainer.new()
@@ -752,9 +752,9 @@ func setup(who: Node) -> void:
 	# 5. Нижняя полоса.
 	var foot := row(column, 12)
 	foot.alignment = BoxContainer.ALIGNMENT_CENTER
-	_foot_hint = line(foot, 14, SOFT, "")
-	_foot_hint.size_flags_horizontal = SIZE_EXPAND_FILL
-	_close_btn = button(foot, "Отмена   Esc", _back, false)
+	_foot_hint = KeyLine.new()
+	foot.add_child(_foot_hint)
+	_close_btn = button(foot, "Esc   отмена", _back, false)
 	set_process(false)
 
 
@@ -950,7 +950,7 @@ func _apply_header(plan: Dictionary) -> void:
 		else:
 			_root_badge.text = "Без прав root"
 			_root_badge.add_theme_color_override("font_color", SOFT)
-			_root_badge.add_theme_stylebox_override("normal", _pill_style(Color(0.08, 0.10, 0.13), CARD_BORDER))
+			_root_badge.add_theme_stylebox_override("normal", _pill_style(Color(0.101, 0.110, 0.125), CARD_BORDER))
 	else:
 		_root_badge.visible = false
 
@@ -1058,7 +1058,7 @@ func _mark_actions() -> void:
 		box.content_margin_right = 11
 		box.set_border_width_all(2 if on else 1)
 		box.border_color = tone if on else CARD_BORDER
-		box.border_width_left = 6 if on else 2
+		box.border_width_left = 2
 		_action_cards[i].add_theme_stylebox_override("panel", box)
 
 
@@ -1102,16 +1102,16 @@ func _sync_stage_ui() -> void:
 	_result_view.visible = _stage == STAGE_RESULT
 
 	if _stage == STAGE_PLAN:
-		_close_btn.text = "Отмена   Esc"
+		_close_btn.text = "Esc   отмена"
 		_foot_hint.text = "← → / ↑ ↓  выбрать действие      Удерживайте рычаг, Пробел или Enter 0,8 с      Esc  отмена" if _actions.size() > 1 else "Удерживайте рычаг, Пробел или Enter 0,8 с      Esc  отмена"
 	elif _stage == STAGE_SENDING:
-		_close_btn.text = "Закрыть   Esc"
+		_close_btn.text = "Esc   закрыть"
 		_foot_hint.text = "Команда отправляется — окно можно закрыть, действие не отменится."
 	elif _stage == STAGE_PROGRESS:
-		_close_btn.text = "Закрыть   Esc"
+		_close_btn.text = "Esc   закрыть"
 		_foot_hint.text = "Повторная отправка заблокирована, пока идёт выполнение."
 	else:
-		_close_btn.text = "Закрыть   Esc"
+		_close_btn.text = "Esc   закрыть"
 		_foot_hint.text = "Enter или Esc  закрыть окно"
 	_sync_lever()
 
@@ -1334,7 +1334,7 @@ static func _parse_fresh(raw: Variant) -> Dictionary:
 
 static func _pill_row(parent: Control) -> HBoxContainer:
 	var frame := PanelContainer.new()
-	frame.add_theme_stylebox_override("panel", _pill_style(Color(0.068, 0.085, 0.108), CARD_BORDER))
+	frame.add_theme_stylebox_override("panel", _pill_style(Color(0.087, 0.095, 0.109), CARD_BORDER))
 	parent.add_child(frame)
 	var r := row(frame, 6)
 	r.alignment = BoxContainer.ALIGNMENT_CENTER

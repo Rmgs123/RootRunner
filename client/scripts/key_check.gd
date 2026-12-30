@@ -59,7 +59,7 @@ func setup(who: Node, source: RefCounted) -> void:
 
 func _print_box(title: String) -> Array[Label]:
 	var card := PanelContainer.new()
-	card.add_theme_stylebox_override("panel", _box(Color(0.012, 0.017, 0.024), 6, 14))
+	card.add_theme_stylebox_override("panel", _box(FIELD, 6, 14))
 	column.add_child(card)
 	var inner := VBoxContainer.new()
 	card.add_child(inner)
@@ -87,7 +87,7 @@ func changed() -> bool:
 func show_key(name: String, answer: Dictionary) -> void:
 	data = answer
 	var alarm := changed()
-	panel.add_theme_stylebox_override("panel", _alarm_box() if alarm else _box(BACK, 8, 22))
+	panel.add_theme_stylebox_override("panel", _alarm_box() if alarm else plate(BACK, 22))
 	_title.text = "Внимание: ключ сервера изменился" if alarm else "Первая встреча с сервером"
 	_title.add_theme_color_override("font_color", ALARM if alarm else INK)
 	var hop := int(data.get("hop", 0))

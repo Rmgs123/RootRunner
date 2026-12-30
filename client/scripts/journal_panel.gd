@@ -36,10 +36,10 @@ const DIGITS_2 := [
 	"50", "51", "52", "53", "54", "55", "56", "57", "58", "59",
 ]
 
-const CARD_BG := Color(0.062, 0.078, 0.100)
-const CARD_BORDER := Color(0.168, 0.216, 0.270)
-const INSPECTOR_BG := Color(0.050, 0.064, 0.084)
-const LIST_BG := Color(0.032, 0.042, 0.055)
+const CARD_BG := CARD
+const CARD_BORDER := EDGE
+const INSPECTOR_BG := Color(0.068, 0.075, 0.085)
+const LIST_BG := Color(0.049, 0.053, 0.061)
 const WARN_BG := Color(0.165, 0.115, 0.055)
 const ERR_BG := Color(0.175, 0.070, 0.070)
 const INFO_BG := Color(0.055, 0.095, 0.130)
@@ -49,8 +49,8 @@ const DANGER_RED := Color(0.98, 0.36, 0.30)
 const SEL_BG := Color(0.18, 0.43, 0.64, 0.72)
 const MATCH_BG := Color(0.68, 0.48, 0.12, 0.52)
 const MATCH_ACTIVE_BG := Color(0.98, 0.78, 0.28, 0.96)
-const MATCH_ACTIVE_INK := Color(0.04, 0.05, 0.07)
-const CURSOR_ROW_BG := Color(0.095, 0.130, 0.172, 0.60)
+const MATCH_ACTIVE_INK := Color(0.056, 0.061, 0.070)
+const CURSOR_ROW_BG := Color(0.128, 0.139, 0.159, 0.60)
 const ERR_ROW_BG := Color(0.98, 0.32, 0.28, 0.10)
 const WARN_ROW_BG := Color(1.0, 0.68, 0.26, 0.09)
 
@@ -486,13 +486,13 @@ class JournalView extends Control:
 		for k in fracs.size():
 			var by := 24.0 + float(k) * step
 			var bw := (rect_all.size.x - 64.0) * float(fracs[k])
-			draw_rect(Rect2(32.0, by, bw, 14.0), Color(0.095, 0.125, 0.165, 0.42), true)
-			draw_rect(Rect2(32.0 + bw * 0.04, by + 3.0, bw * 0.82, 8.0), Color(0.13, 0.17, 0.22, 0.28), true)
+			draw_rect(Rect2(32.0, by, bw, 14.0), Color(0.123, 0.135, 0.153, 0.42), true)
+			draw_rect(Rect2(32.0 + bw * 0.04, by + 3.0, bw * 0.82, 8.0), Color(0.163, 0.179, 0.204, 0.28), true)
 
 		var cw := minf(rect_all.size.x - 48.0, 560.0)
 		var ch := 196.0
 		var card := Rect2((rect_all.size.x - cw) * 0.5, (rect_all.size.y - ch) * 0.5, cw, ch)
-		draw_rect(card, Color(0.048, 0.062, 0.082, 0.96), true)
+		draw_rect(card, Color(0.067, 0.073, 0.083, 0.96), true)
 		draw_rect(card, Kit.DENIED.darkened(0.18), false, 1.5)
 		Kit.fresh_icon(c, Vector2(card.position.x + card.size.x * 0.5, card.position.y + 44.0), 22.0, "denied", Kit.DENIED)
 
@@ -581,11 +581,11 @@ class JournalView extends Control:
 		var tw := ui_font.get_string_size(lbl, HORIZONTAL_ALIGNMENT_LEFT, -1, 12).x
 		var pill_w := tw + 22.0
 		var pill_x := (w - pill_w) * 0.5
-		draw_line(Vector2(14.0, mid_y), Vector2(maxf(pill_x - 10.0, 14.0), mid_y), Color(0.16, 0.21, 0.27), 1.0)
-		draw_line(Vector2(minf(pill_x + pill_w + 10.0, w - 14.0), mid_y), Vector2(w - 14.0, mid_y), Color(0.16, 0.21, 0.27), 1.0)
+		draw_line(Vector2(14.0, mid_y), Vector2(maxf(pill_x - 10.0, 14.0), mid_y), Color(0.199, 0.218, 0.248), 1.0)
+		draw_line(Vector2(minf(pill_x + pill_w + 10.0, w - 14.0), mid_y), Vector2(w - 14.0, mid_y), Color(0.199, 0.218, 0.248), 1.0)
 		var pill := Rect2(pill_x, mid_y - 10.0, pill_w, 20.0)
-		draw_rect(pill, Color(0.070, 0.092, 0.118), true)
-		draw_rect(pill, Color(0.19, 0.25, 0.32), false, 1.0)
+		draw_rect(pill, Color(0.093, 0.102, 0.116), true)
+		draw_rect(pill, Color(0.235, 0.257, 0.293), false, 1.0)
 		draw_string(ui_font, Vector2(pill_x + 11.0, mid_y + 4.5), lbl, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(0.76, 0.85, 0.94))
 
 	func _draw_marker_row(ui_font: Font, r: LogEntry, y: float, h: float, w: float) -> void:
@@ -607,8 +607,8 @@ class JournalView extends Control:
 
 	func _draw_evicted_row(ui_font: Font, r: LogEntry, y: float, h: float, w: float) -> void:
 		var box := Rect2(10.0, y + 2.0, w - 20.0, h - 4.0)
-		draw_rect(box, Color(0.055, 0.072, 0.092), true)
-		draw_rect(box, Color(0.18, 0.24, 0.30), false, 1.0)
+		draw_rect(box, Color(0.076, 0.083, 0.094), true)
+		draw_rect(box, Color(0.226, 0.247, 0.282), false, 1.0)
 		var txt := Kit.fit_end(ui_font, r.text, 12, box.size.x - 24.0)
 		var tw := ui_font.get_string_size(txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 12).x
 		draw_string(ui_font, Vector2(box.position.x + (box.size.x - tw) * 0.5, box.position.y + box.size.y * 0.5 + 4.0), txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, SOFT)
@@ -625,7 +625,7 @@ class JournalView extends Control:
 		elif sev == 1:
 			draw_rect(Rect2(0.0, y, w, h), WARN_ROW_BG, true)
 		elif entry.zebra == 1:
-			draw_rect(Rect2(0.0, y, w, h), Color(0.052, 0.068, 0.088, 0.45), true)
+			draw_rect(Rect2(0.0, y, w, h), Color(0.072, 0.079, 0.090, 0.45), true)
 
 		if sev == 2:
 			draw_rect(Rect2(0.0, y + 1.0, 3.5, h - 2.0), DANGER_RED, true)
@@ -664,7 +664,7 @@ class JournalView extends Control:
 				draw_rect(pill, AMBER.darkened(0.15), false, 1.0)
 				draw_string(ui_font, Vector2(pill.position.x + 6.0, pill.position.y + 13.5), slbl, HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(1.0, 0.88, 0.62))
 			else:
-				draw_rect(pill, Color(0.08, 0.11, 0.145, 0.75), true)
+				draw_rect(pill, Color(0.110, 0.120, 0.137, 0.75), true)
 				draw_string(ui_font, Vector2(pill.position.x + 6.0, pill.position.y + 13.5), slbl, HORIZONTAL_ALIGNMENT_LEFT, -1, 11, DIM)
 
 		var chunks := entry.wrap_chunks
@@ -832,7 +832,7 @@ var _vscroll: VScrollBar
 var _jump_bar: PanelContainer
 var _jump_btn: Button
 
-var _foot: Label
+var _foot: KeyLine
 var _stats_label: Label
 var _close_btn: Button
 
@@ -861,13 +861,13 @@ func setup(who: Node) -> void:
 	_host_label.size_flags_vertical = SIZE_SHRINK_CENTER
 	_host_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_host_label.clip_text = true
-	_host_label.add_theme_stylebox_override("normal", _pill_style(Color(0.055, 0.072, 0.095), CARD_BORDER))
+	_host_label.add_theme_stylebox_override("normal", _pill_style(Color(0.076, 0.083, 0.094), CARD_BORDER))
 	_host_label.visible = false
 	head.add_child(_host_label)
 
 	_status_pill = PanelContainer.new()
 	_status_pill.size_flags_vertical = SIZE_SHRINK_CENTER
-	_status_pill.add_theme_stylebox_override("panel", _pill_style(Color(0.065, 0.082, 0.105), CARD_BORDER))
+	_status_pill.add_theme_stylebox_override("panel", _pill_style(Color(0.085, 0.092, 0.105), CARD_BORDER))
 	var sp_row := row(_status_pill, 6)
 	sp_row.alignment = BoxContainer.ALIGNMENT_CENTER
 	_status_icon = MiniBadge.new()
@@ -1018,12 +1018,12 @@ func setup(who: Node) -> void:
 	# 6. Нижняя строка.
 	var footer := row(column, 12)
 	footer.alignment = BoxContainer.ALIGNMENT_CENTER
-	_foot = line(footer, 12, SOFT, "↑ ↓ / PgUp·PgDn  прокрутка      Shift+↑↓  выделить      Ctrl+C  копировать      Ctrl+F  поиск      F3  далее      End  вниз      Esc  закрыть")
-	_foot.size_flags_horizontal = SIZE_EXPAND_FILL
+	_foot = KeyLine.new("↑ ↓ / PgUp·PgDn  прокрутка      Shift+↑↓  выделить      Ctrl+C  копировать      Ctrl+F  поиск      F3  далее      End  вниз      Esc  закрыть")
+	footer.add_child(_foot)
 	_stats_label = _text("", 13, DIM)
 	_stats_label.size_flags_vertical = SIZE_SHRINK_CENTER
 	footer.add_child(_stats_label)
-	_close_btn = button(footer, "Закрыть   Esc", _back, true)
+	_close_btn = button(footer, "Esc   закрыть", _back, true)
 	_close_btn.custom_minimum_size = Vector2(124, 32)
 
 
@@ -2066,7 +2066,7 @@ func _refresh_chrome() -> void:
 		_status_icon.queue_redraw()
 		_status_label.text = st_text
 		_status_label.add_theme_color_override("font_color", st_tone)
-		_status_pill.add_theme_stylebox_override("panel", _pill_style(Color(0.065, 0.082, 0.105), st_tone))
+		_status_pill.add_theme_stylebox_override("panel", _pill_style(Color(0.085, 0.092, 0.105), st_tone))
 
 		_partial_banner.visible = not is_denied and _partial
 
@@ -2153,7 +2153,7 @@ func _refresh_chrome() -> void:
 			if _unread_new > 0:
 				_jump_bar.add_theme_stylebox_override("panel", _pill_style(Color(0.085, 0.200, 0.265, 0.97), GO))
 			else:
-				_jump_bar.add_theme_stylebox_override("panel", _pill_style(Color(0.060, 0.082, 0.110, 0.94), CARD_BORDER))
+				_jump_bar.add_theme_stylebox_override("panel", _pill_style(Color(0.085, 0.092, 0.105, 0.94), CARD_BORDER))
 		if _unread_new > 0:
 			_jump_btn.text = "↓  Новых строк: %d   ·   End" % _unread_new
 		else:
@@ -2944,8 +2944,8 @@ static func _make_tool_btn(parent: Control, label_txt: String, action: Callable,
 
 
 static func _style_chip(btn: Button, active: bool, accent: Color) -> void:
-	var bg := Color(accent.r * 0.22, accent.g * 0.22, accent.b * 0.22, 0.96) if active else Color(0.075, 0.095, 0.122)
-	var hover := Color(accent.r * 0.28, accent.g * 0.28, accent.b * 0.28, 0.98) if active else Color(0.115, 0.145, 0.185)
+	var bg := Color(accent.r * 0.22, accent.g * 0.22, accent.b * 0.22, 0.96) if active else Color(0.096, 0.105, 0.120)
+	var hover := Color(accent.r * 0.28, accent.g * 0.28, accent.b * 0.28, 0.98) if active else Color(0.141, 0.154, 0.176)
 	var border := accent if active else CARD_BORDER
 	var nbox := _pill_style(bg, border)
 	nbox.set_content_margin_all(5)

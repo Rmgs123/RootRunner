@@ -328,13 +328,9 @@ func skin_of(root: Node3D) -> StaticBody3D:
 		if node.mesh == null or not node.is_visible_in_tree() or str(node.name) in LEAFY or str(node.get_parent().name).begins_with("Chair"):
 			continue
 		# Одинаковые предметы делят одну сетку, поэтому и преграда для взгляда у них общая.
-		if not node.mesh.has_meta("skin"):
-			var made := node.mesh.create_trimesh_shape()
-			if made == null:
-				continue
-			made.backface_collision = true
-			node.mesh.set_meta("skin", made)
-		var skin: Shape3D = node.mesh.get_meta("skin")
+		var skin := Kit.skin(node.mesh)
+		if skin == null:
+			continue
 		var shape := CollisionShape3D.new()
 		shape.shape = skin
 		shape.transform = root.global_transform.affine_inverse() * node.global_transform

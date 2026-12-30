@@ -34,7 +34,7 @@ var _title: Label
 var _rows: VBoxContainer
 var _scroll: ScrollContainer
 var _page := Page.new()
-var _hint: Label
+var _hint := Base.KeyLine.new()
 var _cards := {}
 var _resume := false
 
@@ -64,10 +64,11 @@ var dock := 0.0:
 func setup(who: Node) -> void:
 	player = who
 	visible = false
+	theme = Base.skin()
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	mouse_filter = MOUSE_FILTER_STOP
 	var shade := ColorRect.new()
-	shade.color = Color(0.01, 0.014, 0.02, 0.60)
+	shade.color = Color(0.024, 0.026, 0.029, 0.60)
 	shade.set_anchors_and_offsets_preset(PRESET_FULL_RECT)
 	shade.mouse_filter = MOUSE_FILTER_IGNORE
 	add_child(shade)
@@ -77,7 +78,7 @@ func setup(who: Node) -> void:
 	panel.offset_right = -48
 	panel.offset_top = 66
 	panel.offset_bottom = -34
-	panel.add_theme_stylebox_override("panel", Base._box(Color(0.035, 0.043, 0.055, 0.97), 8, 18))
+	panel.add_theme_stylebox_override("panel", Base.plate(Base.BACK, 18))
 	add_child(panel)
 	_panel = panel
 	var column := VBoxContainer.new()
@@ -130,9 +131,6 @@ func setup(who: Node) -> void:
 	_page.gui_input.connect(_on_mouse)
 	_page.resized.connect(_fit)
 	body.add_child(_page)
-	_hint = Base._text("", 15, Color(0.70, 0.75, 0.81))
-	# Иначе длинная строка не даёт экрану сузиться рядом со справочником.
-	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	column.add_child(_hint)
 	_build_ask()
 	var blink := Timer.new()
@@ -194,7 +192,7 @@ func _build_ask() -> void:
 	centre.mouse_filter = MOUSE_FILTER_IGNORE
 	add_child(centre)
 	_ask = PanelContainer.new()
-	var box := Base._box(Color(0.10, 0.12, 0.15, 0.98), 8, 22)
+	var box := Base._box(Color(0.119, 0.130, 0.148, 0.98), 8, 22)
 	box.set_border_width_all(2)
 	box.border_color = Color(1.0, 0.70, 0.32)
 	_ask.add_theme_stylebox_override("panel", box)
@@ -354,11 +352,8 @@ func _build() -> void:
 		var on: bool = item.id == feed
 		var fresh_one: bool = item.id.begins_with("new:")
 		var card := PanelContainer.new()
-		var box := Base._box(Color(0.13, 0.17, 0.21) if on else Color(0.065, 0.078, 0.095), 5, 8)
-		box.border_width_left = 4
-		box.border_color = Color(1.0, 0.84, 0.60) if on else Color(0.065, 0.078, 0.095)
-		card.add_theme_stylebox_override("panel", box)
-		var label := Base._text(item.title, 16, Color(0.36, 0.95, 0.66) if fresh_one else (Color(0.96, 0.97, 1.0) if on else Color(0.76, 0.81, 0.86)))
+		Base.mark(card, on, 6, 8.0)
+		var label := Base._text(item.title, 16, Base.DONE if fresh_one else (Base.INK if on else Base.SOFT))
 		label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 		label.clip_text = true
 		card.add_child(label)

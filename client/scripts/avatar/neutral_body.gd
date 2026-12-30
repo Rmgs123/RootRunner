@@ -232,6 +232,20 @@ static func _flat(y: float, rx: float, rz: float, z: float, w: Array, extra := {
 	return ring
 
 
+## Форма корпуса для жестов, как в профилях готовых моделей: радиус через каждые 4 см от «вперёд» до «назад».
+static func limbs() -> Dictionary:
+	# Полуширина и полутолщина свитера, как в _torso.
+	var girth := [[0.150, 0.100], [0.166, 0.122], [0.162, 0.117], [0.156, 0.111], [0.153, 0.108], [0.155, 0.108], [0.160, 0.110], [0.166, 0.114], [0.173, 0.115], [0.177, 0.115], [0.180, 0.110], [0.172, 0.098], [0.124, 0.081]]
+	var rows := []
+	for size: Array in girth:
+		var row := []
+		for k in 9:
+			var turn := PI * k / 8.0
+			row.append("%.3f" % pow(pow(absf(sin(turn)) / size[0], 2.4) + pow(absf(cos(turn)) / size[1], 2.4), -1.0 / 2.4))
+		rows.append(" ".join(row))
+	return {"torso": {"from": 0.86, "step": 0.045, "z": -0.008, "rows": rows}, "sleeve": 0.045, "chin": [0.0, 1.495, 0.065]}
+
+
 func _torso() -> void:
 	var trousers := {"tint": TROUSERS, "rough": 0.88}
 	_loft([

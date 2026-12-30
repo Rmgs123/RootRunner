@@ -26,7 +26,7 @@ func setup(who: Node) -> void:
 	eye.button_up.connect(_reveal.bind(false))
 	eye.focus_exited.connect(_reveal.bind(false))
 	var last := row(column)
-	_yes = button(last, "Войти", _send)
+	_yes = primary(button(last, "Войти", _send))
 	button(last, "Отмена", _back)
 
 

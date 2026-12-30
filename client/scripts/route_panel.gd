@@ -43,14 +43,14 @@ func setup(who: Node, source: Hub, path: Route) -> void:
 	_state = line(column, 17, INK)
 	_advice = line(column, 15, SOFT)
 	var tools := row(column, 8)
-	_go = button(tools, "Enter   проверить путь", _check, false)
+	_go = primary(button(tools, "Enter   проверить путь", _check, false))
 	_through = button(tools, "Пробел   через этот сервер", _toggle, false)
 	_shorter = button(tools, "Backspace   убрать", route.shorten, false)
 	_drop = button(tools, "X   сбросить", route.cancel, false)
 	tools = row(column, 8)
 	button(tools, "A   добавить сервер", _leave.bind(add), false)
 	button(tools, "Tab   изменить или отключить", _leave.bind(manage), false)
-	line(column, 15, SOFT, "↑ ↓  цель    Esc  закрыть")
+	foot(column, "↑ ↓  цель    Esc  закрыть")
 	hub.changed.connect(_build)
 	hub.chosen.connect(func() -> void:
 		if visible:

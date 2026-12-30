@@ -85,6 +85,7 @@ func wear(profile: Profile, profile_path := "") -> void:
 	if _model == null:
 		var neutral := NeutralBody.new()
 		neutral.build(jacket)
+		data = {"limbs": NeutralBody.limbs()}
 		_model = neutral.skeleton
 		_skeleton = neutral.skeleton
 		_head = [neutral.head]
@@ -179,7 +180,7 @@ func _find_cloth() -> void:
 static func _two_sided() -> Shader:
 	if _lined == null:
 		_lined = Shader.new()
-		_lined.code = TOON.code.replace("cull_back", "cull_disabled").replace("void fragment() {", "void fragment() {\n\tif (!FRONT_FACING && !inside && (COLOR.r < 0.5 || COLOR.b > 0.5)) {\n\t\tdiscard;\n\t}")
+		_lined.code = TOON.code.replace("cull_back", "cull_disabled").replace("void fragment() {", "void fragment() {\n\tif (!FRONT_FACING && !inside && (COLOR.r < 0.5 || COLOR.b > 0.5 || (covered && COLOR.a < 0.5))) {\n\t\tdiscard;\n\t}")
 	return _lined
 
 

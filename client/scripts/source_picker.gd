@@ -45,17 +45,17 @@ const SYSTEM_PREFIXES := [
 const MAX_PATH_BYTES := 256
 const MAX_PART_BYTES := 255
 
-const CARD_BG := Color(0.062, 0.078, 0.100)
-const CARD_ACTIVE_BG := Color(0.125, 0.168, 0.218)
-const CARD_HOVER_BG := Color(0.092, 0.120, 0.154)
-const CARD_BORDER := Color(0.168, 0.216, 0.270)
-const INSPECTOR_BG := Color(0.050, 0.064, 0.084)
-const LIST_BG := Color(0.036, 0.046, 0.060)
+const CARD_BG := CARD
+const CARD_ACTIVE_BG := CARD_ON
+const CARD_HOVER_BG := Color(0.119, 0.130, 0.148)
+const CARD_BORDER := EDGE
+const INSPECTOR_BG := Color(0.068, 0.075, 0.085)
+const LIST_BG := Color(0.052, 0.057, 0.065)
 const WARN_BG := Color(0.165, 0.115, 0.055)
 const ERR_BG := Color(0.175, 0.070, 0.070)
 const CURRENT_BG := Color(0.070, 0.175, 0.215)
 const USED_BG := Color(0.155, 0.115, 0.065)
-const GROUP_BG := Color(0.075, 0.094, 0.118)
+const GROUP_BG := Color(0.095, 0.104, 0.119)
 const DANGER_RED := Color(0.98, 0.36, 0.30)
 
 const H_SECTION := 28.0
@@ -235,7 +235,7 @@ class SourceListView extends Control:
 		if not count_txt.is_empty():
 			var cw := font.get_string_size(count_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 12).x
 			draw_string(font, Vector2(w - cw - 12.0, y + h - 7.0), count_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, DIM)
-		draw_line(Vector2(10.0, y + h - 1.0), Vector2(w - 10.0, y + h - 1.0), Color(0.13, 0.17, 0.22), 1.0)
+		draw_line(Vector2(10.0, y + h - 1.0), Vector2(w - 10.0, y + h - 1.0), Color(0.163, 0.179, 0.204), 1.0)
 
 	func _draw_group_toggle(c: Dictionary, font: Font, r: Dictionary, y: float, h: float, w: float, active: bool, hovered: bool) -> void:
 		var box := Rect2(8.0, y + 2.0, w - 16.0, h - 4.0)
@@ -258,7 +258,7 @@ class SourceListView extends Control:
 		if not badge_txt.is_empty():
 			var bw := font.get_string_size(badge_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 13).x + 16.0
 			var pill := Rect2(right_x - bw, cy - 11.0, bw, 22.0)
-			draw_rect(pill, Color(0.11, 0.145, 0.19), true)
+			draw_rect(pill, Color(0.141, 0.154, 0.176), true)
 			draw_rect(pill, CARD_BORDER, false, 1.0)
 			draw_string(font, Vector2(pill.position.x + 8.0, cy + 5.0), badge_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, SOFT)
 			right_x = pill.position.x - 10.0
@@ -324,15 +324,15 @@ class SourceListView extends Control:
 		if depth > 0:
 			for d in depth:
 				var lx := 16.0 + float(d) * 18.0
-				draw_line(Vector2(lx, y), Vector2(lx, y + h), Color(0.18, 0.24, 0.30, 0.72), 1.5)
+				draw_line(Vector2(lx, y), Vector2(lx, y + h), Color(0.226, 0.247, 0.282, 0.72), 1.5)
 		if is_part:
 			var px := left - 10.0
 			draw_line(Vector2(px, y), Vector2(px, y + h), Color(0.22, 0.34, 0.44, 0.80), 2.0)
 			draw_line(Vector2(px, y + h * 0.5), Vector2(left, y + h * 0.5), Color(0.22, 0.34, 0.44, 0.80), 1.5)
 
-		var base_bg := Color(0.056, 0.070, 0.090) if is_part else (Color(0.072, 0.090, 0.114) if is_app else CARD_BG)
+		var base_bg := Color(0.074, 0.081, 0.092) if is_part else (Color(0.092, 0.100, 0.114) if is_app else CARD_BG)
 		if not selectable and is_app:
-			base_bg = Color(0.058, 0.074, 0.094)
+			base_bg = Color(0.077, 0.085, 0.096)
 		var bg := CARD_ACTIVE_BG if active else (CARD_HOVER_BG if (hovered and bool(r.get("focusable", false))) else base_bg)
 		draw_rect(box, bg, true)
 
@@ -385,8 +385,8 @@ class SourceListView extends Control:
 		if not kind_txt.is_empty():
 			var kw := font.get_string_size(kind_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 11).x + 12.0
 			var kpill := Rect2(right_x - kw, box.position.y + 5.0, kw, 18.0)
-			draw_rect(kpill, Color(0.095, 0.125, 0.160), true)
-			draw_rect(kpill, Color(0.20, 0.26, 0.33), false, 1.0)
+			draw_rect(kpill, Color(0.123, 0.135, 0.153), true)
+			draw_rect(kpill, Color(0.244, 0.267, 0.304), false, 1.0)
 			draw_string(font, Vector2(kpill.position.x + 6.0, kpill.position.y + 13.0), kind_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 11, SOFT)
 			right_x = kpill.position.x - 8.0
 
@@ -542,7 +542,7 @@ var _insp_hint_label: Label
 var _pick_btn: Button
 var _cancel_btn: Button
 var _clear_search_btn: Button
-var _foot: Label
+var _foot: KeyLine
 
 
 func setup(who: Node) -> void:
@@ -559,7 +559,7 @@ func setup(who: Node) -> void:
 	top.add_child(_count_label)
 
 	_fresh_pill = PanelContainer.new()
-	_fresh_pill.add_theme_stylebox_override("panel", _pill_style(Color(0.065, 0.082, 0.105), CARD_BORDER))
+	_fresh_pill.add_theme_stylebox_override("panel", _pill_style(Color(0.085, 0.092, 0.105), CARD_BORDER))
 	var fp_row := row(_fresh_pill, 6)
 	fp_row.alignment = BoxContainer.ALIGNMENT_CENTER
 	_fresh_icon = MiniBadge.new()
@@ -681,7 +681,7 @@ func setup(who: Node) -> void:
 
 	_insp_state_pill = PanelContainer.new()
 	_insp_state_pill.size_flags_vertical = SIZE_SHRINK_CENTER
-	_insp_state_pill.add_theme_stylebox_override("panel", _pill_style(Color(0.068, 0.085, 0.108), CARD_BORDER))
+	_insp_state_pill.add_theme_stylebox_override("panel", _pill_style(Color(0.087, 0.095, 0.109), CARD_BORDER))
 	var sp_row := row(_insp_state_pill, 5)
 	sp_row.alignment = BoxContainer.ALIGNMENT_BEGIN
 	_insp_state_icon = MiniBadge.new()
@@ -715,7 +715,7 @@ func setup(who: Node) -> void:
 
 	# Полное имя / полный путь выбранной строки без обрезки (с прокруткой для сверхдлинных путей).
 	_insp_full_box = PanelContainer.new()
-	_insp_full_box.add_theme_stylebox_override("panel", _card_style(Color(0.038, 0.048, 0.062), CARD_BORDER, 6, 9))
+	_insp_full_box.add_theme_stylebox_override("panel", _card_style(Color(0.054, 0.059, 0.067), CARD_BORDER, 6, 9))
 	_insp_full_box.size_flags_horizontal = SIZE_EXPAND_FILL
 	var full_col := VBoxContainer.new()
 	full_col.add_theme_constant_override("separation", 3)
@@ -737,7 +737,7 @@ func setup(who: Node) -> void:
 
 	# Таблица характеристик выбранной строки.
 	_insp_meta_card = PanelContainer.new()
-	_insp_meta_card.add_theme_stylebox_override("panel", _card_style(Color(0.042, 0.054, 0.070), Color(0.13, 0.17, 0.22), 6, 10))
+	_insp_meta_card.add_theme_stylebox_override("panel", _card_style(Color(0.059, 0.065, 0.074), Color(0.163, 0.179, 0.204), 6, 10))
 	_insp_meta_grid = GridContainer.new()
 	_insp_meta_grid.columns = 2
 	_insp_meta_grid.size_flags_horizontal = SIZE_EXPAND_FILL
@@ -765,12 +765,12 @@ func setup(who: Node) -> void:
 	_clear_search_btn.visible = false
 
 	var actions := row(right_col, 8)
-	_pick_btn = button(actions, "Подключить   Enter", _activate_selected, false)
+	_pick_btn = primary(button(actions, "Enter   подключить", _activate_selected, false))
 	_pick_btn.size_flags_horizontal = SIZE_EXPAND_FILL
-	_cancel_btn = button(actions, "Отмена   Esc", _back, false)
+	_cancel_btn = button(actions, "Esc   отмена", _back, false)
 
 	# 4. Подсказка клавиш.
-	_foot = line(column, 13, SOFT, "")
+	_foot = foot(column)
 
 
 func _ready() -> void:
@@ -2277,7 +2277,7 @@ func _refresh_notices() -> void:
 		var st: String = it.status
 		var msg: String = it.msg
 		var tone := Kit.DENIED if st == "denied" else (AMBER if st != "ok" else SOFT)
-		var bg := Color(0.085, 0.105, 0.132) if st == "denied" else (WARN_BG if st != "ok" else Color(0.075, 0.095, 0.120))
+		var bg := Color(0.105, 0.115, 0.131) if st == "denied" else (WARN_BG if st != "ok" else Color(0.096, 0.105, 0.120))
 		var chip := PanelContainer.new()
 		chip.add_theme_stylebox_override("panel", _pill_style(bg, tone))
 		var r := row(chip, 6)
@@ -2324,7 +2324,7 @@ func _refresh_freshness() -> void:
 		_fresh_icon.queue_redraw()
 		_fresh_label.text = "Актуально" + (" · " + stamp if not stamp.is_empty() else "")
 		_fresh_label.add_theme_color_override("font_color", SOFT)
-		_fresh_pill.add_theme_stylebox_override("panel", _pill_style(Color(0.065, 0.082, 0.105), CARD_BORDER))
+		_fresh_pill.add_theme_stylebox_override("panel", _pill_style(Color(0.085, 0.092, 0.105), CARD_BORDER))
 
 
 func _update_count_summary(user_n: int, sys_total: int, sys_matched: int, searching: bool) -> void:
@@ -2405,7 +2405,7 @@ func _refresh_inspector() -> void:
 		_insp_full_box.visible = false
 		_insp_meta_card.visible = false
 		_pick_btn.disabled = true
-		_pick_btn.text = "Подключить   Enter"
+		_pick_btn.text = "Enter   подключить"
 		if not _vanished_notice.is_empty():
 			_insp_title.text = "Источник пропал"
 			_insp_warn_box.visible = true
@@ -2440,7 +2440,7 @@ func _refresh_inspector() -> void:
 		var exp_now: bool = r.get("expanded", false)
 		_insp_hint_label.text = "Здесь собраны системные службы, источники без рабочей папки и системные каталоги. Поиск находит их даже в свёрнутом виде."
 		_pick_btn.disabled = false
-		_pick_btn.text = "Свернуть   Enter" if exp_now else "Раскрыть   Enter"
+		_pick_btn.text = "Enter   свернуть" if exp_now else "Enter   раскрыть"
 		return
 
 	var kind: String = r.get("kind", "")
@@ -2528,15 +2528,15 @@ func _refresh_inspector() -> void:
 	elif kind == "folder":
 		_insp_hint_label.text = "Предмет будет показывать размер этой папки и свободное место на её разделе."
 		_pick_btn.disabled = false
-		_pick_btn.text = "Подключить   Enter"
+		_pick_btn.text = "Enter   подключить"
 	elif kind == "process":
 		_insp_hint_label.text = "Процесс ищется по имени программы, пользователю и рабочей папке (без привязки к PID)."
 		_pick_btn.disabled = false
-		_pick_btn.text = "Подключить   Enter"
+		_pick_btn.text = "Enter   подключить"
 	else:
 		_insp_hint_label.text = "Подключение не запускает и не останавливает ничего на сервере — только наблюдение."
 		_pick_btn.disabled = false
-		_pick_btn.text = "Подключить   Enter"
+		_pick_btn.text = "Enter   подключить"
 
 
 func _sync_scrollbar() -> void:

@@ -46,6 +46,12 @@ const CATCH := 0.16
 const RECOIL := 0.42
 ## Быстрота отвода руки от одежды.
 const ASIDE := 45.0
+## Как быстро колено в воздухе меняет скорость сгиба, рад/с².
+const KNEE_PUSH := 650.0
+## Быстрота, с которой переносимая нога обходит опорную.
+const AROUND := 60.0
+## Быстрота, с которой рука в жесте обходит корпус.
+const CLEAR := 13.0
 ## Как сидят: сдвиг левой и правой стопы (вбок к левой стороне, вперёд) и руки — на бёдрах или вместе. Позы изредка сменяют друг друга.
 const WAYS := [
 	{"left": Vector2(0.0, 0.0), "right": Vector2(0.0, 0.0), "folded": 0.0},
@@ -57,6 +63,19 @@ const WAYS := [
 
 ## Считать ли ткань в этом кадре. Выключает её только толпа, у себя она считается всегда.
 var dress := true
+## Реже этого ткань не считается: на экране 144 Гц лишние расчёты не видны, а стоят вдвое дороже. На 60 Гц она считается каждый кадр.
+const CLOTH_PACE := 0.012
+## За это время покоя ткань укладывается. Дальше у стоящего она считается реже, а у сидящего ждёт, пока под ней сдвинутся таз или бёдра.
+const CLOTH_SETTLES := 1.5
+const CLOTH_CALM := 0.05
+const CLOTH_SHIFT := 0.004
+const CLOTH_TURN := 0.02
+const CLOTH_UNDER: Array[String] = ["Hips", "LeftUpperLeg", "RightUpperLeg", "LeftLowerLeg", "RightLowerLeg"]
+var _laid := {}
+var _owed := 0.0
+var _calm := 0.0
+var _was_low := 0.0
+var _was_seated := 0.0
 
 
 class Foot:
@@ -66,6 +85,8 @@ class Foot:
 	var pos := Vector3.ZERO
 	var yaw := 0.0
 	var pitch := 0.0
+	## Насколько пятка закидывается в этом шаге. В воздухе не меняется, иначе колено дёргалось бы на повороте.
+	var kick := 0.0
 	var lift := 0.0
 	var planted := true
 	## Подшаг на развороте: hop — идёт, air — насколько стопа оторвана.
@@ -93,6 +114,13 @@ class Foot:
 	var skip_to := Vector3.ZERO
 	## Фаза в прошлом кадре: нога встаёт, только когда цикл дошёл до конца.
 	var p := 0.0
+	## Сгиб колена на экране, его скорость и расчётный сгиб прошлого кадра. Меньше нуля — ещё не считался.
+	var flex := -1.0
+	var flex_rate := 0.0
+	var flex_goal := 0.0
+	## Обход опорной ноги: насколько стопа отведена и с какой скоростью.
+	var around := 0.0
+	var around_speed := 0.0
 
 
 ## Маятник руки: плечо, локоть и кисть догоняют цель каждый со своим запаздыванием.
@@ -112,6 +140,14 @@ class Arm:
 	## Куда рука отводится и с какой скоростью.
 	var wish := 0.0
 	var aside_speed := 0.0
+	## Доля жеста без посадки: только в жесте рука обходит корпус по его форме.
+	var clear := 0.0
+	## Где сейчас локоть.
+	var joint := Vector3.ZERO
+	## Поправка от корпуса: локоть, запястье, кончики пальцев и её скорость. Копится плавно, иначе на входе в жест рука дёргалась бы.
+	var off := PackedVector3Array([Vector3.ZERO, Vector3.ZERO, Vector3.ZERO])
+	var off_speed := PackedVector3Array([Vector3.ZERO, Vector3.ZERO, Vector3.ZERO])
+	var shifted := false
 
 
 ## Вид бега и спокойных рук, общий для всех моделей. Выбран владельцем по ролику с вариантами 28.12.2026.
@@ -120,8 +156,8 @@ class Arm:
 ## hand_ahead и palm_back — кисть впереди бедра и доворот ладони.
 ## run_lean — добавка к наклону, run_hips — доля наклона у таза, run_twist и run_nod — работа плеч и спины, run_swing, run_back, run_bend, run_in и run_out — мах, отвод назад, локоть и сведение кистей впереди и сзади.
 ## low_* — руки на ходу в приседе: сгиб локтя, вынос плеча вперёд и сведение предплечий.
-var look := {"arm_rest": 6.0, "arm_walk": 6.0, "hand_gap": 0.020, "cloth_gap": 0.010, "gap_walk": 0.036, "relax": 0.8, "tuck": 120.0, "tuck_most": 48.0, "hand_ahead": 6.0, "palm_back": 45.0,
-	"run_lean": 23.0, "run_hips": 0.4, "run_twist": 2.6, "run_nod": 2.0, "run_fore": 0.006, "run_swing": 32.0, "run_back": 2.0, "run_bend": 74.0, "run_in": 12.0, "run_out": 0.0,
+var look := {"arm_rest": 6.0, "arm_walk": 6.0, "hand_gap": 0.020, "cloth_gap": 0.010, "gap_walk": 0.030, "relax": 0.8, "tuck": 120.0, "tuck_from": 0.10, "tuck_most": 34.0, "walk_elbow": 0.65, "run_elbow": 0.40, "fore": 1.2, "kick": 0.13, "walk_swing": 21.0, "walk_back": 6.0, "hand_ahead": 6.0, "palm_back": 45.0,
+	"run_lean": 23.0, "run_hips": 0.4, "run_twist": 2.6, "run_nod": 2.0, "run_fore": 0.006, "run_swing": 36.0, "run_back": 10.0, "run_bend": 78.0, "run_in": 14.0, "run_out": 8.0,
 	"low_bend": 60.0, "low_flex": 0.30, "low_in": -4.0}
 var tuning := {"arm_spread": 9.0, "stance": 1.0, "toe_out": 6.0, "elbow": 13.0, "curl": 1.0, "narrow": 0.0, "rise": 1.0}
 var phase := 0.0
@@ -206,6 +242,17 @@ var _a1 := 0.24
 var _a2 := 0.23
 var _hip_height := 0.9
 var _hip_half := 0.09
+## Корпус вместе с одеждой: радиус вокруг оси по высоте и направлению, от «вперёд» до «назад».
+var _torso: Array[PackedFloat32Array] = []
+## Правая сторона, если она отличается: бант или сумка на одном боку.
+var _torso_right: Array[PackedFloat32Array] = []
+var _torso_from := 0.0
+var _torso_step := 0.04
+var _torso_z := 0.0
+## От запястья до основания среднего пальца.
+var _palm := 0.08
+## Толщина предплечья вместе с рукавом.
+var _sleeve := 0.03
 var _time := 0.0
 var _dir := Vector3.FORWARD
 var _last_velocity := Vector3.ZERO
@@ -225,6 +272,8 @@ var _since_stop := 10.0
 var _drop := 0.0
 ## Ускорение цикла при отставшей опоре и данные шага для прогноза позы.
 var _hurry := 0.0
+## Ровный ход вперёд без поворота, 0–1. Боком и на развороте нога поднимается ниже и шагает короче: иначе цепляет другую.
+var _steady := 0.0
 var _rate := 0.0
 var _duty := 0.6
 var _roll := 0.0
@@ -296,6 +345,18 @@ func fit(data: Dictionary) -> void:
 		chin = head.affine_inverse() * Vector3(limbs.chin[0], limbs.chin[1], limbs.chin[2])
 	if limbs.has("waist"):
 		waist = Vector3(limbs.waist[0], limbs.waist[1], limbs.waist[2])
+	var shape: Dictionary = limbs.get("torso", {})
+	if shape:
+		_torso_from = shape.from
+		_torso_step = shape.step
+		_torso_z = shape.z
+		for row: String in shape.rows:
+			_torso.append(PackedFloat32Array(Array(row.split_floats(" "))))
+		for row: String in shape.get("right", shape.rows):
+			_torso_right.append(PackedFloat32Array(Array(row.split_floats(" "))))
+	_sleeve = minf(limbs.get("sleeve", _sleeve), 0.05)
+	if _bone.has("LeftMiddleProximal"):
+		_palm = (_rest["LeftHand"] as Transform3D).origin.distance_to((_rest["LeftMiddleProximal"] as Transform3D).origin)
 	skirt.setup(_sk, data.get("skirts", []), _bone, limbs, data.get("covers", []))
 	skirt.rise = tuning.rise
 
@@ -320,9 +381,17 @@ func reset(root: Vector3, yaw: float) -> void:
 	_last_yaw = yaw
 	_last_velocity = Vector3.ZERO
 	skirt.reset()
+	_calm = 0.0
+	_owed = 0.0
+	_laid.clear()
+	for arm in _arms:
+		arm.off.fill(Vector3.ZERO)
+		arm.off_speed.fill(Vector3.ZERO)
+		arm.shifted = false
 	for foot in _feet:
 		foot.pos = _neutral(foot, root, yaw)
 		foot.yaw = yaw + deg_to_rad(tuning.toe_out) * foot.side
+		foot.flex = -1.0
 		foot.planted = true
 		foot.pitch = 0.0
 		foot.lift = 0.0
@@ -395,10 +464,35 @@ func _dress(dt: float) -> void:
 	skirt.lap = 0.49 * smoothstep(0.15, 0.95, seated) if seat else 0.45 * smoothstep(0.25, 0.95, crouched)
 	# На корточках сзади ткань просто свисает, сиденья под ней нет.
 	skirt.rear = 1.0 if seat else 0.12
-	if dress or not skirt.patient():
-		skirt.update(dt, _world, _g, _rest)
+	_owed += dt
+	_calm = _calm + dt if _resting() else 0.0
+	_was_low = crouched
+	_was_seated = seated
+	skirt.still = smoothstep(0.4, CLOTH_SETTLES, _calm)
+	if not skirt.patient() or (dress and _owed >= CLOTH_PACE and (_calm < CLOTH_SETTLES or (_shifted() if seated > 0.0 else _owed >= CLOTH_CALM))):
+		skirt.update(_owed, _world, _g, _rest)
+		_owed = 0.0
+		if _calm > 0.0:
+			for bone in CLOTH_UNDER:
+				_laid[bone] = _g[bone]
 	else:
 		skirt.wait(_world)
+
+
+## Тело сдвинулось под уложенной тканью. Дыхание меньше этого порога.
+func _shifted() -> bool:
+	for bone in CLOTH_UNDER:
+		var was: Transform3D = _laid.get(bone, Transform3D(Basis.IDENTITY, Vector3.INF))
+		var now: Transform3D = _g[bone]
+		if not now.origin.distance_to(was.origin) < CLOTH_SHIFT or now.basis.x.distance_to(was.basis.x) > CLOTH_TURN or now.basis.y.distance_to(was.basis.y) > CLOTH_TURN:
+			return true
+	return false
+
+
+## Стоит или сидит, ничего не меняя. Дыхание и набор текста ткань не тревожат.
+func _resting() -> bool:
+	return weight < 0.02 and absf(_yaw_rate) < 0.05 and absf(_twist_rate) < 0.05 and act.is_empty() and _act_weight < 0.02 and not aloft \
+		and is_equal_approx(crouched, _was_low) and is_equal_approx(seated, _was_seated) and _way_mix >= 1.0 and _feet.all(func(foot: Foot) -> bool: return foot.planted)
 
 
 ## Жест. Повтор того же жеста, который держится, его заканчивает.
@@ -452,6 +546,11 @@ func sit_calf() -> float:
 	return maxf(skirt.calf[0], skirt.calf[1]) + 0.025
 
 
+## Насколько опущен взгляд, радианы.
+func head_down() -> float:
+	return maxf(-_head_pitch, 0.0)
+
+
 func arm_length() -> float:
 	return _a1 + _a2
 
@@ -493,10 +592,6 @@ func leg_lines() -> Array:
 	return [from, to, size]
 
 
-func elbow(side: float, wrist: Vector3, pole: Vector3) -> Vector3:
-	return _bend_arm(shoulder(side), wrist, pole)[0]
-
-
 func _turn_hips(dt: float, yaw: float, speed: float) -> void:
 	var goal := 0.0
 	if speed > 0.3:
@@ -517,6 +612,7 @@ func _cycle(speed: float, forward: float) -> float:
 
 func _step_feet(dt: float, root: Vector3, yaw: float, speed: float, velocity: Vector3) -> void:
 	var forward := _dir.dot(-Basis(UP, yaw).z)
+	_steady = lerpf(_steady, clampf(forward, 0.0, 1.0) * (1.0 - smoothstep(0.5, 2.2, absf(_yaw_rate + _twist_rate))), 1.0 - exp(-dt * 10.0))
 	var duty := lerpf(clampf(lerpf(0.63, 0.56, (speed - 1.0) / 1.4), 0.56, 0.65) + 0.03 * crouched, 0.30, run)
 	if not moving and speed > START_SPEED:
 		moving = true
@@ -566,7 +662,7 @@ func _step_feet(dt: float, root: Vector3, yaw: float, speed: float, velocity: Ve
 		_hurry = lerpf(_hurry, clampf(late / (0.16 * _leg), 0.0, 1.6), 1.0 - exp(-dt * 34.0))
 		rate *= 1.0 + _hurry
 		phase = fposmod(phase + rate * dt, 1.0)
-		var roll := clampf(forward, -0.4, 1.0) * clampf(speed / 1.3, 0.35, 1.15) * lerpf(1.0, 0.8, crouched)
+		var roll := clampf(forward, -0.4, 1.0) * lerpf(clampf(speed / 1.3, 0.35, 1.15), 1.0, run) * lerpf(1.0, 0.8, crouched)
 		_rate = rate
 		_duty = duty
 		_roll = roll
@@ -588,7 +684,7 @@ func _step_feet(dt: float, root: Vector3, yaw: float, speed: float, velocity: Ve
 							# Перед лестницей персонаж тормозит, и расчётное место уходит вперёд быстрее стопы.
 							near = Vector3(foot.pos.x, near.y, foot.pos.z)
 					foot.pos = near
-					_part(foot, left)
+					_part(0.0, foot, left)
 					near = foot.pos
 					foot.pos = was.move_toward(near, far)
 					foot.planted = true
@@ -605,16 +701,19 @@ func _step_feet(dt: float, root: Vector3, yaw: float, speed: float, velocity: Ve
 					foot.s = (p - duty) / (1.0 - duty)
 					foot.goal = Vector3.INF
 					_segment(foot, 0.0)
+					foot.kick = _steady
+					foot.around = 0.0
+					foot.around_speed = 0.0
 					foot.planted = false
 				else:
 					# Доля опоры меняется при переходе с бега на шаг. Перенос всё равно плавно доходит до конца.
 					foot.s += (1.0 - foot.s) * clampf((p - foot.p) / maxf(1.0 - foot.p, 0.001), 0.0, 1.0)
 				_advance(foot, _target(foot, _landing(foot, root, left, velocity, (1.0 - p) / maxf(rate, 0.05), lead), yaw, dt), yaw + toe_out * foot.side)
-				_part(foot, left)
+				_part(dt, foot, left)
 				foot.pos = was.move_toward(foot.pos, far)
 				want = (lerpf(_swing_pitch(foot.s), _run_swing_pitch(foot.s), run) + _stair_pitch(smoothstep(0.62, 0.95, foot.s))) * roll
 			foot.p = p
-			foot.pitch = lerpf(foot.pitch, want, 1.0 - exp(-dt * 38.0))
+			foot.pitch = lerpf(foot.pitch, want, 1.0 - exp(-dt * 28.0))
 		_keep_close(dt, root, yaw, velocity)
 		return
 
@@ -826,7 +925,7 @@ func _advance(foot: Foot, target: Vector3, yaw: float) -> void:
 			path.y = foot.from.y + climb * (smoothstep(0.0, lerpf(0.55, 0.85, far), u) if climb > 0.0 else smoothstep(lerpf(0.45, 0.10, far), lerpf(1.0, 0.95, far), u))
 			foot.pos = foot.pos.lerp(path, foot.ledge)
 	foot.yaw = lerp_angle(foot.from_yaw, yaw, e)
-	foot.lift = maxf(0.0, _arc(foot.s) + (foot.from_lift - _arc(foot.from_s)) * (1.0 - u))
+	foot.lift = maxf(0.0, _arc(foot.s, foot.kick) + (foot.from_lift - _arc(foot.from_s, foot.kick)) * (1.0 - u))
 
 
 ## На резком развороте опорная нога оказывается по другую сторону тела. Тогда она коротким подшагом возвращается под своё бедро: отрывается, переносится и встаёт.
@@ -850,21 +949,26 @@ func _uncross(dt: float, root: Vector3, left: Vector3) -> void:
 			foot.air = 0.0
 
 
-## Переносимая нога обходит опорную сбоку.
-func _part(foot: Foot, left: Vector3) -> void:
+## Переносимая нога обходит опорную сбоку. Обход начинается заранее и копится плавно: на повороте стопа иначе прыгала бы вбок на 15 см за кадр.
+func _part(dt: float, foot: Foot, left: Vector3) -> void:
 	var other := _feet[1] if foot == _feet[0] else _feet[0]
 	var gap := foot.pos - other.pos
-	var beside := 1.0 - smoothstep(0.12, 0.34, absf(gap.dot(left.cross(UP))))
+	var beside := 1.0 - smoothstep(0.12, 0.60 + 0.29 * run, absf(gap.dot(left.cross(UP))))
 	var lack: float = maxf(_hip_half * 1.45 * tuning.stance, skirt.calf[1] * 1.9 + 0.012) - gap.dot(left) * foot.side
-	if lack > 0.0:
-		foot.pos += left * foot.side * lack * beside
+	if dt > 0.0:
+		var next := _follow(foot.around, foot.around_speed, maxf(lack, 0.0) * beside, dt, AROUND, 1.0)
+		foot.around = next.x
+		foot.around_speed = next.y
+	foot.pos += left * foot.side * foot.around
 
 
-func _arc(s: float) -> float:
-	var step := 0.052 * sin(PI * pow(clampf(s, 0.0, 1.0), 0.8)) * lerpf(0.7, 1.0, weight)
+func _arc(s: float, kick: float) -> float:
+	var step := lerpf(0.052, 0.078, kick) * sin(PI * pow(clampf(s, 0.0, 1.0), lerpf(0.8, 0.72, kick))) * lerpf(0.65, 1.0, weight)
 	# На бегу голень складывается под бедро в первой половине переноса.
 	# Отрыв от пола набирает скорость постепенно, иначе стопа подпрыгивала бы за один кадр.
-	var stride := 0.30 * sin(PI * pow(clampf(s, 0.0, 1.0), lerpf(1.15, 0.72, smoothstep(0.0, 0.35, s))))
+	# Пятка закидывается назад, пока бедро ещё позади. К выносу колена стопа уже ниже: поднятое бедро растягивало бы юбку.
+	var back := sin(PI * clampf(s / 0.66, 0.0, 1.0))
+	var stride: float = 0.30 * sin(PI * pow(clampf(s, 0.0, 1.0), lerpf(1.15, 0.72, smoothstep(0.0, 0.35, s)))) + look.kick * back * back * kick
 	var flat := _leg * lerpf(step, stride * (1.0 - 0.55 * crouched) * (1.0 - 0.30 * tuning.narrow) * (1.0 - 0.6 * absf(stairs)), run)
 	return flat + (STAIR_LIFT.y * stairs if stairs > 0.0 else -STAIR_LIFT.x * stairs) * sin(PI * clampf(s, 0.0, 1.0))
 
@@ -938,14 +1042,14 @@ func _stand(foot: Foot, root: Vector3, yaw: float) -> Vector3:
 ## Плюс — пятка вверх, опора на носок. Минус — носок вверх, опора на пятку.
 static func _stance_pitch(q: float) -> float:
 	var strike := deg_to_rad(-17.0) * (1.0 - smoothstep(0.0, 0.16, q))
-	var rise := deg_to_rad(50.0) * pow(clampf((q - 0.56) / 0.44, 0.0, 1.0), 1.7)
+	var rise := deg_to_rad(56.0) * pow(clampf((q - 0.50) / 0.50, 0.0, 1.0), 1.7)
 	return strike + rise
 
 
 static func _swing_pitch(s: float) -> float:
-	if s < 0.62:
-		return deg_to_rad(50.0) * (1.0 - smoothstep(0.04, 0.62, s))
-	return deg_to_rad(-17.0) * smoothstep(0.62, 0.95, s)
+	if s < 0.70:
+		return deg_to_rad(56.0) * (1.0 - smoothstep(0.08, 0.70, s))
+	return deg_to_rad(-17.0) * smoothstep(0.70, 0.96, s)
 
 
 ## Поправка к касанию на лестнице. share — насколько стопа близка к касанию.
@@ -956,11 +1060,11 @@ func _stair_pitch(share: float) -> float:
 
 ## На бегу нога встаёт почти плоско и раньше уходит на носок.
 static func _run_stance_pitch(q: float) -> float:
-	return deg_to_rad(-6.0) * (1.0 - smoothstep(0.0, 0.2, q)) + deg_to_rad(52.0) * pow(clampf((q - 0.40) / 0.60, 0.0, 1.0), 1.6)
+	return deg_to_rad(-6.0) * (1.0 - smoothstep(0.0, 0.2, q)) + deg_to_rad(58.0) * pow(clampf((q - 0.38) / 0.62, 0.0, 1.0), 1.5)
 
 
 static func _run_swing_pitch(s: float) -> float:
-	return deg_to_rad(52.0 + 26.0 * sin(PI * clampf(s / 0.6, 0.0, 1.0))) * (1.0 - smoothstep(0.25, 0.85, s)) + deg_to_rad(-6.0) * smoothstep(0.8, 1.0, s)
+	return deg_to_rad(58.0 + 34.0 * sin(PI * clampf(s / 0.62, 0.0, 1.0))) * (1.0 - smoothstep(0.30, 0.82, s)) + deg_to_rad(-6.0) * smoothstep(0.8, 1.0, s)
 
 
 # --- Поза -------------------------------------------------------------------
@@ -1083,9 +1187,12 @@ func _pose(dt: float, yaw: float, speed: float, look_yaw: float, look_pitch: flo
 	# Корпус: плечи идут навстречу тазу, взгляд чуть доворачивает грудь.
 	var gaze := wrapf(look_yaw - yaw, -PI, PI)
 	gaze *= 1.0 - smoothstep(deg_to_rad(95.0), deg_to_rad(145.0), absf(gaze))
-	_head_yaw = lerpf(_head_yaw, clampf(gaze, deg_to_rad(-68), deg_to_rad(68)), 1.0 - exp(-dt * 9.0))
+	# Рука у подбородка: плечи поворачиваются вместе с головой, иначе кисть тянулась бы за ней сквозь грудь.
+	var joined: float = float(stance.get("joined", 0.0)) * _act_weight
+	var widest := deg_to_rad(lerpf(68.0, 52.0, joined))
+	_head_yaw = lerpf(_head_yaw, clampf(gaze, -widest, widest), 1.0 - exp(-dt * 9.0))
 	_head_pitch = lerpf(_head_pitch, clampf(look_pitch, deg_to_rad(-38), deg_to_rad(30)), 1.0 - exp(-dt * 9.0))
-	var chest := Basis(UP, _twist * 0.22 + deg_to_rad(4.2) * lerpf(1.0, look.run_twist, run) * cos(wave) * weight * forward + _head_yaw * 0.22) \
+	var chest := Basis(UP, _twist * 0.22 + deg_to_rad(4.2) * lerpf(1.0, look.run_twist, run) * cos(wave) * weight * forward + _head_yaw * lerpf(0.22, 0.55, joined)) \
 			* Basis(Vector3.BACK, -hip_roll * 0.45 + side_lean) \
 			* Basis(Vector3.BACK, tilt.z) \
 			* Basis(Vector3.RIGHT, lean + tilt.y + deg_to_rad(0.7) * breath * (0.5 + 0.5 * calm) - _head_pitch * 0.10 + 0.56 * rise + _seat_lean() * rested + _bow)
@@ -1099,6 +1206,8 @@ func _pose(dt: float, yaw: float, speed: float, look_yaw: float, look_pitch: flo
 	_put("Head", head * _rest["Head"].basis)
 	_chest = chest
 
+	for k in 2:
+		_bend_knee(dt, _feet[k], goals[k].origin)
 	_split_knees(dt, goals, pelvis, inv)
 	for k in 2:
 		_solve_leg(_feet[k], goals[k], pelvis, inv)
@@ -1128,12 +1237,14 @@ func _seat_lean() -> float:
 ## Чем заняты руки: жест важнее посадки, посадка важнее свободного маха.
 func _plan_arms(dt: float, chest: Basis, stance: Dictionary) -> void:
 	_tap = move_toward(_tap, 1.0 if typing and seated > 0.9 else 0.0, dt * 4.0)
-	var ease := _act_weight * _act_weight * (3.0 - 2.0 * _act_weight)
+	var eased := _act_weight * _act_weight * (3.0 - 2.0 * _act_weight)
 	for k: int in [1, 0]:
 		var arm := _arms[k]
 		var name := "Left" if arm.side > 0.0 else "Right"
 		var goal: Dictionary = stance.get(name.to_lower(), {})
+		var ease := eased * float(goal.get("share", 1.0))
 		var want := ease if goal else 0.0
+		arm.clear = want
 		if seat and seated > 0.0:
 			var rest_goal := _seat_hand(arm.side, name, chest)
 			var down := smoothstep(0.35, 0.95, seated)
@@ -1226,6 +1337,22 @@ func _ankle(foot: Foot, inv: Transform3D, pitch := INF) -> Transform3D:
 func _leg_line(foot: Foot, goal: Transform3D, pelvis: Basis, inv: Transform3D) -> Dictionary:
 	var hip := _origin(foot.name + "UpperLeg")
 	var to := goal.origin - hip
+	var n := to.normalized()
+	var ahead := inv.basis * (Basis(UP, foot.yaw) * _flip) * Vector3(foot.side * 0.04, 0, 1)
+	# В юбке колени в приседе держатся вместе.
+	var apart := 0.22 if skirt == null or skirt.chains.is_empty() else -0.30
+	var knee_dir := (pelvis * Vector3.BACK + ahead + Vector3(foot.side * apart * crouched, 0.3 * crouched, 0)).normalized()
+	var out := (knee_dir - n * knee_dir.dot(n)).normalized().rotated(n, foot.splay)
+	var dist := sqrt(_l1 * _l1 + _l2 * _l2 + 2.0 * _l1 * _l2 * cos(foot.flex))
+	var along := (_l1 * _l1 + dist * dist - _l2 * _l2) / (2.0 * dist)
+	var bent := sqrt(maxf(_l1 * _l1 - along * along, 0.0))
+	return {"hip": hip, "n": n, "out": out, "bent": bent, "knee": hip + n * along + out * bent, "ankle": hip + n * dist}
+
+
+## Сгиб колена. У опорной ноги он точный. В воздухе скорость сгиба меняется не быстрее KNEE_PUSH:
+## при отрыве нога вытянута до предела, и без этого колено складывалось бы рывком за один кадр.
+func _bend_knee(dt: float, foot: Foot, goal: Vector3) -> void:
+	var to := goal - _origin(foot.name + "UpperLeg")
 	var dist := clampf(to.length(), absf(_l1 - _l2) + 0.02, (_l1 + _l2) * 0.9995)
 	if not foot.planted:
 		# В воздухе нога подходит к пределу мягко.
@@ -1233,15 +1360,20 @@ func _leg_line(foot: Foot, goal: Transform3D, pelvis: Basis, inv: Transform3D) -
 		var soft := full * 0.93
 		if dist > soft:
 			dist = lerpf(dist, soft + (full - soft) * (1.0 - exp(-(to.length() - soft) / (full - soft))), smoothstep(0.0, 0.22, foot.s) * (1.0 - smoothstep(0.78, 1.0, foot.s)))
-	var n := to.normalized()
-	var ahead := inv.basis * (Basis(UP, foot.yaw) * _flip) * Vector3(foot.side * 0.04, 0, 1)
-	# В юбке колени в приседе держатся вместе.
-	var apart := 0.22 if skirt == null or skirt.chains.is_empty() else -0.30
-	var knee_dir := (pelvis * Vector3.BACK + ahead + Vector3(foot.side * apart * crouched, 0.3 * crouched, 0)).normalized()
-	var out := (knee_dir - n * knee_dir.dot(n)).normalized().rotated(n, foot.splay)
-	var along := (_l1 * _l1 + dist * dist - _l2 * _l2) / (2.0 * dist)
-	var bent := sqrt(maxf(_l1 * _l1 - along * along, 0.0))
-	return {"hip": hip, "n": n, "out": out, "bent": bent, "knee": hip + n * along + out * bent, "ankle": hip + n * dist}
+	var want := acos(clampf((dist * dist - _l1 * _l1 - _l2 * _l2) / (2.0 * _l1 * _l2), -1.0, 1.0))
+	var was := foot.flex
+	if was < 0.0:
+		foot.flex = want
+		foot.flex_rate = 0.0
+	elif foot.planted or not moving:
+		foot.flex = want
+		foot.flex_rate = (foot.flex - was) / dt
+	else:
+		var rate := (want - foot.flex_goal) / dt + (want - dt * foot.flex_rate - was) * 22.0
+		foot.flex_rate += clampf(rate - foot.flex_rate, -KNEE_PUSH * dt, KNEE_PUSH * dt)
+		# К касанию сгиб снова точный: стопа встаёт на своё место.
+		foot.flex = lerpf(clampf(was + foot.flex_rate * dt, 0.03, 2.75), want, smoothstep(0.55, 0.92, foot.s))
+	foot.flex_goal = want
 
 
 ## Ноги, идущие накрест, расходятся коленями. Колено поворачивается вокруг линии от бедра к лодыжке, стопа остаётся на месте.
@@ -1325,7 +1457,7 @@ func _solve_arm(dt: float, arm: Arm, chest: Basis, wave: float, forward: float, 
 	var beat := -side * cos(wave - 0.10)
 	var gain := weight * minf(fast, 1.2) * lerpf(0.55, 1.0, clampf(forward, 0.0, 1.0)) * vary
 	# Назад рука уходит дальше, чем вперёд.
-	var stride := deg_to_rad(lerpf(15.0, look.run_swing, run)) * beat * lerpf(1.0, 0.6, crouched) - deg_to_rad(lerpf(4.0, look.run_back, run))
+	var stride := deg_to_rad(lerpf(look.walk_swing, look.run_swing, run)) * beat * lerpf(1.0, 0.6, crouched) - deg_to_rad(lerpf(look.walk_back, look.run_back, run))
 	var rest_flex := deg_to_rad(1.5 + 1.2 * sin(_time * 0.55 + side * 1.4 + _seed))
 	var flex := _follow(arm.flex, arm.flex_speed, stride * gain + (rest_flex + deg_to_rad(look.hand_ahead)) * calm + look.low_flex * crouched, dt, 24.0, 0.85)
 	arm.flex = flex.x
@@ -1333,7 +1465,7 @@ func _solve_arm(dt: float, arm: Arm, chest: Basis, wave: float, forward: float, 
 	# Локоть догоняет плечо и сгибается на махе вперёд, на махе назад рука почти распрямляется.
 	var reach := 0.5 + 0.5 * -side * cos(wave - 0.45)
 	var walk_bend: float = tuning.elbow * 0.72 + 19.0 * reach * reach * gain + 1.5 * calm * sin(_time * 0.47 + side * 2.0 + _seed)
-	walk_bend += look.low_bend * crouched + minf(look.tuck * arm.wish, look.tuck_most) * (1.0 - crouched) * (1.0 - _aslant) * lerpf(0.4, 1.0, weight)
+	walk_bend += look.low_bend * crouched + minf(look.tuck * maxf(arm.wish - look.tuck_from, 0.0), look.tuck_most) * (1.0 - crouched) * (1.0 - _aslant) * lerpf(0.4, 1.0, weight)
 	var run_bend: float = look.run_bend + 22.0 * reach
 	var bend := _follow(arm.bend, arm.bend_speed, deg_to_rad(lerpf(walk_bend, run_bend, run)), dt, 15.0, 0.62)
 	arm.bend = bend.x
@@ -1342,7 +1474,7 @@ func _solve_arm(dt: float, arm: Arm, chest: Basis, wave: float, forward: float, 
 	arm.wrist = wrist.x
 	arm.wrist_speed = wrist.y
 	# Впереди рука ближе к середине тела, сзади дальше. На бегу кисти выше одежды и разводить их незачем.
-	var spread := deg_to_rad(_arm_limit() + 0.4 * breath * calm) - clampf(arm.flex, -0.3, 0.5) * 0.10 + arm.aside
+	var spread := deg_to_rad(_arm_limit() + 0.4 * breath * calm) - clampf(arm.flex, -0.3, 0.5) * 0.10 + arm.aside * _elbow_share()
 	if _bone.has(clav):
 		var raise: float = clampf(arm.goal.get("raise", 0.0), 0.0, 1.0) * arm.held
 		var lift := Basis(Vector3.BACK, side * (deg_to_rad(0.5 * breath) + 0.42 * raise)) * Basis(UP, -side * 0.16 * arm.flex)
@@ -1350,7 +1482,7 @@ func _solve_arm(dt: float, arm: Arm, chest: Basis, wave: float, forward: float, 
 	var d := chest * Vector3(side * sin(spread), -cos(spread) * cos(arm.flex), cos(spread) * sin(arm.flex)).normalized()
 	# Впереди предплечье идёт к середине тела, на отмахе смотрит прямо: иначе кисть заходит в поясницу.
 	var ahead := smoothstep(-0.40, 0.30, arm.flex)
-	var inward := deg_to_rad(lerpf(lerpf(4.0, 15.0, ahead), lerpf(-look.run_out, look.run_in, ahead), run) * (1.0 - crouched) + look.low_in * crouched)
+	var inward := deg_to_rad(lerpf(lerpf(4.0, 15.0, ahead), lerpf(-look.run_out, look.run_in, ahead), run) * (1.0 - crouched) + look.low_in * crouched) - arm.aside * _fore_share()
 	var f := chest * Vector3(-side * sin(inward), 0, cos(inward))
 	f = (f - d * d.dot(f)).normalized()
 	var hinge := d.cross(f)
@@ -1364,7 +1496,8 @@ func _solve_arm(dt: float, arm: Arm, chest: Basis, wave: float, forward: float, 
 	if arm.held > 0.001 and arm.goal:
 		var goal: Dictionary = arm.goal
 		var from := _origin(up)
-		var joint := _bend_arm(from, goal.at, goal.pole)
+		var at: Vector3 = goal.at
+		var joint := _bend_arm(from, at, goal.pole)
 		var e := arm.held
 		var aim := (joint[0] - from).normalized()
 		var fore := (joint[1] - joint[0]).normalized()
@@ -1376,6 +1509,14 @@ func _solve_arm(dt: float, arm: Arm, chest: Basis, wave: float, forward: float, 
 		d3 = _sway(d3, (goal.tip as Vector3).normalized(), e)
 		palm = _sway(palm, (goal.palm as Vector3).normalized() * side, e)
 		curl = lerpf(curl, goal.get("curl", 1.0), e)
+	if _torso and (arm.clear > 0.0 or arm.shifted):
+		var free := _clear_body(dt, arm, _origin(up), d, d2, d3, palm * side)
+		hinge = Quaternion(d, free[0]) * hinge
+		palm = Quaternion(d3, free[2]) * palm
+		d = free[0]
+		d2 = free[1]
+		d3 = free[2]
+	arm.joint = _origin(up) + d * _a1
 	_aim(up, low, d, hinge, Vector3.INF)
 	# Предплечье проворачивается вслед за ладонью, иначе запястье перекручено.
 	var roll := (palm - d2 * d2.dot(palm)).normalized()
@@ -1392,6 +1533,15 @@ func _arm_limit() -> float:
 	return minf(wide, lerpf(lerpf(look.arm_rest, look.arm_walk, weight), wide, _aslant))
 
 
+## Место для одежды на ходу даёт прежде всего предплечье: оно поворачивается наружу, а локоть остаётся у тела. Стоя согнутого локтя нет, и рука отводится от плеча.
+func _elbow_share() -> float:
+	return lerpf(1.0, lerpf(look.walk_elbow, look.run_elbow, run), weight * (1.0 - _aslant) * (1.0 - crouched))
+
+
+func _fore_share() -> float:
+	return look.fore * weight * (1.0 - _aslant) * (1.0 - crouched)
+
+
 ## Кисть и предплечье не заходят в корпус и в юбку. Форма юбки берётся из её текущего положения, поэтому отвод свой у каждой одежды.
 func _keep_aside(dt: float, arm: Arm, from: Vector3, d: Vector3, d2: Vector3, d3: Vector3, inward: Vector3) -> void:
 	var need := 0.0
@@ -1401,7 +1551,9 @@ func _keep_aside(dt: float, arm: Arm, from: Vector3, d: Vector3, d2: Vector3, d3
 		# Пальцы согнуты к бедру, поэтому кончики ближе к одежде, чем ладонь. Большой палец впереди, мизинец сзади.
 		var ahead := d3.cross(inward).normalized()
 		ahead *= signf(ahead.z)
-		var tips := wrist + d3 * 0.155 + inward * 0.066
+		# На бегу кисть собрана в кулак.
+		var fist := 1.0 - 0.45 * run
+		var tips := wrist + d3 * 0.155 * fist + inward * 0.066 * fist
 		var way := _world.basis * (_chest.x * arm.side)
 		for q: Vector3 in [joint.lerp(wrist, 0.6), wrist, wrist + d3 * 0.075 + inward * 0.036 + ahead * 0.045, wrist + d3 * 0.085 + inward * 0.018 - ahead * 0.035, tips + ahead * 0.030, tips - ahead * 0.035]:
 			var local := on_hips_inverse(q)
@@ -1412,7 +1564,10 @@ func _keep_aside(dt: float, arm: Arm, from: Vector3, d: Vector3, d2: Vector3, d3
 			need = maxf(need, skirt.lack(_world * q, way, lerpf(lerpf(look.cloth_gap, look.gap_walk, weight), 0.038, _wary)))
 	# Опускаясь с колена или из жеста, рука отводится постепенно, а не в тот кадр, когда стала свободной.
 	var most: float = (0.42 + deg_to_rad(lerpf(tuning.arm_spread, minf(tuning.arm_spread, 13.0), run) - _arm_limit())) * (1.0 - smoothstep(0.25, 0.8, arm.held))
-	var goal := clampf(arm.aside + need / (_a1 + _a2), 0.0, most) if need > 0.0 else 0.0
+	# Насколько кисть уходит от тела на единицу отвода: плечом и поворотом предплечья вместе.
+	var lever := (_a1 + _a2) * _elbow_share() + (_a2 + 0.10) * sin(clampf(arm.bend, 0.0, PI * 0.5)) * _fore_share()
+	most = minf(most * (_a1 + _a2) / lever, 0.75)
+	var goal := clampf(arm.aside + need / lever, 0.0, most) if need > 0.0 else 0.0
 	arm.wish = goal if goal > arm.wish else lerpf(arm.wish, goal, 1.0 - exp(-dt * lerpf(look.relax, 0.35, _wary)))
 	# Отвод разгоняется и тормозит плавно: иначе кисть дёргалась бы, когда юбка подходит к ней рывком.
 	var moved := _follow(arm.aside, arm.aside_speed, arm.wish, dt, ASIDE, 0.95)
@@ -1426,6 +1581,129 @@ static func _sway(a: Vector3, b: Vector3, w: float) -> Vector3:
 	if a.dot(b) < -0.98:
 		b = (b + a.cross(UP) * 0.3).normalized()
 	return a.slerp(b, w).normalized() if a.is_normalized() and b.is_normalized() else a.lerp(b, w).normalized()
+
+
+## Насколько точка с запасом gap зашла в корпус и куда её вывести. Ниже талии корпус идёт за тазом, выше — за грудью.
+func _body_lack(p: Vector3, gap: float) -> Vector3:
+	var top := "UpperChest" if _bone.has("UpperChest") else "Chest"
+	var hips := (_g["Hips"] as Transform3D) * (_rest["Hips"] as Transform3D).affine_inverse()
+	var ribs := (_g[top] as Transform3D) * (_rest[top] as Transform3D).affine_inverse()
+	var low := hips.affine_inverse() * p
+	var share := smoothstep(waist.y - 0.02, waist.y + 0.10, low.y)
+	var q := low.lerp(ribs.affine_inverse() * p, share)
+	var row := (q.y - _torso_from) / _torso_step
+	if row < 0.0 or row > _torso.size():
+		return Vector3.ZERO
+	var off := Vector3(q.x, 0.0, q.z - _torso_z)
+	var far := off.length()
+	var out := off / far if far > 0.01 else Vector3.BACK
+	var form := _torso if q.x >= 0.0 else _torso_right
+	var sides := form[0].size() - 1
+	var turn := absf(atan2(out.x, out.z)) / PI * sides
+	var s := mini(int(turn), sides - 1)
+	var r := int(row)
+	var a := lerpf(form[r][s], form[r][s + 1], turn - s) if r < form.size() else 0.0
+	var b := lerpf(form[r + 1][s], form[r + 1][s + 1], turn - s) if r + 1 < form.size() else 0.0
+	var lack := lerpf(a, b, row - r) + gap - far
+	if lack <= 0.0:
+		return Vector3.ZERO
+	# Выход по нормали к поверхности: спереди корпус плоский, и от оси руку сносило бы вбок.
+	var wide := form[mini(r, form.size() - 1)]
+	var slope := (wide[s + 1] - wide[s]) * sides / PI / maxf(lerpf(wide[s], wide[s + 1], turn - s), 0.05)
+	var along := Vector3(out.z, 0.0, -out.x) * (1.0 if out.x >= 0.0 else -1.0)
+	var normal := (out - along * clampf(slope, -1.0, 1.0)).normalized()
+	return (hips.basis * normal).lerp(ribs.basis * normal, share) * (lack * normal.dot(out))
+
+
+## Стоит ли персонаж спокойно: 1 — стоит, 0 — идёт, сидит или на корточках.
+func at_ease() -> float:
+	return (1.0 - smoothstep(0.05, 0.6, weight)) * (1.0 - smoothstep(0.05, 0.6, seated)) * (1.0 - smoothstep(0.05, 0.6, crouched))
+
+
+## Ладонь на боку у пояса: turn — направление от «вперёд», dip — наклон пальцев вниз. Кисть ложится вдоль поверхности, пальцы вперёд.
+func palm_on_body(side: float, turn: float, dip: float) -> Dictionary:
+	var height := _belt()
+	var spot := func(y: float, t: float) -> Vector3:
+		var far := _girth(side, y, t)
+		return Vector3(sin(t) * far * side, y, cos(t) * far + _torso_z)
+	var here: Vector3 = spot.call(height, turn)
+	var ahead := ((spot.call(height, turn - 0.35) as Vector3) - (spot.call(height, turn + 0.35) as Vector3)).normalized()
+	var above := ((spot.call(height + 0.035, turn) as Vector3) - (spot.call(height - 0.035, turn) as Vector3)).normalized()
+	var normal := above.cross(ahead).normalized() * side
+	var tip := (ahead * cos(dip) - above * sin(dip)).normalized()
+	var hips := (_g["Hips"] as Transform3D) * (_rest["Hips"] as Transform3D).affine_inverse()
+	return {"at": hips * (here + normal * 0.031 - tip * _palm * 0.75), "tip": hips.basis * tip, "palm": -(hips.basis * normal)}
+
+
+## Высота ладоней на боках. Над раструбом юбки или бантом они поднимаются к талии, обе одинаково.
+func _belt() -> float:
+	var height := waist.y - 0.030
+	var wide := func(y: float) -> float: return maxf(_girth(1.0, y, 1.47), _girth(-1.0, y, 1.47))
+	var enough := maxf(0.13, (wide.call(height + 0.100) as float) + 0.01)
+	for turn in 5:
+		if (wide.call(height) as float) < enough:
+			break
+		height += 0.020
+	return height
+
+
+## Радиус корпуса на высоте y в направлении turn от «вперёд», side — левая сторона или правая.
+func _girth(side: float, y: float, turn: float) -> float:
+	if _torso.is_empty():
+		return waist.x
+	var row := clampf((y - _torso_from) / _torso_step, 0.0, _torso.size() - 1.001)
+	var at := clampf(absf(turn) / PI, 0.0, 0.9999) * (_torso[0].size() - 1)
+	var r := int(row)
+	var k := int(at)
+	var form := _torso if side > 0.0 else _torso_right
+	return lerpf(lerpf(form[r][k], form[r][k + 1], at - k), lerpf(form[r + 1][k], form[r + 1][k + 1], at - k), row - r)
+
+
+## Рука в жесте лежит на теле, а не проходит сквозь него: запястье и локоть отходят на поверхность, длины костей сохраняются.
+func _clear_body(dt: float, arm: Arm, from: Vector3, d: Vector3, d2: Vector3, d3: Vector3, inward: Vector3) -> Array[Vector3]:
+	var share := smoothstep(0.0, 1.0, arm.clear)
+	var joint := from + d * _a1
+	var wrist := joint + d2 * _a2
+	var joint_was := joint
+	var wrist_was := wrist
+	for turn in 4 if share > 0.0 else 0:
+		var push := _body_lack(wrist, 0.024)
+		# Ладонь, согнутые пальцы, край у мизинца и большой палец.
+		var across := d3.cross(inward).normalized()
+		for spot: Vector3 in [Vector3(0.065, 0.0, 0.0), Vector3(0.100, 0.006, 0.0), Vector3(0.060, 0.0, 0.030), Vector3(0.060, 0.0, -0.030)]:
+			var here := _body_lack(wrist + d3 * spot.x + inward * spot.y + across * spot.z, 0.016)
+			if here.length() > push.length():
+				push = here
+		var shove := _body_lack(joint, 0.035)
+		for u: float in [0.25, 0.5, 0.75]:
+			var here := _body_lack(joint.lerp(wrist, u), _sleeve)
+			if here.length() > shove.length() * (1.0 - u):
+				shove = here / maxf(1.0 - u, 0.5)
+			if u > 0.4 and here.length() * u > push.length():
+				push = here * u
+		if push == Vector3.ZERO and shove == Vector3.ZERO:
+			break
+		var bent := _bend_arm(from, wrist + push, joint + shove - from)
+		joint = bent[0]
+		wrist = bent[1]
+	# Кончики пальцев уходят с поверхности поворотом кисти.
+	var tip := _body_lack(wrist + d3 * 0.13 + inward * 0.01, 0.010)
+	var goal := [(joint - joint_was) * share, (wrist - wrist_was) * share, tip * share]
+	var steps := maxi(1, ceili(dt / 0.012))
+	var h := dt / steps
+	var rest := 0.0
+	for k in 3:
+		for turn in steps:
+			arm.off_speed[k] += (((goal[k] as Vector3) - arm.off[k]) * CLEAR * CLEAR - arm.off_speed[k] * 2.0 * CLEAR) * h
+			arm.off[k] += arm.off_speed[k] * h
+		rest = maxf(rest, arm.off[k].length() + arm.off_speed[k].length() * 0.1)
+	arm.shifted = rest > 0.0005
+	if not arm.shifted:
+		arm.off.fill(Vector3.ZERO)
+		arm.off_speed.fill(Vector3.ZERO)
+		return [d, d2, d3]
+	var moved := _bend_arm(from, wrist_was + arm.off[1], joint_was + arm.off[0] - from)
+	return [(moved[0] - from).normalized(), (moved[1] - moved[0]).normalized(), (d3 * 0.13 + arm.off[2]).normalized()]
 
 
 ## Локоть и достижимое запястье: длины плеча и предплечья сохраняются.

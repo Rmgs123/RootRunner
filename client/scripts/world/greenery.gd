@@ -67,6 +67,7 @@ func instance(title: String) -> MeshInstance3D:
 	arrays[Mesh.ARRAY_INDEX] = _i
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	Kit.remember(mesh, arrays)
 	mesh.surface_set_material(0, _material)
 	var node := MeshInstance3D.new()
 	node.name = title

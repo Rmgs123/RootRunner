@@ -3,6 +3,8 @@ render_mode cull_front, unshaded, shadows_disabled;
 // Контур по раздутой оболочке. Толщина ограничена, чтобы вблизи не превращаться в рамку.
 uniform vec3 tint : source_color = vec3(0.10, 0.07, 0.10);
 uniform float width = 0.0011;
+// Внутренний слой закрыт верхним целиком, см. avatar_toon.gdshader.
+uniform bool covered = false;
 #include "res://shaders/cloth.gdshaderinc"
 #include "res://shaders/vanish.gdshaderinc"
 varying vec3 outside;
@@ -23,8 +25,8 @@ void fragment() {
 	}
 	// Контур — дальняя сторона оболочки, она отвёрнута от взгляда. На сложенной ткани отдельные треугольники вывернуты
 	// и смотрят на зрителя: без этой проверки на юбке появлялись бы чёрные пятна.
-	// Подкладке контур не нужен.
-	if (dot(normalize(outside), VIEW) > 0.12 || (has_cloth && COLOR.b > 0.5)) {
+	// Подкладке и закрытому слою контур не нужен.
+	if (dot(normalize(outside), VIEW) > 0.12 || (has_cloth && (COLOR.b > 0.5 || (covered && COLOR.a < 0.5)))) {
 		discard;
 	}
 	// Край силуэта виден почти сбоку. Полностью отвёрнутая сторона видна, только если изнанка плаща проткнула лицо.

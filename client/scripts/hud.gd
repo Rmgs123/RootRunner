@@ -26,6 +26,7 @@ const ProjectForm := preload("res://scripts/project_form.gd")
 const PeoplePanel := preload("res://scripts/people_panel.gd")
 const RackPanel := preload("res://scripts/rack_panel.gd")
 const Farewell := preload("res://scripts/farewell.gd")
+const Sheet := preload("res://scripts/sheet.gd")
 const NIGHT := Color(0.008, 0.010, 0.014)
 const DAWN := Color(0.80, 0.82, 0.84)
 
@@ -76,7 +77,9 @@ var leave := preload("res://scripts/leave_panel.gd").new()
 ## Новая версия программы.
 var update := preload("res://scripts/update_panel.gd").new()
 
+## Подсказки: строка главных клавиш, по клавише подсказок раскрывается полный список.
 var _hints: PanelContainer
+var _full := false
 var _pause: Control
 var _toast: Label
 var _tween: Tween
@@ -109,11 +112,10 @@ func bind(player: Node, hub: RefCounted, link: RefCounted, path: RefCounted) -> 
 	_build_prompt()
 	_hints = _build_hints()
 	add_child(_hints)
-	_toast = _text("", 22, Color(0.93, 0.95, 0.98))
-	_toast.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM, Control.PRESET_MODE_MINSIZE, 48)
-	_toast.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	_toast = _text("", 17, Sheet.INK)
+	_toast.add_theme_stylebox_override("normal", Sheet.plate(Sheet.BACK, 13))
+	_toast.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_toast.modulate.a = 0.0
-	add_child(_toast)
 	var dot := ColorRect.new()
 	dot.color = Color(1, 1, 1, 0.55)
 	dot.size = Vector2(4, 4)
@@ -157,7 +159,9 @@ func bind(player: Node, hub: RefCounted, link: RefCounted, path: RefCounted) -> 
 	login.said.connect(func(text: String) -> void: say(text, 3.0))
 	panel.verify.connect(login.check_key)
 	wardrobe.worn.connect(func(title: String) -> void: say(title))
-	inventory.hints.connect(func(on: bool) -> void: _hints.visible = on)
+	inventory.hints.connect(func(_on: bool) -> void:
+		_full = false
+		_rebuild_hints())
 	inventory.rebound.connect(_rename_keys)
 	handbook.beside = func() -> bool: return screen.visible
 	handbook.keys_taken.connect(func(_on: bool) -> void: _share())
@@ -166,6 +170,14 @@ func bind(player: Node, hub: RefCounted, link: RefCounted, path: RefCounted) -> 
 	for layer in _layers:
 		add_child(layer)
 		layer.visibility_changed.connect(_share)
+	# Сообщение видно и поверх открытого окна.
+	var top := HBoxContainer.new()
+	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE, Control.PRESET_MODE_MINSIZE, 20)
+	top.offset_top = 66
+	top.alignment = BoxContainer.ALIGNMENT_CENTER
+	top.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	top.add_child(_toast)
+	add_child(top)
 	player.control_changed.connect(func(_active: bool) -> void: _share())
 	player.view_changed.connect(func(third: bool) -> void:
 		dot.visible = not third
@@ -183,8 +195,9 @@ func _share() -> void:
 	if key.visible or secret.visible:
 		for layer: Control in [list, places, shelf, sources, limit, breaker, route, wheel, inventory]:
 			layer.open(false)
-	_hints.modulate.a = 0.0 if wardrobe.visible or racks.visible else 1.0
-	_prompt.modulate.a = 0.0 if wheel.visible or racks.visible else 1.0
+	# Под открытым окном подсказки мира только мешают читать.
+	_hints.modulate.a = 0.0 if busy() else 1.0
+	_prompt.modulate.a = 0.0 if busy() or _pause.visible else 1.0
 	panel.modulate.a = 0.0 if key.visible or secret.visible or racks.visible else 1.0
 	if handbook.visible and handbook.docked and not screen.visible:
 		handbook.open(false)
@@ -207,8 +220,8 @@ func _share() -> void:
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event.is_action_pressed("toggle_hints"):
-		_hints.visible = not _hints.visible
-		inventory.hints_on = _hints.visible
+		_full = not _full
+		_rebuild_hints()
 
 
 ## Открыт ли список или экран поверх мира.
@@ -243,6 +256,10 @@ func cover(on: bool, bright := false) -> void:
 
 func say(text: String, seconds := 1.4) -> void:
 	_toast.text = text
+	# Длинное сообщение переносится, короткое не растягивает плашку.
+	var wide := _toast.get_theme_font("font").get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x
+	_toast.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART if wide > 760.0 else TextServer.AUTOWRAP_OFF
+	_toast.custom_minimum_size.x = 786.0 if wide > 760.0 else 0.0
 	if _tween:
 		_tween.kill()
 	_tween = create_tween()
@@ -264,13 +281,10 @@ func _text(value: String, size: int, color: Color) -> Label:
 
 
 static func _panel(alpha: float) -> StyleBoxFlat:
-	var box := StyleBoxFlat.new()
-	box.bg_color = Color(0.035, 0.043, 0.055, alpha)
-	box.set_corner_radius_all(6)
+	var box := Sheet.plate(Sheet.BACK * Color(1, 1, 1, alpha), 14)
+	box.shadow_size = 0
 	box.content_margin_left = 18
 	box.content_margin_right = 18
-	box.content_margin_top = 14
-	box.content_margin_bottom = 14
 	return box
 
 
@@ -279,7 +293,7 @@ func _tag() -> void:
 	row.add_theme_constant_override("separation", 14)
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	if not core.live:
-		row.add_child(_text("ДЕМО", 16, Color(1.0, 0.70, 0.32)))
+		row.add_child(_text("ДЕМО", 16, Sheet.AMBER))
 	_where = _text("", 16, Color(0.95, 0.97, 1.0))
 	_note = _text("", 16, Color(0.70, 0.75, 0.81))
 	row.add_child(_where)
@@ -297,7 +311,7 @@ func _tag() -> void:
 
 	_air = PanelContainer.new()
 	var warm := _panel(0.95)
-	warm.bg_color = Color(1.0, 0.70, 0.32)
+	warm.bg_color = Sheet.AMBER
 	warm.content_margin_top = 7
 	warm.content_margin_bottom = 7
 	_air.add_theme_stylebox_override("panel", warm)
@@ -327,16 +341,15 @@ func _build_prompt() -> void:
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	row.add_theme_constant_override("separation", 16)
 	var cap := PanelContainer.new()
-	var plate := _panel(1.0)
-	plate.bg_color = Color(0.90, 0.92, 0.95)
+	var plate := Sheet.KeyLine.cap_box()
 	plate.content_margin_top = 3
-	plate.content_margin_bottom = 3
-	plate.content_margin_left = 13
-	plate.content_margin_right = 13
+	plate.content_margin_bottom = 4
+	plate.content_margin_left = 12
+	plate.content_margin_right = 12
 	cap.add_theme_stylebox_override("panel", plate)
 	cap.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	cap.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	_prompt_letter = _text(Keys.name_of("interact"), 22, Color(0.05, 0.06, 0.08))
+	_prompt_letter = _text(Keys.name_of("interact"), 18, Sheet.INK)
 	_prompt_letter.remove_theme_color_override("font_shadow_color")
 	cap.add_child(_prompt_letter)
 	row.add_child(cap)
@@ -344,13 +357,13 @@ func _build_prompt() -> void:
 	var column := VBoxContainer.new()
 	column.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	column.add_theme_constant_override("separation", 1)
-	_prompt_title = _text("", 21, Color(0.96, 0.97, 1.0))
-	_prompt_note = _text("", 16, Color(0.76, 0.81, 0.86))
+	_prompt_title = _text("", 18, Color(0.96, 0.97, 1.0))
+	_prompt_note = _text("", 15, Color(0.76, 0.81, 0.86))
 	column.add_child(_prompt_title)
 	column.add_child(_prompt_note)
 	row.add_child(column)
 	_prompt.add_child(row)
-	_prompt.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM, Control.PRESET_MODE_MINSIZE, 96)
+	_prompt.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM, Control.PRESET_MODE_MINSIZE, 92)
 	_prompt.grow_horizontal = Control.GROW_DIRECTION_BOTH
 	_prompt.grow_vertical = Control.GROW_DIRECTION_BEGIN
 	add_child(_prompt)
@@ -359,54 +372,73 @@ func _build_prompt() -> void:
 ## Клавиши сменили в настройках: подсказки называют новые.
 func _rename_keys() -> void:
 	_prompt_letter.text = Keys.name_of("interact")
-	var shown := _hints.visible
+	_rebuild_hints()
+
+
+func _rebuild_hints() -> void:
 	var place := _hints.get_index()
 	remove_child(_hints)
 	_hints.queue_free()
 	_hints = _build_hints()
-	_hints.visible = shown
 	add_child(_hints)
 	move_child(_hints, place)
+	_share()
 
 
+## Клавиша, что она делает, раздел полного списка.
 func _hint_rows() -> Array:
 	var key := Keys.name_of
 	var walk := " ".join(["move_forward", "move_left", "move_back", "move_right"].map(key))
-	var out := [[walk, "идти"], [key.call("move_fast"), "бег"], ["Мышь или стрелки", "смотреть"], [key.call("toggle_view"), "первое или третье лицо"],
-		["Колесо", "отдалить камеру"], [key.call("server_list"), "список серверов"], [key.call("interact"), "действие рядом, экран вблизи"], [key.call("sit"), "сесть или встать"],
-		[key.call("crouch"), "присесть: нажать или держать"], [key.call("gestures") + " или 1–9", "действия: помахать, поклониться"], [key.call("moods"), "эмоции"],
-		[key.call("places"), "куда пойти"], [key.call("go_home"), "домой"], [key.call("tablet"), "планшет с терминалом"]]
+	var out := [[walk, "идти", "Движение"], [key.call("move_fast"), "бег", "Движение"], [key.call("crouch"), "присесть: нажать или держать", "Движение"], [key.call("sit"), "сесть или встать", "Движение"],
+		["Мышь или стрелки", "смотреть", "Движение"], [key.call("toggle_view"), "первое или третье лицо", "Движение"], ["Колесо", "отдалить камеру", "Движение"],
+		[key.call("server_list"), "список серверов", "Серверы и комнаты"], [key.call("interact"), "действие рядом, экран вблизи", "Серверы и комнаты"], [key.call("places"), "куда пойти", "Серверы и комнаты"], [key.call("go_home"), "домой", "Серверы и комнаты"],
+		[key.call("tablet"), "планшет с терминалом", "Серверы и комнаты"], [key.call("people"), "кто на сервере", "Серверы и комнаты"], [key.call("build"), "расставить предметы", "Серверы и комнаты"]]
 	if core.live:
-		out.append([key.call("files"), "файлы и флешка"])
-	return out + [["Esc", "вернуть курсор"], [key.call("people"), "кто на сервере"], [key.call("build"), "расставить предметы"], [key.call("cycle_graphics"), "графика"], [key.call("toggle_hints"), "скрыть подсказки"]]
+		out.append([key.call("files"), "файлы и флешка", "Серверы и комнаты"])
+	return out + [[key.call("inventory"), "инвентарь и настройки", "Остальное"], [key.call("gestures") + " или 1–9", "действия персонажа", "Остальное"], [key.call("moods"), "эмоции", "Остальное"],
+		[key.call("cycle_graphics"), "графика", "Остальное"], ["Esc", "вернуть курсор", "Остальное"], [key.call("toggle_hints"), "свернуть подсказки", "Остальное"]]
 
 
 func _build_hints() -> PanelContainer:
-	var panel := PanelContainer.new()
-	panel.add_theme_stylebox_override("panel", _panel(0.62))
-	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var grid := GridContainer.new()
-	grid.columns = 2
-	grid.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	grid.add_theme_constant_override("h_separation", 18)
-	grid.add_theme_constant_override("v_separation", 3)
-	for item: Array in _hint_rows():
-		grid.add_child(_text(item[0], 15, Color(0.95, 0.97, 1.0)))
-		grid.add_child(_text(item[1], 15, Color(0.70, 0.75, 0.81)))
-	var column := VBoxContainer.new()
-	column.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	column.add_theme_constant_override("separation", 8)
-	column.add_child(grid)
-	ServerList.button(column, Keys.name_of("inventory") + "   инвентарь и настройки", func() -> void: inventory.open(true), false)
-	panel.add_child(column)
-	panel.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT, Control.PRESET_MODE_MINSIZE, 28)
-	panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
-	return panel
+	var out := PanelContainer.new()
+	out.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	out.visible = inventory.hints_on or _full
+	if _full:
+		out.add_theme_stylebox_override("panel", _panel(0.94))
+		var parts := HBoxContainer.new()
+		parts.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		parts.add_theme_constant_override("separation", 36)
+		var columns := {}
+		for item: Array in _hint_rows():
+			if not columns.has(item[2]):
+				var column := VBoxContainer.new()
+				column.mouse_filter = Control.MOUSE_FILTER_IGNORE
+				column.add_theme_constant_override("separation", 7)
+				column.add_child(Sheet._text(item[2], 14, Sheet.DIM))
+				columns[item[2]] = column
+				parts.add_child(column)
+			var strip := Sheet.row(columns[item[2]], 10)
+			strip.add_child(Sheet.KeyLine.cap(item[0]))
+			strip.add_child(Sheet._text(item[1], 15, Sheet.INK))
+		out.add_child(parts)
+	else:
+		var plate := _panel(0.72)
+		plate.content_margin_top = 8
+		plate.content_margin_bottom = 8
+		out.add_theme_stylebox_override("panel", plate)
+		var strip := Sheet.row(out, 18)
+		for item: Array in [["interact", "действие"], ["server_list", "серверы"], ["places", "куда пойти"], ["tablet", "терминал"], ["inventory", "инвентарь"], ["toggle_hints", "все клавиши"]]:
+			var pair := Sheet.row(strip, 7)
+			pair.add_child(Sheet.KeyLine.cap(Keys.name_of(item[0])))
+			pair.add_child(Sheet._text(item[1], 14, Sheet.SOFT))
+	out.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_LEFT, Control.PRESET_MODE_MINSIZE, 24)
+	out.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	return out
 
 
 func _build_pause() -> Control:
 	var shade := ColorRect.new()
-	shade.color = Color(0.02, 0.025, 0.035, 0.45)
+	shade.color = Color(0.015, 0.018, 0.024, 0.50)
 	shade.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	shade.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var centre := CenterContainer.new()
@@ -418,9 +450,9 @@ func _build_pause() -> Control:
 	var column := VBoxContainer.new()
 	column.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	column.add_theme_constant_override("separation", 6)
-	var title := _text("Щёлкните или нажмите Enter, чтобы войти", 24, Color(0.96, 0.97, 1.0))
+	var title := _text("Щёлкните или нажмите Enter, чтобы войти", 20, Color(0.96, 0.97, 1.0))
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	var note := _text("Esc вернёт курсор в любой момент", 16, Color(0.70, 0.75, 0.81))
+	var note := _text("Esc вернёт курсор в любой момент", 15, Color(0.70, 0.75, 0.81))
 	note.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	column.add_child(title)
 	column.add_child(note)

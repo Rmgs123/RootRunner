@@ -29,7 +29,7 @@ var _card := VBoxContainer.new()
 var _card_view := ScrollContainer.new()
 var _insert: Button
 var _copy: Button
-var _foot: Label
+var _foot: KeyLine
 ## Строки списка: {kind: topic, card или back, id, title, command}.
 var _items: Array[Dictionary] = []
 var _marks: Array[PanelContainer] = []
@@ -71,9 +71,9 @@ func setup(who: Node, source: RefCounted) -> void:
 		_split.add_child(view)
 	_card_view.size_flags_stretch_ratio = 1.35
 	var tools := row(column)
-	_insert = button(tools, "Вставить в терминал", _put)
+	_insert = primary(button(tools, "Вставить в терминал", _put))
 	_copy = button(tools, "Скопировать", _copy_command)
-	_foot = line(column, 15, SOFT)
+	_foot = foot(column)
 
 
 func _ready() -> void:
@@ -123,7 +123,7 @@ func _leaving() -> void:
 
 func _say(words := "") -> void:
 	_foot.text = words if words else (Keys.name_of("toggle_hints") + "  вернуться к справочнику" if not keys else ("↑ ↓  выбрать    Enter  вставить    %s  закрыть" % Keys.name_of("toggle_hints") if docked else "↑ ↓  выбрать    Enter  открыть или вставить    Tab  кнопки    Esc  закрыть"))
-	_foot.add_theme_color_override("font_color", DONE if words else SOFT)
+	_foot.tone(DONE if words else DIM)
 	var some: bool = can_insert.call()
 	_insert.disabled = _shown.is_empty() or not some
 	_insert.text = "Вставить в терминал" if some else "Вставить: терминала нет"
@@ -215,8 +215,8 @@ func _draw_card() -> void:
 	if _shown.get("example", ""):
 		var card := PanelContainer.new()
 		var edge := _box(Color(0.075, 0.062, 0.040), 6, 12)
-		edge.border_width_left = 4
-		edge.border_color = AMBER
+		edge.set_border_width_all(1)
+		edge.border_color = AMBER * Color(1, 1, 1, 0.45)
 		card.add_theme_stylebox_override("panel", edge)
 		_card.add_child(card)
 		var inner := VBoxContainer.new()
@@ -237,7 +237,7 @@ func _part(title: String, text: String, color: Color) -> void:
 
 func _mono(text: String, size: int, color: Color) -> void:
 	var card := PanelContainer.new()
-	card.add_theme_stylebox_override("panel", _box(Color(0.012, 0.017, 0.024), 5, 12))
+	card.add_theme_stylebox_override("panel", _box(FIELD, 5, 12))
 	_card.add_child(card)
 	var label := line(card, size, color, text)
 	label.add_theme_font_override("font", Page.mono())

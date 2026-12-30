@@ -32,12 +32,12 @@ func setup(who: Node) -> void:
 	_what = line(column, 17, SOFT)
 	_bar.show_percentage = false
 	_bar.custom_minimum_size.y = 10
-	_bar.add_theme_stylebox_override("background", _box(Color(0.11, 0.15, 0.19), 4, 0))
+	_bar.add_theme_stylebox_override("background", _box(Color(0.145, 0.159, 0.181), 4, 0))
 	_bar.add_theme_stylebox_override("fill", _box(GO, 4, 0))
 	column.add_child(_bar)
 	_note = line(column, 15, AMBER)
 	var last := row(column)
-	_go = button(last, "", func() -> void: _act.call())
+	_go = primary(button(last, "", func() -> void: _act.call()))
 	_page = button(last, "Что нового", func() -> void: page_wanted.emit())
 	_later = button(last, "Позже", _back)
 
