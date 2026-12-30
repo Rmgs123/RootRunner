@@ -57,19 +57,66 @@ pub enum Fault {
     /// The request may or may not have been executed.
     #[error("no reply to the request")]
     NoReply,
+    #[error("directory is not empty")]
+    NotEmpty,
+    #[error("the file is in use")]
+    Busy,
+    #[error("the file is read-only")]
+    ReadOnly,
+    #[error("the entry changed before the operation")]
+    Changed,
     #[error("input or output error")]
     Io,
+}
+
+/// Observable state of one entry on disk without following symbolic links.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryInfo {
+    pub kind: EntryKind,
+    pub version: Option<FileVersion>,
+}
+
+impl EntryInfo {
+    fn from_meta(meta: &Meta) -> Self {
+        match meta.kind {
+            Kind::Directory => Self {
+                kind: EntryKind::Directory,
+                version: None,
+            },
+            Kind::Regular => Self {
+                kind: EntryKind::RegularFile,
+                version: Some(meta.version()),
+            },
+            Kind::Symlink => Self {
+                kind: EntryKind::Symlink {
+                    target_display: None,
+                },
+                version: None,
+            },
+            Kind::Other => Self {
+                kind: EntryKind::Unknown,
+                version: None,
+            },
+        }
+    }
 }
 
 impl From<Fault> for AdapterFailureKind {
     fn from(fault: Fault) -> Self {
         match fault {
             Fault::Disconnected => Self::Disconnected,
-            Fault::Denied | Fault::BadName | Fault::Unsupported => Self::PermissionDenied,
+            Fault::Denied | Fault::BadName | Fault::Unsupported | Fault::ReadOnly => {
+                Self::PermissionDenied
+            }
             Fault::NotDirectory | Fault::NotRegular | Fault::Symlink => Self::NotRegularFile,
             Fault::Exists => Self::DestinationVersionMismatch,
             Fault::NoSpace => Self::OutOfSpace,
-            Fault::Missing | Fault::NoReply | Fault::Io => Self::IoError,
+            Fault::Missing
+            | Fault::NoReply
+            | Fault::NotEmpty
+            | Fault::Busy
+            | Fault::Changed
+            | Fault::Io => Self::IoError,
         }
     }
 }
@@ -193,6 +240,30 @@ impl Root {
 
     async fn remove(&self, path: &RelPath) -> Result<(), Fault> {
         either!(Root, self, tree => tree.remove(path).await)
+    }
+
+    async fn mkdir(&self, path: &RelPath) -> Result<(), Fault> {
+        either!(Root, self, tree => tree.mkdir(path).await)
+    }
+
+    async fn touch(&self, path: &RelPath) -> Result<(), Fault> {
+        either!(Root, self, tree => tree.touch(path).await)
+    }
+
+    async fn rename_entry(&self, from: &RelPath, to: &RelPath) -> Result<(), Fault> {
+        either!(Root, self, tree => tree.rename_entry(from, to).await)
+    }
+
+    async fn remove_empty_dir(&self, path: &RelPath) -> Result<(), Fault> {
+        either!(Root, self, tree => tree.remove_empty_dir(path).await)
+    }
+
+    async fn remove_symlink(&self, path: &RelPath) -> Result<(), Fault> {
+        either!(Root, self, tree => tree.remove_symlink(path).await)
+    }
+
+    async fn remove_file_strict(&self, path: &RelPath) -> Result<(), Fault> {
+        either!(Root, self, tree => tree.remove_file_strict(path).await)
     }
 
     async fn free(&self, dir: &RelPath) -> Option<u64> {
@@ -527,5 +598,91 @@ impl Store {
             free,
             existing,
         ))
+    }
+
+    /// Inspects one entry without following symbolic links (refuses symlinked parent directories).
+    pub async fn stat_entry(
+        &self,
+        root: &RootId,
+        dir: &RelPath,
+        name: &RawName,
+    ) -> Result<Option<EntryInfo>, Fault> {
+        let place = self.root(self.0.attempt, root)?;
+        place.check_dir(dir).await?;
+        let path = dir.join(name.clone()).map_err(|_| Fault::BadName)?;
+        Ok(place.stat(&path).await?.map(|m| EntryInfo::from_meta(&m)))
+    }
+
+    /// Creates a new directory with the account's normal umask. Never overwrites an existing entry.
+    pub async fn mkdir(&self, root: &RootId, dir: &RelPath, name: &RawName) -> Result<(), Fault> {
+        let place = self.root(self.0.attempt, root)?;
+        place.check_dir(dir).await?;
+        let path = dir.join(name.clone()).map_err(|_| Fault::BadName)?;
+        place.mkdir(&path).await
+    }
+
+    /// Creates a new empty regular file with the account's normal umask. Never overwrites anything.
+    pub async fn touch(&self, root: &RootId, dir: &RelPath, name: &RawName) -> Result<(), Fault> {
+        let place = self.root(self.0.attempt, root)?;
+        place.check_dir(dir).await?;
+        let path = dir.join(name.clone()).map_err(|_| Fault::BadName)?;
+        place.touch(&path).await
+    }
+
+    /// Renames a file, directory, or symbolic link within `dir` without replacing any existing entry
+    /// and without following symbolic links.
+    pub async fn rename_entry(
+        &self,
+        root: &RootId,
+        dir: &RelPath,
+        from_name: &RawName,
+        to_name: &RawName,
+    ) -> Result<(), Fault> {
+        if from_name == to_name {
+            return Err(Fault::Exists);
+        }
+        let place = self.root(self.0.attempt, root)?;
+        place.check_dir(dir).await?;
+        let from = dir.join(from_name.clone()).map_err(|_| Fault::BadName)?;
+        let to = dir.join(to_name.clone()).map_err(|_| Fault::BadName)?;
+        place.rename_entry(&from, &to).await
+    }
+
+    /// Removes one entry after confirming its kind and (for regular files) version still match the
+    /// snapshot taken at confirmation time. Directories are only removed when empty; symlinks are
+    /// unlinked directly without following them.
+    pub async fn remove_entry(
+        &self,
+        root: &RootId,
+        dir: &RelPath,
+        name: &RawName,
+        expected_kind: &EntryKind,
+        expected_version: Option<&FileVersion>,
+    ) -> Result<(), Fault> {
+        let place = self.root(self.0.attempt, root)?;
+        place.check_dir(dir).await?;
+        let path = dir.join(name.clone()).map_err(|_| Fault::BadName)?;
+        let meta = place.stat(&path).await?.ok_or(Fault::Missing)?;
+        let kind_matches = matches!(
+            (meta.kind, expected_kind),
+            (Kind::Directory, EntryKind::Directory)
+                | (Kind::Regular, EntryKind::RegularFile)
+                | (Kind::Symlink, EntryKind::Symlink { .. })
+                | (Kind::Other, EntryKind::Unknown)
+        );
+        if !kind_matches {
+            return Err(Fault::Changed);
+        }
+        if meta.kind == Kind::Regular
+            && let Some(expected) = expected_version
+            && !expected.matches(&meta.version())
+        {
+            return Err(Fault::Changed);
+        }
+        match meta.kind {
+            Kind::Directory => place.remove_empty_dir(&path).await,
+            Kind::Symlink => place.remove_symlink(&path).await,
+            Kind::Regular | Kind::Other => place.remove_file_strict(&path).await,
+        }
     }
 }

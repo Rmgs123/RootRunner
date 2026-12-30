@@ -280,6 +280,178 @@ impl Tree {
         }
     }
 
+    async fn is_full(&self, dir: &RelPath) -> bool {
+        let session = self.session();
+        if !session.statvfs {
+            return false;
+        }
+        let Ok(stats) = session.raw.statvfs(self.path(dir)).await else {
+            return false;
+        };
+        let no_blocks = stats.blocks_avail == 0;
+        let no_inodes = stats.inodes > 0 && stats.inodes_avail == 0;
+        no_blocks || no_inodes
+    }
+
+    async fn dir_has_entries(&self, dir: &RelPath) -> Result<bool, Fault> {
+        let session = self.session();
+        let opened = session
+            .check(session.raw.opendir(self.path(dir)).await)
+            .await?;
+        let handle = Handle {
+            sftp: self.sftp.clone(),
+            raw: opened.handle,
+        };
+        loop {
+            match session.raw.readdir(handle.raw.clone()).await {
+                Ok(names) if names.files.is_empty() => return Ok(false),
+                Ok(names) => {
+                    if names
+                        .files
+                        .iter()
+                        .any(|item| !matches!(item.filename.as_bytes(), b"." | b".."))
+                    {
+                        return Ok(true);
+                    }
+                }
+                Err(error) if is_status(&error, StatusCode::Eof) => return Ok(false),
+                Err(error) => return Err(session.fault(error).await),
+            }
+        }
+    }
+
+    pub(super) async fn mkdir(&self, path: &RelPath) -> Result<(), Fault> {
+        if path.is_root() {
+            return Err(Fault::BadName);
+        }
+        let session = self.session();
+        // Empty attributes let OpenSSH apply 0777 & ~umask.
+        let result = session
+            .raw
+            .mkdir(self.path(path), FileAttributes::empty())
+            .await;
+        match session.check(result).await {
+            Ok(_) => Ok(()),
+            Err(Fault::Io) => {
+                if matches!(self.stat(path).await, Ok(Some(_))) {
+                    return Err(Fault::Exists);
+                }
+                if let Some(dir) = path.parent()
+                    && self.is_full(&dir).await
+                {
+                    return Err(Fault::NoSpace);
+                }
+                Err(Fault::Io)
+            }
+            Err(fault) => Err(fault),
+        }
+    }
+
+    pub(super) async fn touch(&self, path: &RelPath) -> Result<(), Fault> {
+        if path.is_root() {
+            return Err(Fault::BadName);
+        }
+        let session = self.session();
+        // Empty attributes let OpenSSH apply 0666 & ~umask (unlike private 0600 copy temp files).
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+        let result = session
+            .raw
+            .open(self.path(path), flags, FileAttributes::empty())
+            .await;
+        match session.check(result).await {
+            Ok(opened) => {
+                let _ = session.raw.close(opened.handle).await;
+                Ok(())
+            }
+            Err(Fault::Io) => {
+                if matches!(self.stat(path).await, Ok(Some(_))) {
+                    return Err(Fault::Exists);
+                }
+                if let Some(dir) = path.parent()
+                    && self.is_full(&dir).await
+                {
+                    return Err(Fault::NoSpace);
+                }
+                Err(Fault::Io)
+            }
+            Err(fault) => Err(fault),
+        }
+    }
+
+    pub(super) async fn rename_entry(&self, from: &RelPath, to: &RelPath) -> Result<(), Fault> {
+        if from.is_root() || to.is_root() {
+            return Err(Fault::BadName);
+        }
+        // Pre-check with lstat: OpenSSH v3 rename falls back to stat() for non-regular
+        // sources and would otherwise overwrite a dangling symlink at `to`.
+        let (src, dst) = tokio::join!(self.stat(from), self.stat(to));
+        if src?.is_none() {
+            return Err(Fault::Missing);
+        }
+        if dst?.is_some() {
+            return Err(Fault::Exists);
+        }
+        let session = self.session();
+        let result = session.raw.rename(self.path(from), self.path(to)).await;
+        match session.check(result).await {
+            Ok(_) => Ok(()),
+            Err(Fault::Io) => {
+                if matches!(self.stat(to).await, Ok(Some(_))) {
+                    return Err(Fault::Exists);
+                }
+                if matches!(self.stat(from).await, Ok(None)) {
+                    return Err(Fault::Missing);
+                }
+                if let Some(dir) = to.parent()
+                    && self.is_full(&dir).await
+                {
+                    return Err(Fault::NoSpace);
+                }
+                Err(Fault::Io)
+            }
+            Err(fault) => Err(fault),
+        }
+    }
+
+    pub(super) async fn remove_empty_dir(&self, path: &RelPath) -> Result<(), Fault> {
+        if path.is_root() {
+            return Err(Fault::BadName);
+        }
+        let session = self.session();
+        match session
+            .check(session.raw.rmdir(self.path(path)).await)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(Fault::Io) => match self.dir_has_entries(path).await {
+                Ok(true) => Err(Fault::NotEmpty),
+                Ok(false) => match self.stat(path).await {
+                    Ok(None) => Err(Fault::Missing),
+                    Ok(Some(meta)) if meta.kind != Kind::Directory => Err(Fault::NotDirectory),
+                    _ => Err(Fault::Io),
+                },
+                Err(Fault::Denied) => Err(Fault::Denied),
+                Err(_) => Err(Fault::Io),
+            },
+            Err(fault) => Err(fault),
+        }
+    }
+
+    pub(super) async fn remove_symlink(&self, path: &RelPath) -> Result<(), Fault> {
+        self.remove_file_strict(path).await
+    }
+
+    pub(super) async fn remove_file_strict(&self, path: &RelPath) -> Result<(), Fault> {
+        if path.is_root() {
+            return Err(Fault::BadName);
+        }
+        let session = self.session();
+        session
+            .check(session.raw.remove(self.path(path)).await)
+            .await
+            .map(|_| ())
+    }
+
     pub(super) async fn free(&self, dir: &RelPath) -> Option<u64> {
         let session = self.session();
         if !session.statvfs {

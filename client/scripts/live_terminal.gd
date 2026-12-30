@@ -25,6 +25,8 @@ var pasting := 0
 
 ## Экран открыт вблизи: здесь важен отклик. Остальные подождут кадр-другой.
 var near := false
+## Сюда уже печатали. Такой терминал чужой показ с монитора не вытесняет.
+var used := false
 
 ## Кадр, в котором уже читали какой-нибудь дальний терминал.
 static var _busy := -1
@@ -54,6 +56,7 @@ func start() -> bool:
 	if term:
 		_core.api.terminal_close(term)
 	term = opened
+	used = false
 	pasting = 0
 	_revision = -1
 	_read()
@@ -71,6 +74,10 @@ func title() -> String:
 
 func accepts() -> bool:
 	return state.get("alive", false)
+
+
+func lit() -> bool:
+	return accepts()
 
 
 ## Что случилось с оболочкой. Пусто, пока она работает.
@@ -122,16 +129,19 @@ func _read() -> void:
 
 
 func type(text: String) -> void:
+	used = true
 	_core.api.terminal_text(term, text)
 
 
 ## code — имя клавиши или один знак. mods: 1 — Shift, 2 — Alt, 4 — Ctrl.
 func press(code: String, mods := 0) -> void:
+	used = true
 	_core.api.terminal_key(term, code, mods)
 
 
 ## Одна строка уходит сразу и без Enter. Остальное ждёт confirm().
 func paste(text: String) -> bool:
+	used = true
 	var plan: Dictionary = _core.api.terminal_paste(term, text)
 	pasting = plan.lines if plan.ok and plan.confirm else 0
 	changed.emit()

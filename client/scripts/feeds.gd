@@ -21,6 +21,7 @@ const Hub := preload("res://scripts/hub.gd")
 const Widget := preload("res://scripts/widgets/widget.gd")
 const Terminal := preload("res://scripts/terminal.gd")
 const LiveTerminal := preload("res://scripts/live_terminal.gd")
+const Shown := preload("res://scripts/shown.gd")
 
 const OFF := "off"
 const OVERVIEW := "overview"
@@ -46,6 +47,30 @@ var terminals: Array[RefCounted] = []
 ## Источник настоящих сведений. Назначается до open().
 var core: RefCounted
 var link: RefCounted
+
+## Сообщение для пользователя.
+signal said(text: String)
+
+## Сколько своих экранов можно показывать разом.
+const MOST_SHARED := 4
+## Личный экран: его не показывают и чужим не занимают.
+const OWN := "tablet"
+
+## Комната, где стоит человек, как в crowd.gd. Пусто — он не в мире этого сервера, и показывать некому.
+var place := "":
+	set(value):
+		if value != place:
+			place = value
+			_keep_shares()
+			_on_shows(record.get("id", ""))
+## Чужие экраны этой комнаты: источник → Shown.
+var shown := {}
+## Свои терминалы, которые видят другие: экран → {feed, term, place}.
+var shared := {}
+## Экран → чужой показ, вместо которого человек выбрал своё.
+var _refused := {}
+## Экран → что на нём было до выключения.
+var _before := {}
 
 ## Можно ли менять проекты на этом сервере.
 var editable := false
@@ -76,6 +101,7 @@ func open(entry: Dictionary, words: String) -> void:
 		core.room_changed.connect(_on_room)
 		core.lost.connect(_on_lost)
 		core.reading_changed.connect(_on_reading)
+		core.shows_changed.connect(_on_shows)
 		core.control_answered.connect(func(data: Dictionary) -> void:
 			if data.id == record.id:
 				controlled.emit(data.serial, data.done, data.data))
@@ -231,6 +257,8 @@ func items() -> Array[Dictionary]:
 			out.append({"id": "files:" + item.name, "title": ("Файлы " if live() else "Папки ") + item.name})
 	for terminal in terminals:
 		out.append({"id": terminal.id, "title": terminal.title()})
+	for one: String in shown:
+		out.append({"id": one, "title": shown[one].title()})
 	for item in goods:
 		if item.source:
 			out.append({"id": "widget:" + item.id, "title": name_of(item.source)})
@@ -259,7 +287,7 @@ func terminal(feed: String) -> RefCounted:
 	for item in terminals:
 		if item.id == feed:
 			return item
-	return null
+	return shown.get(feed)
 
 
 ## Какие программы можно открыть в новом терминале.
@@ -289,7 +317,7 @@ func start(program := "shell", project_name := "") -> String:
 
 func close(feed: String) -> void:
 	var item := terminal(feed)
-	if item == null:
+	if not item in terminals:
 		return
 	terminals.erase(item)
 	if live():
@@ -303,6 +331,9 @@ func close(feed: String) -> void:
 ## Что показывает экран. Источник, которого больше нет, выключает экран.
 func on(screen: String) -> String:
 	var feed: String = _shown.get(screen, "")
+	var guest := guest_of(screen)
+	if guest and _refused.get(screen) != guest and not _working(feed):
+		return guest
 	# Экран подключённого предмета сам показывает свой источник, пока человек не выбрал другое.
 	if feed.is_empty():
 		var item := good(screen.get_slice(":", 1).get_slice("/", 0)) if screen.begins_with("item:") else {}
@@ -311,8 +342,151 @@ func on(screen: String) -> String:
 
 
 func show(screen: String, feed: String) -> void:
-	_shown[screen] = feed
+	var guest := guest_of(screen)
+	if feed == guest:
+		_refused.erase(screen)
+		if _working(_shown.get(screen, "")):
+			_shown[screen] = OFF
+	else:
+		if guest:
+			_refused[screen] = guest
+		_shown[screen] = feed
 	arranged.emit()
+
+
+# --- Питание и показ
+
+## Чужой показ на этом мониторе или пусто. Из двух остаётся тот, кто вошёл на сервер раньше.
+func guest_of(screen: String) -> String:
+	var best := ""
+	if screen != OWN and not shared.has(screen):
+		for one: String in shown:
+			if shown[one].screen == screen and (best.is_empty() or shown[one].by < shown[best].by):
+				best = one
+	return best
+
+
+## Свой терминал, в котором уже работали.
+func _working(feed: String) -> bool:
+	var item := terminal(feed)
+	return item is LiveTerminal and item.used and item.accepts()
+
+
+## На экране своя работающая оболочка: выключение её завершит.
+func running(screen: String) -> bool:
+	var item := terminal(on(screen))
+	return item in terminals and (not live() or item.accepts())
+
+
+## Горит ли экран: пустой и остановленный включают той же кнопкой.
+func lit(screen: String) -> bool:
+	var feed := on(screen)
+	return feed != OFF and (not terminal(feed) in terminals or running(screen))
+
+
+## Кнопка питания. Выключение закрывает оболочку, включение открывает новую или возвращает прежнюю картинку.
+## Возвращает причину отказа или пусто.
+func power(screen: String) -> String:
+	var feed := on(screen)
+	if running(screen):
+		_before.erase(screen)
+		close(feed)
+		return ""
+	if lit(screen):
+		_before[screen] = feed
+		show(screen, OFF)
+		return ""
+	var item := terminal(feed)
+	if item in terminals:
+		return "" if item.start() else "Не включается: нет соединения с сервером"
+	var last: String = _before.get(screen, "")
+	_before.erase(screen)
+	if last.is_empty() or not has(last):
+		last = start("shell", place.trim_prefix("project:") if place.begins_with("project:") else "")
+		if last.is_empty():
+			return "Не включается: нет соединения или терминалов уже слишком много"
+	show(screen, last)
+	return ""
+
+
+## Кнопка показа. Возвращает причину отказа или пусто.
+func share(screen: String) -> String:
+	if shared.has(screen):
+		_unshare(screen)
+		arranged.emit()
+		return ""
+	var item := terminal(on(screen))
+	if item is Shown:
+		return "Этот экран уже показывает %s" % item.owner
+	if not live():
+		return "В учебном режиме показывать некому"
+	if place.is_empty() or screen == OWN:
+		return "Показывать можно в комнатах сервера, где стоит пакет RootRunner"
+	if not item is LiveTerminal or not item.accepts():
+		return "Показать можно работающий терминал. Остальное на экранах все видят и так"
+	if shared.size() >= MOST_SHARED:
+		return "Показывать можно не больше %d экранов сразу" % MOST_SHARED
+	if not core.api.show_start(record.id, screen, place, item.term):
+		return "Показ не начался: нет связи с общим миром"
+	shared[screen] = {"feed": item.id, "term": item.term, "place": place}
+	arranged.emit()
+	return ""
+
+
+## Видят ли этот источник другие.
+func is_shared(feed: String) -> bool:
+	return shared.values().any(func(one: Dictionary) -> bool: return one.feed == feed)
+
+
+## Сколько человек стоит в комнатах, где висят ваши экраны.
+func watchers() -> int:
+	var places := shared.values().map(func(one: Dictionary) -> String: return one.place)
+	return core.api.people(record.id).people.filter(func(person: Dictionary) -> bool: return not person.you and person.place in places).size() if shared else 0
+
+
+func _unshare(screen: String) -> void:
+	shared.erase(screen)
+	core.api.show_stop(record.id, screen)
+
+
+## Показ относится к одной оболочке на одном мониторе. Сменили картинку, закрыли терминал, убрали предмет или ушли с сервера — он закончен.
+func _keep_shares() -> void:
+	for screen: String in shared.keys():
+		var one: Dictionary = shared[screen]
+		var item := terminal(one.feed)
+		if place.is_empty() or item == null or not item.accepts() or item.term != one.term or _shown.get(screen) != one.feed or (screen.begins_with("item:") and good(screen.get_slice(":", 1).get_slice("/", 0)).is_empty()):
+			_unshare(screen)
+			said.emit("Показ экрана закончен")
+			arranged.emit()
+
+
+func _on_shows(id: String) -> void:
+	if not live() or id != record.get("id", ""):
+		return
+	var now := {}
+	var moved := false
+	for data: Dictionary in core.api.shows(id) if place else []:
+		if data.place != place:
+			continue
+		var key := "show:%d/%s" % [data.by, data.screen]
+		now[key] = true
+		if not shown.has(key):
+			var one := Shown.new()
+			shown[key] = one
+			one.setup(core, record, data, key)
+			one.changed.connect(changed.emit.bind(key))
+			said.emit("%s показывает свой экран" % one.owner)
+			moved = true
+		shown[key].hear(data)
+	for key: String in shown.keys():
+		if not now.has(key):
+			shown.erase(key)
+			for screen: String in _refused.keys():
+				if _refused[screen] == key:
+					_refused.erase(screen)
+			moved = true
+	if moved:
+		arranged.emit()
 
 
 ## Первая раскладка комнаты: экран → источник или [программа, проект] для нового терминала.
@@ -351,6 +525,10 @@ func revive() -> void:
 func tick(dt: float) -> void:
 	for item in terminals:
 		item.tick(dt)
+	for one: Shown in shown.values():
+		one.tick(dt)
+	if shared:
+		_keep_shares()
 
 
 # --- Предметы комнат

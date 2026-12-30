@@ -101,6 +101,10 @@ pub struct Server {
     /// Время последнего удачного входа, секунды UTC. 0 — входа не было.
     #[serde(default)]
     pub checked_at: i64,
+    #[serde(default)]
+    pub ai: bool,
+    #[serde(default)]
+    pub about: String,
 }
 
 impl Server {
@@ -172,6 +176,10 @@ pub struct Store {
     servers: Vec<Server>,
 }
 
+fn blocked(path: &FilePath, id: u64) -> PathBuf {
+    path.with_file_name(format!("ai-{id}.disabled"))
+}
+
 impl Store {
     /// Повреждённый файл не перезаписывается: пользователь может его починить или убрать сам.
     pub fn open(dir: &FilePath) -> Result<Self, String> {
@@ -198,18 +206,34 @@ impl Store {
         let unique = saved.servers.iter().enumerate().all(|(k, s)| {
             s.id > 0 && s.id < saved.next && !saved.servers[..k].iter().any(|o| o.id == s.id)
         });
-        if saved.schema != SCHEMA || !unique {
+        let valid = saved.servers.len() <= MOST_SERVERS
+            && saved.servers.iter().all(|s| {
+                s.via.len() <= MOST_HOPS
+                    && s.about.len() <= 2048
+                    && s.node.check(!s.via.is_empty()).is_ok()
+                    && s.via.iter().all(|n| n.check(false).is_ok())
+            });
+        if saved.schema != SCHEMA || !unique || !valid || saved.next == 0 || saved.next == u64::MAX
+        {
             return Err("файл со списком серверов в неизвестном формате".into());
         }
         self.next = saved.next;
         self.servers = saved.servers;
+        for server in &mut self.servers {
+            if server.ai && !matches!(blocked(&self.path, server.id).try_exists(), Ok(false)) {
+                server.ai = false;
+            }
+        }
         Ok(true)
     }
 
     /// Список мог поменять второй запущенный RootRunner. Правда — список стал другим.
     pub fn refresh(&mut self) -> bool {
         let old = self.servers.clone();
-        self.load().is_ok() && self.servers != old
+        if !matches!(self.load(), Ok(true)) {
+            self.servers.clear();
+        }
+        self.servers != old
     }
 
     /// Правка идёт поверх того, что сейчас на диске, и одна за раз: программу могли запустить дважды.
@@ -274,9 +298,26 @@ impl Store {
         })
     }
 
+    // Отзыв уже исполнен в памяти. Если замена JSON сорвётся (или процесс
+    // оборвётся), старый флажок не должен открыть сервер при следующем запуске.
+    // Снять запрет может только новое явное разрешение после успешной записи.
+    fn block(&self, id: u64) -> Result<(), &'static str> {
+        if self.find(id).is_some_and(|s| s.ai) {
+            fs::File::create(blocked(&self.path, id))
+                .and_then(|f| f.sync_all())
+                .map_err(|_| "Доступ закрыт до выхода. Не удалось записать запрет на диск")?;
+        }
+        Ok(())
+    }
+
     /// Новая запись при id = 0, иначе замена существующей.
     /// Отпечаток остаётся, только пока адрес и порт узла прежние.
     pub fn save(&mut self, mut server: Server) -> Result<u64, Refusal> {
+        self.block(server.id).map_err(|text| Refusal {
+            field: "id",
+            hop: 0,
+            text,
+        })?;
         let hops = server.via.len();
         if hops > MOST_HOPS {
             return Err(Refusal {
@@ -335,6 +376,8 @@ impl Store {
                 .map(|n| n.fingerprint.clone())
                 .unwrap_or_default();
         }
+        server.ai = false;
+        server.about = old.as_ref().map(|s| s.about.clone()).unwrap_or_default();
         server.checked_at = old
             .as_ref()
             .filter(|s| s.node.host == server.node.host && s.node.port == server.node.port)
@@ -364,7 +407,7 @@ impl Store {
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
-        let Ok(_turn) = self.begin() else {
+        let Ok(_turn) = self.block(id).and_then(|_| self.begin()) else {
             return false;
         };
         self.find(id).is_some()
@@ -380,14 +423,46 @@ impl Store {
             Some((node.host.clone(), node.port))
         };
         let seen = place(self);
-        let Ok(_turn) = self.begin() else {
+        let Ok(_turn) = self.block(id).and_then(|_| self.begin()) else {
             return false;
         };
         seen.is_some()
             && seen == place(self)
             && self.change(id, |s| {
+                s.ai = false;
                 s.hop_mut(hop).map(|n| n.fingerprint = fingerprint.into())
             })
+    }
+
+    /// Не выдаём доступ по старой карточке после внешней замены адреса или маршрута.
+    pub fn access(&mut self, id: u64, on: bool, about: Option<String>) -> Result<(), &'static str> {
+        let before = self.find(id).cloned().ok_or("Запись сервера исчезла")?;
+        self.block(id)?;
+        let _turn = self.begin()?;
+        let Some(now) = self.find(id) else {
+            return Err(FAILED);
+        };
+        if now.profile() != before.profile() || now.name != before.name || now.about != before.about
+        {
+            return Err("Запись изменилась. Проверьте сервер и повторите выбор");
+        }
+        if self.change(id, |s| {
+            s.ai = on;
+            if let Some(text) = &about {
+                s.about.clone_from(text);
+            }
+            Some(())
+        }) {
+            if on
+                && let Err(e) = fs::remove_file(blocked(&self.path, id))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(FAILED);
+            }
+            Ok(())
+        } else {
+            Err(FAILED)
+        }
     }
 
     pub fn checked(&mut self, id: u64, at: i64) -> bool {
@@ -469,6 +544,8 @@ mod tests {
             node: node(host),
             via: vec![],
             checked_at: 7,
+            ai: false,
+            about: String::new(),
         }
     }
 

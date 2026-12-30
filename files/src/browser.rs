@@ -575,6 +575,13 @@ impl BoundedDirCache {
         self.map.get(key)
     }
 
+    fn remove(&mut self, key: &CacheKey) {
+        if let Some(old) = self.map.remove(key) {
+            self.total_entries = self.total_entries.saturating_sub(old.entries.len());
+            self.order.retain(|k| k != key);
+        }
+    }
+
     fn clear_for_attempt(&mut self, attempt: AttemptId) {
         self.order.retain(|k| k.attempt != attempt);
         self.map.retain(|k, _| k.attempt != attempt);
@@ -717,6 +724,80 @@ impl FilePane {
     /// Position of the cursor in the current visible order.
     pub fn cursor_index(&self) -> Option<usize> {
         self.visible_position(self.cursor.as_ref()?)
+    }
+
+    /// Requests that the next directory refresh places the cursor on `name` once loaded.
+    pub fn set_pending_cursor(&mut self, name: RawName) {
+        self.pending_cursor_restore = Some(name);
+    }
+
+    /// Removes the current directory from the back-navigation cache so post-mutation
+    /// refreshes never serve a stale pre-change snapshot.
+    pub fn invalidate_current_cache(&mut self) {
+        if let Some(loc) = &self.location {
+            let key = CacheKey {
+                attempt: loc.attempt,
+                project: loc.root.project.clone(),
+                root: loc.root.id.clone(),
+                path: loc.path.clone(),
+            };
+            self.cache.remove(&key);
+        }
+    }
+
+    /// Clears selection without resetting a scheduled `pending_cursor_restore`.
+    pub fn clear_selection_keep_pending_cursor(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+        self.clear_preview();
+    }
+
+    /// Picks the surviving neighbor visible entry after removing `removed`,
+    /// preferring the entry immediately following the first removed visible row,
+    /// or the one immediately preceding it if removing through the end.
+    pub fn neighbor_after_removing(&self, removed: &BTreeSet<RawName>) -> Option<RawName> {
+        if removed.is_empty() || self.visible_indices.is_empty() {
+            return None;
+        }
+        let first_pos = self
+            .visible_indices
+            .iter()
+            .position(|&idx| removed.contains(&self.entries[idx].entry.name))?;
+        for &idx in &self.visible_indices[first_pos..] {
+            let name = &self.entries[idx].entry.name;
+            if !removed.contains(name) {
+                return Some(name.clone());
+            }
+        }
+        for &idx in self.visible_indices[..first_pos].iter().rev() {
+            let name = &self.entries[idx].entry.name;
+            if !removed.contains(name) {
+                return Some(name.clone());
+            }
+        }
+        None
+    }
+
+    /// Returns the currently selected names in visible pane order, followed by any
+    /// selected names currently hidden by filter/dotfile rules.
+    pub fn ordered_selected_names(&self) -> Vec<RawName> {
+        if self.selected.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.selected.len());
+        let mut seen = BTreeSet::new();
+        for &idx in &self.visible_indices {
+            let name = &self.entries[idx].entry.name;
+            if self.selected.contains(name) && seen.insert(name.clone()) {
+                out.push(name.clone());
+            }
+        }
+        for name in &self.selected {
+            if !seen.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        out
     }
 
     pub fn visible_name(&self, index: usize) -> Option<&RawName> {
@@ -1625,7 +1706,7 @@ impl FilePane {
         );
     }
 
-    fn visible_position(&self, name: &RawName) -> Option<usize> {
+    pub fn visible_position(&self, name: &RawName) -> Option<usize> {
         let &target_idx = self.name_to_entry.get(name)?;
         self.visible_indices
             .iter()

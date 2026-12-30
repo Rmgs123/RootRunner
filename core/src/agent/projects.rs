@@ -99,8 +99,25 @@ fn described(name: &str, room: &str, path: &str, bare: bool) -> bool {
 }
 
 impl ProjectEdit {
+    // SaveProject v1: a leading NUL in the request name tags a conditional
+    // insert. It is not a legal token. An older reader therefore rejects the
+    // operation instead of performing an upsert. Never store or echo the tag.
+    const CREATE: char = '\0';
+
+    pub fn create_only(mut self) -> Self {
+        self.name.insert(0, Self::CREATE);
+        self
+    }
+
+    fn target(&self) -> (&str, bool) {
+        match self.name.strip_prefix(Self::CREATE) {
+            Some(name) => (name, true),
+            None => (&self.name, false),
+        }
+    }
+
     pub fn valid(&self) -> bool {
-        described(&self.name, &self.room, &self.path, self.bare)
+        described(self.target().0, &self.room, &self.path, self.bare)
     }
 }
 
@@ -165,11 +182,21 @@ impl Agent {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (name, create) = edit.target();
         let others: usize = tx.query_row(
             "SELECT COUNT(*) FROM projects WHERE name<>?1",
-            [&edit.name],
+            [name],
             |row| row.get(0),
         )?;
+        if create
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE name=?1)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(Error::Conflict);
+        }
         if others >= MAX_PROJECTS {
             return Err(Error::Full);
         }
@@ -177,7 +204,7 @@ impl Agent {
             "INSERT INTO projects(name,room,floor,path,bare) VALUES (?1,?2,?3,?4,?5)
              ON CONFLICT(name) DO UPDATE
              SET room=excluded.room, floor=excluded.floor, path=excluded.path, bare=excluded.bare",
-            params![edit.name, edit.room, edit.floor, edit.path, edit.bare],
+            params![name, edit.room, edit.floor, edit.path, edit.bare],
         )?;
         tx.commit()?;
         Ok(())
@@ -212,4 +239,111 @@ fn found(rows: usize) -> Result<(), Error> {
         return Err(Error::Missing);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Version;
+
+    #[test]
+    fn concurrent_creates_do_not_rename_the_winner() {
+        let version = || Version::parse("0.5.0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let mut reader = Agent::create(&path, version()).unwrap();
+        let editor = reader
+            .join(&version(), Some((1, Access::EditLayout)))
+            .unwrap();
+        let edit = ProjectEdit {
+            name: "shop".into(),
+            room: "A".into(),
+            floor: 1,
+            path: String::new(),
+            bare: true,
+        };
+        let request = edit.clone().create_only();
+        assert!(!token(&request.name));
+        assert!(!request.clone().create_only().valid());
+        let wire = serde_json::to_string(&request).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let write = |room: &str| {
+            let mut agent = Agent::open(&path, version()).unwrap();
+            let member = agent
+                .join(&version(), Some((2, Access::EditLayout)))
+                .unwrap();
+            let mut new: ProjectEdit = serde_json::from_str(&wire).unwrap();
+            new.room = room.to_owned();
+            barrier.wait();
+            agent.save_project(&member, &new)
+        };
+        let winner = std::thread::scope(|s| {
+            let a = s.spawn(|| write("A"));
+            let b = s.spawn(|| write("B"));
+            match (a.join().unwrap(), b.join().unwrap()) {
+                (Ok(()), Err(Error::Conflict)) => "A",
+                (Err(Error::Conflict), Ok(())) => "B",
+                other => panic!("unexpected results: {other:?}"),
+            }
+        });
+        let saved = reader.projects(&editor).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "shop");
+        assert_eq!(saved[0].room, winner);
+        reader
+            .save_project(
+                &editor,
+                &ProjectEdit {
+                    room: "C".into(),
+                    ..edit
+                },
+            )
+            .unwrap();
+        assert_eq!(reader.projects(&editor).unwrap()[0].room, "C");
+    }
+
+    #[tokio::test]
+    async fn create_conflict_round_trips_over_agent_protocol() {
+        use crate::agent::{
+            Service,
+            wire::{self, Refusal, Request, Response},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = Agent::create(&dir.path().join("test.db"), Version::new(0, 5, 0)).unwrap();
+        let service = Service::new(db);
+        let (mut client, server) = tokio::io::duplex(128);
+        let task =
+            tokio::spawn(
+                async move { service.serve(server, Some((42, Access::EditLayout))).await },
+            );
+        let hello = Request::Hello {
+            release: "0.5.0".into(),
+        };
+        assert!(matches!(
+            wire::exchange(&mut client, &hello).await.unwrap(),
+            Response::Welcome { editable: true, .. }
+        ));
+        let save = Request::SaveProject {
+            project: ProjectEdit {
+                name: "shop".into(),
+                room: "Кухня".into(),
+                floor: 0,
+                path: String::new(),
+                bare: true,
+            }
+            .create_only(),
+        };
+        assert!(matches!(
+            wire::exchange(&mut client, &save).await.unwrap(),
+            Response::Done
+        ));
+        assert!(matches!(
+            wire::exchange(&mut client, &save).await.unwrap(),
+            Response::Refused {
+                reason: Refusal::Conflict
+            }
+        ));
+        drop(client);
+        let _ = task.await.unwrap();
+    }
 }

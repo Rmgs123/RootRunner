@@ -71,6 +71,8 @@ var people := PeoplePanel.new()
 var racks := RackPanel.new()
 ## Вопрос при закрытии окна, пока идёт копирование.
 var farewell := Farewell.new()
+var access := preload("res://scripts/access_panel.gd").new()
+var leave := preload("res://scripts/leave_panel.gd").new()
 
 var _hints: PanelContainer
 var _pause: Control
@@ -78,6 +80,9 @@ var _toast: Label
 var _tween: Tween
 var _where: Label
 var _note: Label
+## Напоминание, что ваши экраны видят другие.
+var _air: PanelContainer
+var _air_text: Label
 var _prompt: PanelContainer
 var _prompt_title: Label
 var _prompt_note: Label
@@ -141,6 +146,8 @@ func bind(player: Node, hub: RefCounted, link: RefCounted, path: RefCounted) -> 
 	racks.setup(player)
 	racks.help_requested.connect(func(query: String) -> void: handbook.show_book(false, "rack", query))
 	farewell.setup(player, core)
+	access.setup(player)
+	leave.setup(player)
 	key.setup(player, core)
 	secret.setup(player)
 	login.setup(core, link, hub, key, secret)
@@ -152,7 +159,7 @@ func bind(player: Node, hub: RefCounted, link: RefCounted, path: RefCounted) -> 
 	handbook.beside = func() -> bool: return screen.visible
 	handbook.keys_taken.connect(func(_on: bool) -> void: _share())
 	# Порядок важен: кто добавлен позже, тот первым получает клавиши.
-	_layers = [list, places, shelf, sources, limit, breaker, journal, route, wheel, screen, wardrobe, form, install, inventory, handbook, files, project, people, racks, key, secret, farewell]
+	_layers = [list, places, shelf, sources, limit, breaker, journal, route, wheel, screen, wardrobe, form, install, inventory, handbook, files, project, people, racks, key, secret, farewell, access, leave]
 	for layer in _layers:
 		add_child(layer)
 		layer.visibility_changed.connect(_share)
@@ -180,13 +187,14 @@ func _share() -> void:
 		handbook.open(false)
 	var beside: bool = handbook.visible and handbook.docked
 	# Пока решают, закрывать ли программу, клавиши принадлежат только этому вопросу.
+	var top: Control = leave if leave.visible else (access if access.visible else farewell)
 	for layer in _layers:
-		layer.set_process_input(layer == farewell or not farewell.visible)
-	panel.set_process_input(not farewell.visible)
+		layer.set_process_input(layer == top or not top.visible)
+	panel.set_process_input(not top.visible)
 	# Крупный экран читает клавиши раньше полей ввода, поэтому на время уступает их тому, кто открыт поверх.
-	screen.set_process_input(not (farewell.visible or key.visible or secret.visible or form.visible or install.visible or inventory.visible or (handbook.visible and handbook.keys)))
+	screen.set_process_input(not (top.visible or key.visible or secret.visible or form.visible or install.visible or inventory.visible or (handbook.visible and handbook.keys)))
 	# Журнал остаётся открытым, пока восстанавливают связь, но букв пароля не берёт.
-	journal.set_process_input(not (farewell.visible or key.visible or secret.visible))
+	journal.set_process_input(not (top.visible or key.visible or secret.visible))
 	var free := Handbook.DOCK if beside else 0.0
 	if "dock" in screen:
 		screen.set("dock", free)
@@ -282,6 +290,29 @@ func _tag() -> void:
 	panel.position = Vector2(28, 20)
 	panel.add_child(row)
 	add_child(panel)
+
+
+	_air = PanelContainer.new()
+	var warm := _panel(0.95)
+	warm.bg_color = Color(1.0, 0.70, 0.32)
+	warm.content_margin_top = 7
+	warm.content_margin_bottom = 7
+	_air.add_theme_stylebox_override("panel", warm)
+	_air.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_air.position = Vector2(28, 64)
+	_air.visible = false
+	_air_text = _text("", 16, Color(0.06, 0.05, 0.03))
+	_air_text.remove_theme_color_override("font_shadow_color")
+	_air.add_child(_air_text)
+	add_child(_air)
+
+
+## count — сколько своих экранов показано, near — сколько людей в тех же комнатах.
+func on_air(count: int, near: int) -> void:
+	_air.visible = count > 0
+	if count:
+		_air_text.text = ("Ваш экран видят другие" if count == 1 else "Другие видят ваши экраны: %d" % count) + (" · рядом %d" % near if near else " · рядом никого")
+		_air.reset_size()
 
 
 func _build_prompt() -> void:

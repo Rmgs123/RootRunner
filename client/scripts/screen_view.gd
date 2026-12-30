@@ -42,6 +42,10 @@ var _resume := false
 var _typed := -100000
 var _panel: PanelContainer
 var _side: VBoxContainer
+var _power: Button
+var _share: Button
+## Кнопку питания нажали один раз, до этого времени ждём второго.
+var _sure := 0
 var _ask: PanelContainer
 var _ask_text: Label
 ## Ячейка, с которой мышь начала выделение.
@@ -103,6 +107,13 @@ func setup(who: Node) -> void:
 	cross.add_theme_font_size_override("font_size", 26)
 	cross.pressed.connect(open.bind(false))
 	head.add_child(cross)
+	var keys := HBoxContainer.new()
+	keys.add_theme_constant_override("separation", 8)
+	side.add_child(keys)
+	_power = _key("Закрывает или открывает оболочку на сервере", _on_power)
+	_share = _key("Alt + S. Все в комнате увидят этот экран, печатать сможете только вы", _on_share)
+	keys.add_child(_power)
+	keys.add_child(_share)
 	_scroll = ScrollContainer.new()
 	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_scroll.size_flags_vertical = SIZE_EXPAND_FILL
@@ -132,6 +143,49 @@ func setup(who: Node) -> void:
 			_page.cursor = not _page.cursor
 			_page.queue_redraw())
 	add_child(blink)
+
+
+func _key(note: String, act: Callable) -> Button:
+	var button := Button.new()
+	button.tooltip_text = note
+	button.focus_mode = FOCUS_NONE
+	button.size_flags_horizontal = SIZE_EXPAND_FILL
+	button.clip_text = true
+	button.add_theme_font_size_override("font_size", 15)
+	button.pressed.connect(act)
+	return button
+
+
+## Работающую оболочку закрывает второе нажатие.
+func _on_power() -> void:
+	if feeds.running(screen) and Time.get_ticks_msec() > _sure:
+		_sure = Time.get_ticks_msec() + 4000
+		_show_keys()
+		create_tween().tween_interval(4.05).finished.connect(_show_keys)
+		return
+	_sure = 0
+	_say(feeds.power(screen))
+	_show_keys()
+
+
+func _on_share() -> void:
+	_say(feeds.share(screen))
+	_show_keys()
+
+
+func _say(error: String) -> void:
+	if error:
+		_hint.text = error
+
+
+func _show_keys() -> void:
+	if feeds == null or _power == null:
+		return
+	_power.text = ("Точно выключить?" if Time.get_ticks_msec() <= _sure and feeds.running(screen) else "Выключить") if feeds.lit(screen) else "Включить"
+	_share.visible = not at_home and screen != Feeds.OWN
+	_share.text = "Не показывать" if feeds.shared.has(screen) else "Показать всем"
+	_share.disabled = feeds.shown.has(_page.feed)
+	_share.modulate = Color(1.0, 0.74, 0.42) if feeds.shared.has(screen) else Color.WHITE
 
 
 func _build_ask() -> void:
@@ -222,6 +276,7 @@ func insert(text: String) -> bool:
 func show_screen(source: Feeds, id: String, home := false) -> void:
 	at_home = home
 	_leave()
+	_sure = 0
 	feeds = source
 	screen = id
 	feeds.changed.connect(_on_changed)
@@ -264,6 +319,7 @@ func _on_changed(feed: String) -> void:
 	if feed == _page.feed:
 		_page.queue_redraw()
 		_show_ask()
+		_show_keys()
 
 
 func _show_ask() -> void:
@@ -315,9 +371,10 @@ func _build() -> void:
 		_reveal.call_deferred(feed)
 	_fit.call_deferred()
 	_show_ask()
+	_show_keys()
 	var terminal := feeds.terminal(feed)
 	if terminal is LiveTerminal:
-		_hint.text = "Shift + Esc  отойти      Alt + ↑ ↓  сменить      Alt + N  новый терминал      Alt + W  закрыть      Shift + PageUp  листать      выделение копирует, правая кнопка вставляет"
+		_hint.text = "Shift + Esc  отойти      Alt + ↑ ↓  сменить      Alt + N  новый терминал      Alt + W  закрыть      " + ("" if at_home or screen == Feeds.OWN else "Alt + S  показать всем      ") + "Shift + PageUp  листать      выделение копирует, правая кнопка вставляет"
 		return
 	_hint.text = "Alt + ↑ ↓  сменить      Alt + N  новый терминал      " + ("Alt + W  закрыть терминал      PageUp, PageDown  листать      " if terminal else "") + "Esc  отойти      " + ("Учебный терминал, на сервер ничего не уходит" if terminal and terminal.accepts() else ("Enter  открыть файлы" if feeds.live() and feed.begins_with("files:") else "Только просмотр"))
 
@@ -382,6 +439,9 @@ func _input(event: InputEvent) -> void:
 			KEY_N:
 				if not event.echo:
 					choose("new:shell")
+			KEY_S when not at_home and screen != Feeds.OWN:
+				if not event.echo:
+					_on_share()
 			KEY_W:
 				if terminal and not event.echo:
 					feeds.close(terminal.id)

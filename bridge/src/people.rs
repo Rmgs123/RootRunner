@@ -2,7 +2,7 @@
 //! поэтому терминалы, файлы и сведения мира его не ждут.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     hash::{BuildHasher, RandomState},
     sync::{
         Arc, Mutex, Weak,
@@ -13,16 +13,25 @@ use std::{
 
 use rootrunner_core::{
     Attempt, Phase,
-    agent::{self, Access, Person, Presence},
-    ssh::{Account, Error, InstallError, Remote},
+    agent::{self, Access, Boards, Person, Presence, Show},
+    ssh::{Account, Error, InstallError, News, Remote, Stage},
 };
+use rootrunner_terminal::{ScreenUpdate, SessionState};
 use serde_json::{Value, json};
 use tokio::{
+    runtime::Runtime,
     sync::{RwLock, watch},
+    task::AbortHandle,
     time::{sleep, timeout},
 };
 
-use crate::engine::{Engine, Event, Shared, held};
+use crate::{
+    engine::{Engine, Event, Shared, Term, held},
+    screen,
+};
+
+/// Как часто показанный другим экран читается заново.
+const GLANCE: Duration = Duration::from_millis(100);
 
 /// Что известно о людях на одном сервере.
 pub(crate) struct Crowd {
@@ -35,6 +44,20 @@ pub(crate) struct Crowd {
     mine: watch::Sender<Presence>,
     /// Клиент уже сказал о себе хоть раз.
     spoke: watch::Sender<bool>,
+    /// Свои терминалы, которые видят другие, и те, кто за ними следит: монитор → задача.
+    stage: Arc<Stage>,
+    shows: Mutex<HashMap<String, AbortHandle>>,
+    /// Чужие экраны этой комнаты: номер человека и монитор.
+    pub screens: Mutex<Boards<(u64, String)>>,
+    pub painted: AtomicBool,
+}
+
+impl Drop for Crowd {
+    fn drop(&mut self) {
+        for (_, task) in held(&self.shows).drain() {
+            task.abort();
+        }
+    }
 }
 
 impl Default for Crowd {
@@ -45,6 +68,10 @@ impl Default for Crowd {
             told: AtomicBool::new(false),
             mine: watch::Sender::new(Presence::default()),
             spoke: watch::Sender::new(false),
+            stage: Arc::default(),
+            shows: Mutex::default(),
+            screens: Mutex::default(),
+            painted: AtomicBool::new(false),
         }
     }
 }
@@ -55,11 +82,56 @@ impl Crowd {
         // Новый канал рассказывает обо всех заново, прежние номера в нём ничего не значат.
         if std::mem::replace(&mut *held(&self.state), "fresh") != "fresh" {
             known.clear();
+            held(&self.screens).clear();
         }
         for id in gone {
             known.remove(&id);
         }
         known.extend(people.into_iter().map(|person| (person.id, person)));
+    }
+
+    /// Следит за терминалом, пока он работает. На том же мониторе прежний показ заканчивается.
+    pub fn show(
+        &self,
+        runtime: &Runtime,
+        term: &Arc<Term>,
+        monitor: String,
+        place: String,
+    ) -> bool {
+        self.hide(&monitor);
+        let mut seen = None;
+        // До первого чтения, чтобы не пропустить вывод между ними.
+        let mut stirred = term.stir();
+        let first = picture(term, &monitor, &place, &mut seen);
+        if !first.is_some_and(|show| self.stage.show(show)) {
+            return false;
+        }
+        let (stage, weak) = (self.stage.clone(), Arc::downgrade(term));
+        let name = monitor.clone();
+        let task = runtime.spawn(async move {
+            loop {
+                sleep(GLANCE).await;
+                // Терминал закрыли, вместе с ним исчез и отправитель.
+                if stirred.changed().await.is_err() {
+                    break;
+                }
+                let Some(term) = weak.upgrade() else { break };
+                let Some(show) = picture(&term, &name, &place, &mut seen) else {
+                    break;
+                };
+                stage.show(show);
+            }
+            stage.hide(&name);
+        });
+        held(&self.shows).insert(monitor, task.abort_handle());
+        true
+    }
+
+    pub fn hide(&self, monitor: &str) {
+        if let Some(task) = held(&self.shows).remove(monitor) {
+            task.abort();
+        }
+        self.stage.hide(monitor);
     }
 
     /// Непринятое имя не должно отключать от остальных: тогда видна только учётная запись.
@@ -81,6 +153,42 @@ impl Crowd {
 /// Отличает эту запущенную программу от другой под той же учётной записью.
 pub(crate) fn mark() -> u64 {
     RandomState::new().hash_one(0)
+}
+
+/// Что изменилось на экране с прошлого раза. None — оболочка завершилась.
+fn picture(
+    term: &Term,
+    monitor: &str,
+    place: &str,
+    seen: &mut Option<(u64, [u16; 2])>,
+) -> Option<Show> {
+    let screen = term.screen();
+    if screen.state() != SessionState::Active {
+        return None;
+    }
+    let (size, cursor) = (screen.size(), screen.cursor());
+    let size = [size.columns, size.rows];
+    let since = seen.filter(|(_, old)| *old == size).map(|(at, _)| at);
+    let update = screen.changes_since(since);
+    *seen = Some((update.revision(), size));
+    let row = |(at, row)| (at, screen::shown(row));
+    let (whole, rows) = match &update {
+        ScreenUpdate::Unchanged { .. } => (false, Vec::new()),
+        ScreenUpdate::Full(all) => (true, (0..).zip(&all.rows).map(row).collect()),
+        ScreenUpdate::Patch(patch) => {
+            let rows = patch.rows.iter().flatten();
+            (false, rows.map(|r| row((r.row, &r.content))).collect())
+        }
+    };
+    Some(Show {
+        screen: monitor.into(),
+        place: place.into(),
+        title: screen.title().into(),
+        size,
+        cursor: cursor.visible.then_some([cursor.column, cursor.row]),
+        whole,
+        rows,
+    })
 }
 
 fn role(access: Option<Access>) -> &'static str {
@@ -171,13 +279,29 @@ pub(crate) async fn attend(
         let opened = remote.read().await.attend(attempt, mark).await;
         let ended = match opened {
             Ok(attendance) => {
-                let heard = |people, gone| {
-                    crowd.hear(people, gone);
-                    if let Some(shared) = shared.upgrade() {
-                        shared.tell_people(id, &crowd);
+                let heard = |news| {
+                    let (told, event) = match news {
+                        News::People(people, gone) => {
+                            crowd.hear(people, gone);
+                            (&crowd.told, Event::People { id })
+                        }
+                        News::Shown(by, show) => {
+                            held(&crowd.screens).put((by, show.screen.clone()), show);
+                            (&crowd.painted, Event::Shows { id })
+                        }
+                        News::Hidden(by, screen) => {
+                            held(&crowd.screens).remove(&(by, screen));
+                            (&crowd.painted, Event::Shows { id })
+                        }
+                    };
+                    if let Some(shared) = shared.upgrade()
+                        && !told.swap(true, Ordering::AcqRel)
+                    {
+                        shared.say(event);
                     }
                 };
-                match attendance.run(crowd.mine.subscribe(), heard).await {
+                let stage = crowd.stage.clone();
+                match attendance.run(crowd.mine.subscribe(), stage, heard).await {
                     Some(error) => error,
                     None => return,
                 }
@@ -252,5 +376,36 @@ mod tests {
             ..Presence::default()
         });
         assert_eq!(crowd.mine.borrow().place, "lobby");
+    }
+
+    #[test]
+    fn a_shown_terminal_follows_its_output_and_ends_with_it() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let crowd = Crowd::default();
+        let term = Term::blank(7);
+        let show =
+            |monitor: &str, place: &str| crowd.show(&runtime, &term, monitor.into(), place.into());
+        assert!(!show("desk-1", "vault") && !show("a b", "lobby"));
+        assert!(show("desk-1", "lobby"));
+        // Другой показ на том же мониторе заменяет прежний.
+        assert!(show("desk-1", "lobby"));
+        assert_eq!(crowd.stage.screens(), ["desk-1"]);
+        for k in 2..=agent::MAX_SHOWS {
+            assert!(show(&format!("desk-{k}"), "lobby"));
+        }
+        assert!(!show("one-more", "lobby"));
+        crowd.hide("desk-2");
+        assert_eq!(crowd.stage.screens().len(), agent::MAX_SHOWS - 1);
+        term.end();
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !crowd.stage.screens().is_empty() {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!show("desk-1", "lobby"));
     }
 }

@@ -3,21 +3,26 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use rootrunner_core::files::{Courier, Fault, Store};
+use rootrunner_core::files::{Courier, EntryInfo, Fault, Store};
 use rootrunner_files::{
     ApplyPageOutcome, AttemptId, BackOutcome, CarrierId, CarrierLimits, CarrierSource,
-    ConflictResolution, DirStatus, DualPaneManager, EndpointLabels, EntryKind, FilesError,
-    InterruptReason, InterruptedDestChoice, JobStatus, PageRequest, PaneLimits, PaneSide,
+    ConflictResolution, DeedHiddenBy, DeedKind, DeedState, DirStatus, DualPaneManager,
+    EndpointLabels, EntryKind, FileVersion, FilesError, InterruptReason, InterruptedDestChoice,
+    JobStatus, MAX_DEED_DELETE_BATCH, NamePlatform, OpenDirId, PageRequest, PaneLimits, PaneSide,
     PlanConflict, PostInterruptAction, PreviewContent, PreviewErrorKind, PreviewPayload,
     PreviewResponse, PreviewState, ProfileId, ProjectId, ProjectRoot, RawName, RelPath, RootId,
     SortField, SortOrder, SortSpec, SpaceStatus, StaleDecisionReason, TransferFailureReason,
     TransferId, TransferJob, TransferLimits, TransferPlan, TransferQueue, UncertainReason,
-    VirtualCarrier, mark_visually_ambiguous,
+    VirtualCarrier, entry_hidden_by, mark_visually_ambiguous, validate_new_name,
+    validate_raw_name_on_platform,
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -29,12 +34,11 @@ pub const HERE: u64 = 0;
 /// Событие про копирование, а не про панель.
 pub const COPYING: usize = 2;
 const SIDES: [PaneSide; 2] = [PaneSide::Left, PaneSide::Right];
-/// Столько файлов с вопросами показывает одно копирование.
+/// Столько файлов с вопросами показывает одно копирование или действие с файлами.
 const SHOWN: usize = 50;
 const NO_LINK: &str = "Нет соединения с этим сервером";
 const LOCAL_HOST: &str = "Этот компьютер";
 const LOCAL_USER: &str = "локально";
-const LINUX_NAME_MAX: usize = 255;
 
 type Trouble = &'static str;
 
@@ -72,6 +76,7 @@ pub struct Desk {
     opening: [Option<(u64, EndpointInfo, String)>; 2],
     trouble: [Option<Trouble>; 2],
     preview_error: [Option<Trouble>; 2],
+    deeds: [Option<Deed>; 2],
     carrier: VirtualCarrier,
     carrier_gen: u64,
     plan: Option<Plan>,
@@ -128,6 +133,86 @@ struct Copy {
     busy: bool,
 }
 
+#[derive(Clone)]
+struct DeedDetail {
+    name: String,
+    full_name: String,
+    kind: &'static str,
+    ok: bool,
+    note: String,
+    tag: String,
+    ambiguous: bool,
+}
+
+#[derive(Clone)]
+struct DeleteTarget {
+    name: RawName,
+    display_name: String,
+    full_name: String,
+    kind: EntryKind,
+    version: Option<FileVersion>,
+    tag: String,
+    ambiguous: bool,
+}
+
+#[derive(Clone)]
+enum VerifyPending {
+    Mkdir {
+        name: RawName,
+    },
+    Touch {
+        name: RawName,
+    },
+    Rename {
+        from: RawName,
+        to: RawName,
+        from_kind: EntryKind,
+        from_version: Option<FileVersion>,
+    },
+    Remove {
+        done_count: usize,
+        failed_details: Vec<DeedDetail>,
+        failed_total: usize,
+        uncertain: DeleteTarget,
+        unsent_count: usize,
+    },
+}
+
+struct Deed {
+    id: u64,
+    what: DeedKind,
+    state: DeedState,
+    profile: u64,
+    attempt: AttemptId,
+    open_dir_id: OpenDirId,
+    asked_seq: u64,
+    root: RootId,
+    dir: RelPath,
+    host: String,
+    user: String,
+    is_root: bool,
+    path: String,
+    place: String,
+    name: String,
+    from_name: String,
+    target_raw: Option<RawName>,
+    names: Vec<String>,
+    count: usize,
+    done: usize,
+    failed: usize,
+    files: usize,
+    dirs: usize,
+    links: usize,
+    other: usize,
+    hidden_by: DeedHiddenBy,
+    base_done_note: String,
+    note: String,
+    details: Vec<DeedDetail>,
+    pending_delete: Option<Vec<DeleteTarget>>,
+    cancel_batch: Option<Arc<AtomicBool>>,
+    verify: Option<VerifyPending>,
+}
+
 impl Desk {
     pub fn new() -> Self {
         let limits = PaneLimits {
@@ -140,6 +225,7 @@ impl Desk {
             opening: [None, None],
             trouble: [None; 2],
             preview_error: [None; 2],
+            deeds: [None, None],
             carrier: VirtualCarrier::new(CarrierId(1), CarrierLimits::default())
                 .expect("границы флешки постоянны"),
             carrier_gen: 0,
@@ -189,6 +275,24 @@ impl Desk {
         }
         for copy in &mut self.copies {
             copy.queue.on_attempt_lost(attempt);
+        }
+        for deed in self.deeds.iter_mut().flatten() {
+            if deed.attempt != attempt {
+                continue;
+            }
+            match deed.state {
+                DeedState::Asking => {
+                    deed.pending_delete = None;
+                    deed.state = DeedState::Failed;
+                    deed.note = "Связь с сервером прервалась — удаление отменено".into();
+                }
+                DeedState::Working => {
+                    deed.state = DeedState::Unknown;
+                    deed.cancel_batch = None;
+                    deed.note = "Связь оборвалась во время действия — итог неизвестен, повтор не запускался. После возврата связи проверим на диске.".into();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -268,6 +372,287 @@ impl Desk {
                 && loc.path == plan.dest().dir
         }) && pane.entry_by_name(cand).is_some()
     }
+
+    fn copy_conflict(
+        &self,
+        profile: u64,
+        root: &RootId,
+        dir: &RelPath,
+        name: &RawName,
+        is_create: bool,
+    ) -> Option<&'static str> {
+        let target = dir.join(name.clone()).ok()?;
+        if let Some(Plan {
+            state: Planned::Checking { plan, .. },
+            ..
+        }) = &self.plan
+        {
+            if !is_create && plan.source().profile.0 == profile && &plan.source().root == root {
+                for item in plan.items() {
+                    if !item.is_skipped() && path_overlaps(&target, &item.source_path) {
+                        return Some("Сейчас проверяется план копирования этого файла — подождите");
+                    }
+                }
+            }
+            if plan.dest().profile.0 == profile
+                && &plan.dest().root == root
+                && (path_overlaps(&target, &plan.dest().dir)
+                    || plan.items().iter().any(|item| {
+                        !item.is_skipped()
+                            && plan
+                                .dest()
+                                .dir
+                                .join(item.target_name.clone())
+                                .is_ok_and(|p| path_overlaps(&target, &p))
+                    }))
+            {
+                return Some("Сейчас проверяется план копирования в эту папку — подождите");
+            }
+        }
+        for copy in &self.copies {
+            let (src_profile, _, src_root) = copy.queue.source_endpoint();
+            let (dst_profile, _, dst_root, _) = copy.queue.dest_endpoint();
+            for job in copy.queue.jobs() {
+                let active_job = !job.status.is_terminal() || copy.busy;
+                if !active_job {
+                    continue;
+                }
+                if !is_create
+                    && src_profile.0 == profile
+                    && src_root == root
+                    && path_overlaps(&target, &job.source_path)
+                {
+                    return Some(if target == job.source_path {
+                        "Этот файл сейчас копируется — дождитесь завершения или отмените копирование"
+                    } else {
+                        "Внутри этой папки сейчас идёт копирование — изменить её пока нельзя"
+                    });
+                }
+                if dst_profile.0 == profile && dst_root == root {
+                    if path_overlaps(&target, &job.temp_path) {
+                        return Some(
+                            "Это временный файл идущего копирования — остановите копирование (F9) вместо удаления или переименования",
+                        );
+                    }
+                    if path_overlaps(&target, &job.final_path) {
+                        return Some(if target == job.final_path {
+                            "В этот файл сейчас идёт копирование — дождитесь завершения или отмените копирование"
+                        } else {
+                            "Внутри этой папки сейчас идёт копирование — изменить её пока нельзя"
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Пока действие идёт, из папки не уходим: итог по каждому имени должен дойти до пользователя.
+    fn working(&self, side: usize) -> bool {
+        self.deeds[side]
+            .as_ref()
+            .is_some_and(|d| d.state == DeedState::Working)
+    }
+
+    fn deed_matches(
+        &self,
+        side: usize,
+        deed_id: u64,
+        attempt: AttemptId,
+        root: &RootId,
+        dir: &RelPath,
+    ) -> bool {
+        self.opening[side].is_none()
+            && self.deeds[side]
+                .as_ref()
+                .is_some_and(|d| d.id == deed_id && d.attempt == attempt)
+            && self.panes.pane(SIDES[side]).location().is_some_and(|loc| {
+                loc.attempt == attempt && loc.root.id == *root && loc.path == *dir
+            })
+    }
+
+    fn refresh_same_dir_peer(
+        &mut self,
+        side: usize,
+        profile: u64,
+        attempt: AttemptId,
+        root: &RootId,
+        dir: &RelPath,
+    ) -> Option<(usize, PageRequest)> {
+        let other = 1 - side;
+        if self.opening[other].is_some() {
+            return None;
+        }
+        let pane = self.panes.pane(SIDES[other]);
+        if matches!(pane.status(), DirStatus::Stale { .. }) {
+            return None;
+        }
+        let matches = pane.location().is_some_and(|loc| {
+            loc.profile.0 == profile
+                && loc.attempt == attempt
+                && loc.root.id == *root
+                && loc.path == *dir
+        });
+        if !matches {
+            return None;
+        }
+        self.panes.pane_mut(SIDES[other]).invalidate_current_cache();
+        self.panes
+            .refresh(SIDES[other])
+            .ok()
+            .map(|req| (other, req))
+    }
+
+    fn update_deed_visibility(&mut self, side: usize) {
+        let pane = self.panes.pane(SIDES[side]);
+        let show_hidden = pane.show_hidden();
+        let filter = pane.filter().to_owned();
+        let Some(deed) = self.deeds[side].as_mut() else {
+            return;
+        };
+        if deed.state != DeedState::Done {
+            return;
+        }
+        let Some(target) = deed.target_raw.as_ref() else {
+            return;
+        };
+        let hidden_by = entry_hidden_by(target, show_hidden, &filter);
+        deed.hidden_by = hidden_by;
+        deed.note = with_hidden_suffix(&deed.base_done_note, hidden_by, &filter);
+    }
+}
+
+fn path_overlaps(target: &RelPath, active: &RelPath) -> bool {
+    let t = target.segments();
+    let a = active.segments();
+    t == a || (!t.is_empty() && a.starts_with(t))
+}
+
+fn name_platform(profile: u64) -> NamePlatform {
+    if profile == HERE && cfg!(windows) {
+        NamePlatform::Windows
+    } else {
+        NamePlatform::Posix
+    }
+}
+
+fn kind_label(kind: &EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Directory => "dir",
+        EntryKind::RegularFile => "file",
+        EntryKind::Symlink { .. } => "link",
+        EntryKind::Unknown => "other",
+    }
+}
+
+fn with_hidden_suffix(base: &str, hidden_by: DeedHiddenBy, filter: &str) -> String {
+    match hidden_by {
+        DeedHiddenBy::None => base.to_owned(),
+        DeedHiddenBy::Hidden => {
+            format!("{base} — скрыто (нажмите Ctrl+., чтобы показать скрытые)")
+        }
+        DeedHiddenBy::Filter => {
+            format!("{base} — скрыто текущим фильтром «{filter}»")
+        }
+        DeedHiddenBy::Both => {
+            format!("{base} — скрыто (скрытые выключены и активен фильтр «{filter}»)")
+        }
+    }
+}
+
+fn explain_deed(what: DeedKind, fault: Fault) -> &'static str {
+    match fault {
+        Fault::Disconnected => NO_LINK,
+        Fault::NoReply => "Сервер не ответил — итог неизвестен",
+        Fault::Exists => "Запись с таким именем уже существует",
+        Fault::Missing => match what {
+            DeedKind::Remove => "Объект уже исчез до удаления",
+            DeedKind::Rename => "Исходный файл или папка уже исчезли",
+            _ => "Этой папки больше нет",
+        },
+        Fault::Denied => "Нет прав на это действие",
+        Fault::ReadOnly => "Файл доступен только для чтения",
+        Fault::Busy => "Файл открыт другой программой",
+        Fault::NotEmpty => {
+            "Папка не пуста — удалите её содержимое или выполните удаление в терминале"
+        }
+        Fault::Changed => "Объект изменился после вопроса — ничего не удалено",
+        Fault::Symlink => "Путь проходит через символическую ссылку — действие запрещено",
+        Fault::NoSpace => "На диске кончилось место",
+        Fault::BadName => "Недопустимое имя для этой системы",
+        Fault::NotDirectory => "Это не папка",
+        Fault::NotRegular => "Неподходящий тип файла",
+        Fault::Unsupported => "Сервер не поддерживает это действие",
+        Fault::Io => "Ошибка ввода-вывода при выполнении действия",
+    }
+}
+
+fn info_matches_snapshot(
+    info: &EntryInfo,
+    expected_kind: &EntryKind,
+    expected_version: Option<&FileVersion>,
+) -> bool {
+    let kind_ok = matches!(
+        (&info.kind, expected_kind),
+        (EntryKind::Directory, EntryKind::Directory)
+            | (EntryKind::RegularFile, EntryKind::RegularFile)
+            | (EntryKind::Symlink { .. }, EntryKind::Symlink { .. })
+            | (EntryKind::Unknown, EntryKind::Unknown)
+    );
+    if !kind_ok {
+        return false;
+    }
+    if info.kind.is_regular_file()
+        && let Some(ver) = expected_version
+    {
+        return info.version.as_ref().is_some_and(|cur| ver.matches(cur));
+    }
+    true
+}
+
+fn deed_view(deed: Option<&Deed>) -> Value {
+    let Some(d) = deed else {
+        return json!({});
+    };
+    let details: Vec<Value> = d
+        .details
+        .iter()
+        .take(SHOWN)
+        .map(|it| {
+            json!({
+                "name": it.name,
+                "full_name": it.full_name,
+                "kind": it.kind,
+                "ok": it.ok,
+                "note": it.note,
+                "tag": it.tag,
+                "ambiguous": it.ambiguous,
+            })
+        })
+        .collect();
+    json!({
+        "id": d.id as i64,
+        "what": d.what.as_str(),
+        "state": d.state.as_str(),
+        "name": d.name,
+        "names": d.names,
+        "count": d.count as i64,
+        "place": d.place,
+        "user": d.user,
+        "note": d.note,
+        "host": d.host,
+        "path": d.path,
+        "is_root": d.is_root,
+        "done": d.done as i64,
+        "failed": d.failed as i64,
+        "files": d.files as i64,
+        "dirs": d.dirs as i64,
+        "links": d.links as i64,
+        "other": d.other as i64,
+        "hidden_by": d.hidden_by.as_str(),
+        "from_name": d.from_name,
+        "details": details,
+    })
 }
 
 fn project() -> ProjectId {
@@ -346,67 +731,13 @@ fn unhex(key: &str) -> Option<RawName> {
 }
 
 /// Проверка, допустимо ли имя компонента на целевой системе (Windows или Linux).
-fn valid_on_dest(dest_profile: u64, name: &RawName) -> Result<(), Trouble> {
-    if dest_profile == HERE && cfg!(windows) {
-        let Ok(text) = std::str::from_utf8(name.as_bytes()) else {
-            return Err("На Windows имя файла должно быть в UTF-8");
-        };
-        if text.chars().any(|c| c < ' ' || "<>:\"/\\|?*".contains(c)) {
-            return Err("На Windows запрещены символы < > : \" / \\ | ? * и управляющие знаки");
-        }
-        if text.ends_with([' ', '.']) {
-            return Err("На Windows имя файла не может заканчиваться пробелом или точкой");
-        }
-        if text.encode_utf16().count() > 255 {
-            return Err("Имя файла слишком длинное (максимум 255 символов)");
-        }
-        let stem = text
-            .split('.')
-            .next()
-            .unwrap_or(text)
-            .trim_end()
-            .to_uppercase();
-        let numbered = |prefix: &str| {
-            stem.strip_prefix(prefix).is_some_and(|rest| {
-                let mut rest = rest.chars();
-                matches!(rest.next(), Some('0'..='9' | '¹' | '²' | '³')) && rest.next().is_none()
-            })
-        };
-        if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
-            || numbered("COM")
-            || numbered("LPT")
-        {
-            return Err("Это системное имя зарезервировано Windows");
-        }
-        Ok(())
-    } else {
-        if name.byte_len() > LINUX_NAME_MAX {
-            return Err("Имя файла слишком длинное для Linux (максимум 255 байт)");
-        }
-        Ok(())
-    }
+fn valid_on_dest(dest_profile: u64, name: &RawName) -> Result<(), String> {
+    validate_raw_name_on_platform(name, name_platform(dest_profile)).map_err(|r| r.message_ru())
 }
 
 /// Валидация введённого человеком нового имени для копии.
-fn validate_manual_name(dest_profile: u64, input: &str) -> Result<RawName, Trouble> {
-    if input.is_empty() {
-        return Err("Введите имя файла");
-    }
-    if input == "." || input == ".." {
-        return Err("Имена «.» и «..» нельзя использовать");
-    }
-    if input.contains('\0') || input.contains('/') {
-        return Err("Укажите только одно имя файла, без разделителя «/»");
-    }
-    if dest_profile == HERE && cfg!(windows) && input.contains('\\') {
-        return Err("Укажите только одно имя файла, без разделителя «\\»");
-    }
-    if input.chars().any(char::is_control) {
-        return Err("Имя файла не должно содержать управляющие символы и переносы строк");
-    }
-    let name = RawName::from_str_checked(input).map_err(|_| "Недопустимое имя файла")?;
-    valid_on_dest(dest_profile, &name)?;
-    Ok(name)
+fn validate_manual_name(dest_profile: u64, input: &str) -> Result<RawName, String> {
+    validate_new_name(input, name_platform(dest_profile)).map_err(|r| r.message_ru())
 }
 
 /// Базовое имя для автоподбора свободного имени; при переносе на Windows заменяет недопустимые знаки.
@@ -638,6 +969,7 @@ fn side_view(desk: &Desk, side: usize, offset: usize, limit: usize) -> Value {
             "can_back": false,
             "cursor": 0,
             "rows": [],
+            "deed": deed_view(desk.deeds[side].as_ref()),
         });
     }
     let Some(at) = pane.location() else {
@@ -646,6 +978,7 @@ fn side_view(desk: &Desk, side: usize, offset: usize, limit: usize) -> Value {
             "status": if trouble.is_some() { "error" } else { "" },
             "error": trouble.unwrap_or(""),
             "rows": [],
+            "deed": deed_view(desk.deeds[side].as_ref()),
         });
     };
     let partial = matches!(pane.status(), DirStatus::Partial { .. });
@@ -735,6 +1068,7 @@ fn side_view(desk: &Desk, side: usize, offset: usize, limit: usize) -> Value {
         "can_back": pane.can_go_back(),
         "cursor": pane.cursor_index().unwrap_or(0),
         "rows": rows,
+        "deed": deed_view(desk.deeds[side].as_ref()),
     })
 }
 
@@ -1540,7 +1874,7 @@ impl Shared {
             let path = root.as_str().to_string();
             let _ = store.add_root(root, &path).await;
         }
-        let requests: Vec<_> = {
+        let (requests, verifications): (Vec<_>, Vec<_>) = {
             let mut desk = held(&self.desk);
             for copy in &mut desk.copies {
                 if copy.source == profile
@@ -1552,7 +1886,7 @@ impl Shared {
                     copy.courier.rebind_dest(store.clone());
                 }
             }
-            (0..2)
+            let reqs: Vec<_> = (0..2)
                 .filter_map(|side| {
                     let request = desk
                         .panes
@@ -1562,11 +1896,857 @@ impl Shared {
                     desk.preview_error[side] = None;
                     Some((side, request))
                 })
-                .collect()
+                .collect();
+            let mut checks = Vec::new();
+            for (side, &pane_side) in SIDES.iter().enumerate() {
+                let open_dir_id = desk.panes.pane(pane_side).open_dir_id();
+                let pane_still_same_dir = |root: &RootId, dir: &RelPath| {
+                    desk.opening[side].is_none()
+                        && desk.panes.pane(pane_side).location().is_some_and(|loc| {
+                            loc.profile.0 == profile && loc.root.id == *root && loc.path == *dir
+                        })
+                };
+                let should_verify = desk.deeds[side].as_ref().is_some_and(|d| {
+                    d.profile == profile
+                        && d.state == DeedState::Unknown
+                        && d.verify.is_some()
+                        && pane_still_same_dir(&d.root, &d.dir)
+                });
+                if should_verify && let Some(deed) = desk.deeds[side].as_mut() {
+                    let verify = deed.verify.take().expect("проверено выше");
+                    deed.attempt = store.attempt();
+                    deed.open_dir_id = open_dir_id;
+                    deed.note = "Связь вернулась — проверяем результат на диске…".into();
+                    checks.push((side, deed.id, deed.root.clone(), deed.dir.clone(), verify));
+                }
+            }
+            (reqs, checks)
         };
         self.tell(COPYING);
         for (side, request) in requests {
+            self.tell(side);
             tokio::spawn(self.clone().load(side, store.clone(), request));
+        }
+        for (side, deed_id, root, dir, verify) in verifications {
+            self.tell(side);
+            tokio::spawn(
+                self.clone()
+                    .verify_deed(side, deed_id, store.clone(), root, dir, verify),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_single_deed(
+        self: Arc<Self>,
+        side: usize,
+        deed_id: u64,
+        what: DeedKind,
+        profile: u64,
+        attempt: AttemptId,
+        root: RootId,
+        dir: RelPath,
+        from: Option<RawName>,
+        target: RawName,
+    ) {
+        let store = match self.store(profile).await {
+            Ok(store) if store.attempt() == attempt => store,
+            Ok(_) => {
+                let mut desk = held(&self.desk);
+                if desk.deed_matches(side, deed_id, attempt, &root, &dir)
+                    && let Some(deed) = desk.deeds[side].as_mut()
+                {
+                    deed.state = DeedState::Failed;
+                    deed.failed = 1;
+                    deed.verify = None;
+                    deed.note = "Соединение обновилось — действие не отправлялось".into();
+                }
+                drop(desk);
+                self.tell(side);
+                return;
+            }
+            Err(msg) => {
+                let mut desk = held(&self.desk);
+                if desk.deed_matches(side, deed_id, attempt, &root, &dir)
+                    && let Some(deed) = desk.deeds[side].as_mut()
+                {
+                    deed.state = DeedState::Failed;
+                    deed.failed = 1;
+                    deed.verify = None;
+                    deed.note = format!("{msg} — действие не отправлялось");
+                }
+                drop(desk);
+                self.tell(side);
+                return;
+            }
+        };
+
+        let result = match what {
+            DeedKind::Mkdir => store.mkdir(&root, &dir, &target).await,
+            DeedKind::Touch => store.touch(&root, &dir, &target).await,
+            DeedKind::Rename => {
+                let from_name = from.expect("rename всегда имеет исходное имя");
+                store.rename_entry(&root, &dir, &from_name, &target).await
+            }
+            DeedKind::Remove => unreachable!("удаление идёт через run_remove"),
+        };
+
+        let mut refreshes: Vec<(usize, PageRequest)> = Vec::new();
+        let mut notify = false;
+        {
+            let mut desk = held(&self.desk);
+            match result {
+                Ok(()) => {
+                    if desk.deed_matches(side, deed_id, attempt, &root, &dir) {
+                        let (show_hidden, filter) = {
+                            let pane = desk.panes.pane(SIDES[side]);
+                            (pane.show_hidden(), pane.filter().to_owned())
+                        };
+                        let hidden_by = entry_hidden_by(&target, show_hidden, &filter);
+                        let disp = target.display_text();
+                        let base_note = match what {
+                            DeedKind::Mkdir => format!("Папка «{disp}» создана"),
+                            DeedKind::Touch => format!("Файл «{disp}» создан"),
+                            DeedKind::Rename => format!("Переименовано в «{disp}»"),
+                            DeedKind::Remove => unreachable!(),
+                        };
+                        if let Some(deed) = desk.deeds[side].as_mut() {
+                            deed.state = DeedState::Done;
+                            deed.done = 1;
+                            deed.failed = 0;
+                            deed.verify = None;
+                            deed.target_raw = Some(target.clone());
+                            deed.hidden_by = hidden_by;
+                            deed.base_done_note = base_note.clone();
+                            deed.note = with_hidden_suffix(&base_note, hidden_by, &filter);
+                        }
+                        {
+                            let pane = desk.panes.pane_mut(SIDES[side]);
+                            pane.invalidate_current_cache();
+                            pane.set_pending_cursor(target.clone());
+                        }
+                        if let Ok(req) = desk.panes.refresh(SIDES[side]) {
+                            refreshes.push((side, req));
+                        }
+                        if let Some(peer) =
+                            desk.refresh_same_dir_peer(side, profile, attempt, &root, &dir)
+                        {
+                            refreshes.push(peer);
+                        }
+                        notify = true;
+                    }
+                }
+                Err(fault @ (Fault::NoReply | Fault::Disconnected)) => {
+                    if let Some(deed) = desk.deeds[side].as_mut()
+                        && deed.id == deed_id
+                        && deed.attempt == attempt
+                        && deed.root == root
+                        && deed.dir == dir
+                    {
+                        if deed.state == DeedState::Working {
+                            deed.state = DeedState::Unknown;
+                            deed.note = if fault == Fault::NoReply {
+                                "Сервер не ответил во время действия — итог неизвестен, повтор не запускался. После возврата связи проверим на диске.".into()
+                            } else {
+                                "Связь оборвалась во время действия — итог неизвестен, повтор не запускался. После возврата связи проверим на диске.".into()
+                            };
+                        }
+                        notify = true;
+                    }
+                }
+                Err(fault) => {
+                    if desk.deed_matches(side, deed_id, attempt, &root, &dir) {
+                        if let Some(deed) = desk.deeds[side].as_mut() {
+                            deed.state = DeedState::Failed;
+                            deed.failed = 1;
+                            deed.verify = None;
+                            deed.note = explain_deed(what, fault).into();
+                        }
+                        if matches!(fault, Fault::Missing | Fault::Exists) {
+                            desk.panes.pane_mut(SIDES[side]).invalidate_current_cache();
+                            if let Ok(req) = desk.panes.refresh(SIDES[side]) {
+                                refreshes.push((side, req));
+                            }
+                        }
+                        notify = true;
+                    }
+                }
+            }
+        }
+        if notify {
+            self.tell(side);
+        }
+        for (r_side, req) in refreshes {
+            tokio::spawn(self.clone().follow(r_side, req));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_remove(
+        self: Arc<Self>,
+        side: usize,
+        deed_id: u64,
+        profile: u64,
+        attempt: AttemptId,
+        root: RootId,
+        dir: RelPath,
+        targets: Vec<DeleteTarget>,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let store = match self.store(profile).await {
+            Ok(store) if store.attempt() == attempt => store,
+            Ok(_) => {
+                let mut desk = held(&self.desk);
+                if desk.deed_matches(side, deed_id, attempt, &root, &dir)
+                    && let Some(deed) = desk.deeds[side].as_mut()
+                {
+                    deed.state = DeedState::Failed;
+                    deed.failed = targets.len();
+                    deed.cancel_batch = None;
+                    deed.verify = None;
+                    deed.note = "Соединение обновилось — удаление не начиналось".into();
+                }
+                drop(desk);
+                self.tell(side);
+                return;
+            }
+            Err(msg) => {
+                let mut desk = held(&self.desk);
+                if desk.deed_matches(side, deed_id, attempt, &root, &dir)
+                    && let Some(deed) = desk.deeds[side].as_mut()
+                {
+                    deed.state = DeedState::Failed;
+                    deed.failed = targets.len();
+                    deed.cancel_batch = None;
+                    deed.verify = None;
+                    deed.note = format!("{msg} — удаление не начиналось");
+                }
+                drop(desk);
+                self.tell(side);
+                return;
+            }
+        };
+
+        let total = targets.len();
+        let mut removed_set = BTreeSet::new();
+        let mut removed_details: Vec<DeedDetail> = Vec::new();
+        let mut failed_details: Vec<DeedDetail> = Vec::new();
+        let mut done_count = 0usize;
+        let mut failed_total = 0usize;
+        let mut stopped_early = 0usize;
+
+        for (idx, target) in targets.iter().enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                stopped_early = total - idx;
+                break;
+            }
+            let pre_block = {
+                let mut desk = held(&self.desk);
+                let still_running = desk.deeds[side].as_ref().is_some_and(|d| {
+                    d.id == deed_id && d.attempt == attempt && d.state == DeedState::Working
+                });
+                if !still_running {
+                    return;
+                }
+                if let Some(reason) = desk.copy_conflict(profile, &root, &dir, &target.name, false)
+                {
+                    Some(reason)
+                } else {
+                    if let Some(deed) = desk.deeds[side].as_mut() {
+                        deed.verify = Some(VerifyPending::Remove {
+                            done_count,
+                            failed_details: failed_details.clone(),
+                            failed_total,
+                            uncertain: target.clone(),
+                            unsent_count: total - idx - 1,
+                        });
+                    }
+                    None
+                }
+            };
+            if let Some(reason) = pre_block {
+                failed_total += 1;
+                if failed_details.len() < SHOWN {
+                    failed_details.push(DeedDetail {
+                        name: target.display_name.clone(),
+                        full_name: target.full_name.clone(),
+                        kind: kind_label(&target.kind),
+                        ok: false,
+                        note: reason.into(),
+                        tag: target.tag.clone(),
+                        ambiguous: target.ambiguous,
+                    });
+                }
+                continue;
+            }
+
+            let res = store
+                .remove_entry(
+                    &root,
+                    &dir,
+                    &target.name,
+                    &target.kind,
+                    target.version.as_ref(),
+                )
+                .await;
+
+            match res {
+                Ok(()) => {
+                    removed_set.insert(target.name.clone());
+                    done_count += 1;
+                    if removed_details.len() < SHOWN {
+                        removed_details.push(DeedDetail {
+                            name: target.display_name.clone(),
+                            full_name: target.full_name.clone(),
+                            kind: kind_label(&target.kind),
+                            ok: true,
+                            note: "удалено".into(),
+                            tag: target.tag.clone(),
+                            ambiguous: target.ambiguous,
+                        });
+                    }
+                    let mut desk = held(&self.desk);
+                    if let Some(deed) = desk.deeds[side].as_mut()
+                        && deed.id == deed_id
+                        && deed.attempt == attempt
+                        && deed.state == DeedState::Working
+                    {
+                        deed.done = done_count;
+                        deed.failed = failed_total;
+                    }
+                    drop(desk);
+                    self.tell(side);
+                }
+                Err(fault @ (Fault::NoReply | Fault::Disconnected)) => {
+                    let unsent_count = total - idx - 1;
+                    let mut details = failed_details.clone();
+                    if details.len() < SHOWN {
+                        details.push(DeedDetail {
+                            name: target.display_name.clone(),
+                            full_name: target.full_name.clone(),
+                            kind: kind_label(&target.kind),
+                            ok: false,
+                            note: "связь оборвалась — итог неизвестен".into(),
+                            tag: target.tag.clone(),
+                            ambiguous: target.ambiguous,
+                        });
+                    }
+                    let mut notify = false;
+                    {
+                        let mut desk = held(&self.desk);
+                        if let Some(deed) = desk.deeds[side].as_mut()
+                            && deed.id == deed_id
+                            && deed.attempt == attempt
+                            && deed.root == root
+                            && deed.dir == dir
+                        {
+                            deed.state = DeedState::Unknown;
+                            deed.done = done_count;
+                            deed.failed = failed_total;
+                            deed.cancel_batch = None;
+                            deed.details = details;
+                            deed.verify = Some(VerifyPending::Remove {
+                                done_count,
+                                failed_details,
+                                failed_total,
+                                uncertain: target.clone(),
+                                unsent_count,
+                            });
+                            let lead = if fault == Fault::NoReply {
+                                "Сервер не ответил"
+                            } else {
+                                "Связь оборвалась"
+                            };
+                            deed.note = if total == 1 {
+                                format!(
+                                    "{lead} при удалении «{}» — итог неизвестен, повтор не запускался. После возврата связи проверим на диске.",
+                                    target.display_name
+                                )
+                            } else {
+                                format!(
+                                    "{lead} на «{}» — итог неизвестен (удалено до обрыва: {done_count}, не отправлялись: {unsent_count}, ошибок: {failed_total}). Повтор не запускался.",
+                                    target.display_name
+                                )
+                            };
+                            notify = true;
+                        }
+                    }
+                    if notify {
+                        self.tell(side);
+                    }
+                    return;
+                }
+                Err(fault) => {
+                    failed_total += 1;
+                    let reason = explain_deed(DeedKind::Remove, fault);
+                    if failed_details.len() < SHOWN {
+                        failed_details.push(DeedDetail {
+                            name: target.display_name.clone(),
+                            full_name: target.full_name.clone(),
+                            kind: kind_label(&target.kind),
+                            ok: false,
+                            note: reason.into(),
+                            tag: target.tag.clone(),
+                            ambiguous: target.ambiguous,
+                        });
+                    }
+                    let mut desk = held(&self.desk);
+                    if let Some(deed) = desk.deeds[side].as_mut()
+                        && deed.id == deed_id
+                        && deed.attempt == attempt
+                        && deed.state == DeedState::Working
+                    {
+                        deed.done = done_count;
+                        deed.failed = failed_total;
+                    }
+                    drop(desk);
+                    self.tell(side);
+                }
+            }
+        }
+
+        let mut combined_details = failed_details;
+        for item in removed_details {
+            if combined_details.len() >= SHOWN {
+                break;
+            }
+            combined_details.push(item);
+        }
+
+        let mut refreshes: Vec<(usize, PageRequest)> = Vec::new();
+        let mut notify = false;
+        {
+            let mut desk = held(&self.desk);
+            if desk.deed_matches(side, deed_id, attempt, &root, &dir) {
+                let neighbor = if !removed_set.is_empty() {
+                    desk.panes
+                        .pane(SIDES[side])
+                        .neighbor_after_removing(&removed_set)
+                } else {
+                    None
+                };
+                if !removed_set.is_empty() {
+                    let pane = desk.panes.pane_mut(SIDES[side]);
+                    pane.invalidate_current_cache();
+                    pane.clear_selection_keep_pending_cursor();
+                    if let Some(nb) = neighbor {
+                        pane.set_pending_cursor(nb);
+                    }
+                    if let Ok(req) = desk.panes.refresh(SIDES[side]) {
+                        refreshes.push((side, req));
+                    }
+                    if let Some(peer) =
+                        desk.refresh_same_dir_peer(side, profile, attempt, &root, &dir)
+                    {
+                        refreshes.push(peer);
+                    }
+                }
+                if let Some(deed) = desk.deeds[side].as_mut() {
+                    deed.done = done_count;
+                    deed.failed = failed_total;
+                    deed.cancel_batch = None;
+                    deed.verify = None;
+                    if failed_total == 0 && stopped_early == 0 {
+                        deed.state = DeedState::Done;
+                        deed.note = if total == 1 {
+                            format!("Удалено: {}", deed.name)
+                        } else {
+                            format!("Удалено объектов: {done_count}")
+                        };
+                    } else if stopped_early > 0 {
+                        deed.state = DeedState::Failed;
+                        deed.note = format!(
+                            "Удаление остановлено: удалено {done_count} из {total}, пропущено: {stopped_early}, ошибок: {failed_total}"
+                        );
+                    } else if total == 1 {
+                        deed.state = DeedState::Failed;
+                        deed.note = combined_details
+                            .first()
+                            .map(|d| d.note.clone())
+                            .unwrap_or_else(|| "Не удалось удалить".into());
+                    } else {
+                        let first_err = combined_details
+                            .first()
+                            .map(|d| format!("{} — {}", d.name, d.note))
+                            .unwrap_or_default();
+                        deed.state = DeedState::Failed;
+                        deed.note = format!(
+                            "Удалено {done_count} из {total}, не удалось: {failed_total} ({first_err})"
+                        );
+                    }
+                    deed.details = combined_details;
+                }
+                notify = true;
+            }
+        }
+        if notify {
+            self.tell(side);
+        }
+        for (r_side, req) in refreshes {
+            tokio::spawn(self.clone().follow(r_side, req));
+        }
+    }
+
+    async fn verify_deed(
+        self: Arc<Self>,
+        side: usize,
+        deed_id: u64,
+        store: Store,
+        root: RootId,
+        dir: RelPath,
+        verify: VerifyPending,
+    ) {
+        let attempt = store.attempt();
+        enum Verified {
+            Done {
+                note: String,
+                focus: Option<RawName>,
+                done_count: usize,
+                failed_count: usize,
+                details: Vec<DeedDetail>,
+                need_refresh: bool,
+            },
+            Failed {
+                note: String,
+                done_count: usize,
+                failed_count: usize,
+                details: Vec<DeedDetail>,
+                need_refresh: bool,
+            },
+            Unknown {
+                note: String,
+                keep_verify: Option<VerifyPending>,
+            },
+        }
+
+        let outcome = match &verify {
+            VerifyPending::Mkdir { name } => match store.stat_entry(&root, &dir, name).await {
+                Ok(Some(EntryInfo {
+                    kind: EntryKind::Directory,
+                    ..
+                })) => Verified::Done {
+                    note: format!(
+                        "После проверки на диске: папка «{}» создана",
+                        name.display_text()
+                    ),
+                    focus: Some(name.clone()),
+                    done_count: 1,
+                    failed_count: 0,
+                    details: Vec::new(),
+                    need_refresh: true,
+                },
+                Ok(None) => Verified::Failed {
+                    note: format!(
+                        "После проверки на диске: папка «{}» не создана",
+                        name.display_text()
+                    ),
+                    done_count: 0,
+                    failed_count: 1,
+                    details: Vec::new(),
+                    need_refresh: false,
+                },
+                Ok(Some(_)) => Verified::Failed {
+                    note: format!(
+                        "После проверки на диске: имя «{}» занято другим объектом",
+                        name.display_text()
+                    ),
+                    done_count: 0,
+                    failed_count: 1,
+                    details: Vec::new(),
+                    need_refresh: false,
+                },
+                Err(_) => Verified::Unknown {
+                    note: "Не удалось проверить результат на диске — итог неизвестен".into(),
+                    keep_verify: Some(verify.clone()),
+                },
+            },
+            VerifyPending::Touch { name } => match store.stat_entry(&root, &dir, name).await {
+                Ok(Some(EntryInfo {
+                    kind: EntryKind::RegularFile,
+                    version: Some(v),
+                })) if v.size == 0 => Verified::Done {
+                    note: format!(
+                        "После проверки на диске: пустой файл «{}» создан",
+                        name.display_text()
+                    ),
+                    focus: Some(name.clone()),
+                    done_count: 1,
+                    failed_count: 0,
+                    details: Vec::new(),
+                    need_refresh: true,
+                },
+                Ok(Some(EntryInfo {
+                    kind: EntryKind::RegularFile,
+                    ..
+                })) => Verified::Unknown {
+                    note: format!(
+                        "После проверки на диске: файл «{}» существует и не пуст — итог создания неизвестен",
+                        name.display_text()
+                    ),
+                    keep_verify: None,
+                },
+                Ok(None) => Verified::Failed {
+                    note: format!(
+                        "После проверки на диске: файл «{}» не создан",
+                        name.display_text()
+                    ),
+                    done_count: 0,
+                    failed_count: 1,
+                    details: Vec::new(),
+                    need_refresh: false,
+                },
+                Ok(Some(_)) => Verified::Failed {
+                    note: format!(
+                        "После проверки на диске: имя «{}» занято папкой или ссылкой",
+                        name.display_text()
+                    ),
+                    done_count: 0,
+                    failed_count: 1,
+                    details: Vec::new(),
+                    need_refresh: false,
+                },
+                Err(_) => Verified::Unknown {
+                    note: "Не удалось проверить результат на диске — итог неизвестен".into(),
+                    keep_verify: Some(verify.clone()),
+                },
+            },
+            VerifyPending::Rename {
+                from,
+                to,
+                from_kind,
+                from_version,
+            } => {
+                let (src, dst) = tokio::join!(
+                    store.stat_entry(&root, &dir, from),
+                    store.stat_entry(&root, &dir, to),
+                );
+                match (src, dst) {
+                    (Ok(None), Ok(Some(to_info)))
+                        if info_matches_snapshot(&to_info, from_kind, from_version.as_ref()) =>
+                    {
+                        Verified::Done {
+                            note: format!(
+                                "После проверки на диске: переименовано в «{}»",
+                                to.display_text()
+                            ),
+                            focus: Some(to.clone()),
+                            done_count: 1,
+                            failed_count: 0,
+                            details: Vec::new(),
+                            need_refresh: true,
+                        }
+                    }
+                    (Ok(Some(from_info)), Ok(None))
+                        if info_matches_snapshot(&from_info, from_kind, from_version.as_ref()) =>
+                    {
+                        Verified::Failed {
+                            note: format!(
+                                "После проверки на диске: «{}» осталось под прежним именем, переименование не выполнилось",
+                                from.display_text()
+                            ),
+                            done_count: 0,
+                            failed_count: 1,
+                            details: Vec::new(),
+                            need_refresh: false,
+                        }
+                    }
+                    (Err(_), _) | (_, Err(_)) => Verified::Unknown {
+                        note: "Не удалось проверить переименование на диске — итог неизвестен".into(),
+                        keep_verify: Some(verify.clone()),
+                    },
+                    _ => Verified::Unknown {
+                        note: "После проверки на диске состояние изменилось — итог переименования неизвестен".into(),
+                        keep_verify: None,
+                    },
+                }
+            }
+            VerifyPending::Remove {
+                done_count,
+                failed_details,
+                failed_total,
+                uncertain,
+                unsent_count,
+            } => match store.stat_entry(&root, &dir, &uncertain.name).await {
+                Ok(None) => {
+                    let total_done = *done_count + 1;
+                    let mut details = failed_details.clone();
+                    if details.len() < SHOWN {
+                        details.push(DeedDetail {
+                            name: uncertain.display_name.clone(),
+                            full_name: uncertain.full_name.clone(),
+                            kind: kind_label(&uncertain.kind),
+                            ok: true,
+                            note: "подтверждено на диске: удалено".into(),
+                            tag: uncertain.tag.clone(),
+                            ambiguous: uncertain.ambiguous,
+                        });
+                    }
+                    if *failed_total == 0 && *unsent_count == 0 {
+                        Verified::Done {
+                            note: if total_done == 1 {
+                                format!(
+                                    "После проверки на диске: «{}» удалён",
+                                    uncertain.display_name
+                                )
+                            } else {
+                                format!("После проверки на диске: удалено ({total_done})")
+                            },
+                            focus: None,
+                            done_count: total_done,
+                            failed_count: 0,
+                            details,
+                            need_refresh: true,
+                        }
+                    } else {
+                        Verified::Failed {
+                            note: format!(
+                                "После проверки на диске: «{}» удалён. Всего удалено: {total_done}, не удалялись после обрыва: {unsent_count}, ошибок: {failed_total}",
+                                uncertain.display_name
+                            ),
+                            done_count: total_done,
+                            failed_count: *failed_total,
+                            details,
+                            need_refresh: true,
+                        }
+                    }
+                }
+                Ok(Some(info))
+                    if info_matches_snapshot(
+                        &info,
+                        &uncertain.kind,
+                        uncertain.version.as_ref(),
+                    ) =>
+                {
+                    let mut details = failed_details.clone();
+                    if details.len() < SHOWN {
+                        details.push(DeedDetail {
+                            name: uncertain.display_name.clone(),
+                            full_name: uncertain.full_name.clone(),
+                            kind: kind_label(&uncertain.kind),
+                            ok: false,
+                            note: "остался на диске, удаление не выполнилось".into(),
+                            tag: uncertain.tag.clone(),
+                            ambiguous: uncertain.ambiguous,
+                        });
+                    }
+                    let failed_now = *failed_total + 1;
+                    let note = if *done_count == 0 && *unsent_count == 0 && *failed_total == 0 {
+                        format!(
+                            "После проверки на диске: «{}» остался на месте, удаление не выполнилось",
+                            uncertain.display_name
+                        )
+                    } else {
+                        format!(
+                            "После проверки на диске: «{}» остался на месте. Удалено до обрыва: {done_count}, не удалялись: {unsent_count}, ошибок: {failed_now}",
+                            uncertain.display_name
+                        )
+                    };
+                    Verified::Failed {
+                        note,
+                        done_count: *done_count,
+                        failed_count: failed_now,
+                        details,
+                        need_refresh: *done_count > 0,
+                    }
+                }
+                Ok(Some(_)) => Verified::Unknown {
+                    note: format!(
+                        "После проверки на диске: «{}» изменился — итог удаления неизвестен",
+                        uncertain.display_name
+                    ),
+                    keep_verify: None,
+                },
+                Err(_) => Verified::Unknown {
+                    note: "Не удалось проверить удаление на диске — итог неизвестен".into(),
+                    keep_verify: Some(verify.clone()),
+                },
+            },
+        };
+
+        let mut refresh_req: Option<PageRequest> = None;
+        let mut notify = false;
+        {
+            let mut desk = held(&self.desk);
+            if desk.deed_matches(side, deed_id, attempt, &root, &dir) {
+                let (show_hidden, filter) = {
+                    let pane = desk.panes.pane(SIDES[side]);
+                    (pane.show_hidden(), pane.filter().to_owned())
+                };
+                match outcome {
+                    Verified::Done {
+                        note,
+                        focus,
+                        done_count,
+                        failed_count,
+                        details,
+                        need_refresh,
+                    } => {
+                        let hidden_by = focus.as_ref().map_or(DeedHiddenBy::None, |n| {
+                            entry_hidden_by(n, show_hidden, &filter)
+                        });
+                        if let Some(deed) = desk.deeds[side].as_mut() {
+                            deed.state = DeedState::Done;
+                            deed.done = done_count;
+                            deed.failed = failed_count;
+                            deed.details = details;
+                            deed.verify = None;
+                            deed.target_raw = focus.clone();
+                            deed.hidden_by = hidden_by;
+                            deed.base_done_note = note.clone();
+                            deed.note = with_hidden_suffix(&note, hidden_by, &filter);
+                        }
+                        if let Some(target) = focus {
+                            let pane = desk.panes.pane_mut(SIDES[side]);
+                            if let Some(pos) = pane.visible_position(&target) {
+                                pane.move_cursor(pos);
+                            } else {
+                                pane.set_pending_cursor(target);
+                                if need_refresh {
+                                    pane.invalidate_current_cache();
+                                    refresh_req = desk.panes.refresh(SIDES[side]).ok();
+                                }
+                            }
+                        } else if need_refresh {
+                            desk.panes.pane_mut(SIDES[side]).invalidate_current_cache();
+                            refresh_req = desk.panes.refresh(SIDES[side]).ok();
+                        }
+                    }
+                    Verified::Failed {
+                        note,
+                        done_count,
+                        failed_count,
+                        details,
+                        need_refresh,
+                    } => {
+                        if let Some(deed) = desk.deeds[side].as_mut() {
+                            deed.state = DeedState::Failed;
+                            deed.done = done_count;
+                            deed.failed = failed_count;
+                            deed.details = details;
+                            deed.verify = None;
+                            deed.note = note;
+                        }
+                        if need_refresh {
+                            desk.panes.pane_mut(SIDES[side]).invalidate_current_cache();
+                            refresh_req = desk.panes.refresh(SIDES[side]).ok();
+                        }
+                    }
+                    Verified::Unknown { note, keep_verify } => {
+                        if let Some(deed) = desk.deeds[side].as_mut() {
+                            deed.state = DeedState::Unknown;
+                            deed.verify = keep_verify;
+                            deed.note = note;
+                        }
+                    }
+                }
+                notify = true;
+            }
+        }
+        if notify {
+            self.tell(side);
+        }
+        if let Some(req) = refresh_req {
+            tokio::spawn(self.clone().follow(side, req));
         }
     }
 
@@ -1941,10 +3121,14 @@ impl Engine {
         let info = self.shared.endpoint_info(profile);
         let number = {
             let mut desk = held(&self.shared.desk);
+            if desk.working(side) {
+                return;
+            }
             let number = desk.number();
             desk.asked[side] = number;
             desk.trouble[side] = None;
             desk.preview_error[side] = None;
+            desk.deeds[side] = None;
             desk.opening[side] = Some((profile, info, path.clone()));
             number
         };
@@ -1960,11 +3144,14 @@ impl Engine {
     pub fn files_go(&self, side: usize, what: &str, key: &str) -> bool {
         let request = {
             let mut desk = held(&self.shared.desk);
-            if desk.opening[side].is_some() {
+            if desk.opening[side].is_some() || what != "refresh" && desk.working(side) {
                 return false;
             }
             desk.trouble[side] = None;
             desk.preview_error[side] = None;
+            if what != "refresh" {
+                desk.deeds[side] = None;
+            }
             let (panes, at) = (&mut desk.panes, SIDES[side]);
             match what {
                 "enter" => unhex(key).and_then(|name| panes.enter_dir(at, &name).ok()),
@@ -2030,6 +3217,7 @@ impl Engine {
     pub fn files_filter(&self, side: usize, text: &str) {
         let mut desk = held(&self.shared.desk);
         desk.panes.pane_mut(SIDES[side]).set_filter(text);
+        desk.update_deed_visibility(side);
     }
 
     pub fn files_set(&self, side: usize, what: &str, value: &str) {
@@ -2055,6 +3243,7 @@ impl Engine {
             _ => {}
         }
         pane.set_sort(sort);
+        desk.update_deed_visibility(side);
     }
 
     pub fn files_preview(&self, side: usize, key: &str) {
@@ -2079,6 +3268,461 @@ impl Engine {
             self.runtime.spawn(self.shared.clone().look(side, request));
         } else {
             self.shared.tell(side);
+        }
+    }
+
+    /// Изменить сами файлы: mkdir, touch, rename, remove, confirm, cancel.
+    /// Ответ сразу: `{ok, note}`. Ход и итог приходят в `files_view.deed`.
+    pub fn files_do(&self, side: usize, what: &str, key: &str, text: &str) -> Value {
+        let err = |note: &str| json!({ "ok": false, "note": note });
+        let ok = |note: &str| json!({ "ok": true, "note": note });
+
+        match what {
+            "cancel" => {
+                let (reply, notify) = {
+                    let mut desk = held(&self.shared.desk);
+                    let Some(deed) = desk.deeds[side].as_mut() else {
+                        return ok("");
+                    };
+                    match deed.state {
+                        DeedState::Asking
+                        | DeedState::Done
+                        | DeedState::Failed
+                        | DeedState::Unknown => {
+                            desk.deeds[side] = None;
+                            (ok(""), true)
+                        }
+                        DeedState::Working => {
+                            if let Some(flag) = deed.cancel_batch.as_ref() {
+                                flag.store(true, Ordering::Release);
+                                (ok("Останавливаем удаление после текущего объекта"), false)
+                            } else {
+                                (err("Действие уже отправлено, дождитесь ответа"), false)
+                            }
+                        }
+                    }
+                };
+                if notify {
+                    self.shared.tell(side);
+                }
+                return reply;
+            }
+            "confirm" => {
+                let spawn_args = {
+                    let mut desk = held(&self.shared.desk);
+                    let Some(deed) = desk.deeds[side].as_ref() else {
+                        return err("Нет действия, ожидающего подтверждения");
+                    };
+                    if deed.state != DeedState::Asking || deed.what != DeedKind::Remove {
+                        return err("Нет удаления, ожидающего подтверждения");
+                    }
+                    let (deed_id, profile, attempt, open_dir_id, asked_seq, root, dir) = (
+                        deed.id,
+                        deed.profile,
+                        deed.attempt,
+                        deed.open_dir_id,
+                        deed.asked_seq,
+                        deed.root.clone(),
+                        deed.dir.clone(),
+                    );
+                    let pane_ok = desk.opening[side].is_none()
+                        && desk.asked[side] == asked_seq
+                        && desk.trouble[side].is_none()
+                        && {
+                            let pane = desk.panes.pane(SIDES[side]);
+                            !matches!(pane.status(), DirStatus::Stale { .. })
+                                && pane.open_dir_id() == open_dir_id
+                                && pane.location().is_some_and(|loc| {
+                                    loc.profile.0 == profile
+                                        && loc.attempt == attempt
+                                        && loc.root.id == root
+                                        && loc.path == dir
+                                })
+                        };
+                    if !pane_ok {
+                        if let Some(d) = desk.deeds[side].as_mut() {
+                            d.pending_delete = None;
+                            d.state = DeedState::Failed;
+                            d.note =
+                                "Папка или соединение сменились после вопроса — удаление отменено"
+                                    .into();
+                        }
+                        drop(desk);
+                        self.shared.tell(side);
+                        return err(
+                            "Папка или соединение сменились после вопроса — удаление отменено",
+                        );
+                    }
+                    let targets = desk.deeds[side]
+                        .as_ref()
+                        .and_then(|d| d.pending_delete.clone())
+                        .unwrap_or_default();
+                    if targets.is_empty() {
+                        return err("Список удаления пуст");
+                    }
+                    for t in &targets {
+                        if let Some(reason) =
+                            desk.copy_conflict(profile, &root, &dir, &t.name, false)
+                        {
+                            if let Some(d) = desk.deeds[side].as_mut() {
+                                d.pending_delete = None;
+                                d.state = DeedState::Failed;
+                                d.note = reason.into();
+                            }
+                            drop(desk);
+                            self.shared.tell(side);
+                            return err(reason);
+                        }
+                    }
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    if let Some(d) = desk.deeds[side].as_mut() {
+                        d.pending_delete = None;
+                        d.state = DeedState::Working;
+                        d.done = 0;
+                        d.failed = 0;
+                        d.cancel_batch = Some(cancel.clone());
+                        d.note = if targets.len() == 1 {
+                            format!("Удаляем «{}»…", targets[0].display_name)
+                        } else {
+                            format!("Удаляем (0 из {})…", targets.len())
+                        };
+                    }
+                    (deed_id, profile, attempt, root, dir, targets, cancel)
+                };
+                self.shared.tell(side);
+                let (deed_id, profile, attempt, root, dir, targets, cancel) = spawn_args;
+                self.runtime.spawn(
+                    self.shared
+                        .clone()
+                        .run_remove(side, deed_id, profile, attempt, root, dir, targets, cancel),
+                );
+                return ok("");
+            }
+            "mkdir" | "touch" | "rename" | "remove" => {}
+            _ => return err("Неизвестное действие"),
+        }
+
+        // Общая проверка состояния панели и формирование снимка контекста.
+        let mut desk = held(&self.shared.desk);
+        if desk.opening[side].is_some() {
+            return err("Папка ещё открывается — подождите");
+        }
+        if desk.working(side) {
+            return err("Подождите окончания предыдущего действия в этой панели");
+        }
+        let pane = desk.panes.pane(SIDES[side]);
+        if matches!(pane.status(), DirStatus::Stale { .. }) {
+            return err("Связь с сервером потеряна — переподключитесь и повторите");
+        }
+        if matches!(
+            pane.status(),
+            DirStatus::PermissionDenied { .. } | DirStatus::Error { .. }
+        ) || desk.trouble[side].is_some()
+        {
+            return err("В этой папке нельзя выполнять действия: сначала откройте её без ошибки");
+        }
+        let Some(at) = pane.location().cloned() else {
+            return err("В этой панели не открыта папка");
+        };
+        let profile = at.profile.0;
+        let attempt = at.attempt;
+        let open_dir_id = pane.open_dir_id();
+        let asked_seq = desk.asked[side];
+        let root = at.root.id.clone();
+        let dir = at.path.clone();
+        let host = host_from_labels(&at.labels);
+        let user = at.labels.user_label.clone();
+        let is_root = profile != HERE && user == "root";
+        let path = full_path(&at.root.label, &dir);
+        let place = if profile == HERE {
+            format!("{LOCAL_HOST} · {path}")
+        } else {
+            format!("{} · {path}", at.labels.host_label)
+        };
+        let platform = name_platform(profile);
+
+        match what {
+            "mkdir" | "touch" => {
+                let kind = if what == "mkdir" {
+                    DeedKind::Mkdir
+                } else {
+                    DeedKind::Touch
+                };
+                let new_name = match validate_new_name(text, platform) {
+                    Ok(name) => name,
+                    Err(reject) => return err(&reject.message_ru()),
+                };
+                if let Some(reason) = desk.copy_conflict(profile, &root, &dir, &new_name, true) {
+                    return err(reason);
+                }
+                let deed_id = desk.number();
+                let disp = new_name.display_text();
+                let verify = if kind == DeedKind::Mkdir {
+                    VerifyPending::Mkdir {
+                        name: new_name.clone(),
+                    }
+                } else {
+                    VerifyPending::Touch {
+                        name: new_name.clone(),
+                    }
+                };
+                desk.deeds[side] = Some(Deed {
+                    id: deed_id,
+                    what: kind,
+                    state: DeedState::Working,
+                    profile,
+                    attempt,
+                    open_dir_id,
+                    asked_seq,
+                    root: root.clone(),
+                    dir: dir.clone(),
+                    host,
+                    user,
+                    is_root,
+                    path,
+                    place,
+                    name: disp.clone(),
+                    from_name: String::new(),
+                    target_raw: Some(new_name.clone()),
+                    names: vec![disp.clone()],
+                    count: 1,
+                    done: 0,
+                    failed: 0,
+                    files: usize::from(kind == DeedKind::Touch),
+                    dirs: usize::from(kind == DeedKind::Mkdir),
+                    links: 0,
+                    other: 0,
+                    hidden_by: DeedHiddenBy::None,
+                    base_done_note: String::new(),
+                    note: if kind == DeedKind::Mkdir {
+                        format!("Создаём папку «{disp}»…")
+                    } else {
+                        format!("Создаём файл «{disp}»…")
+                    },
+                    details: Vec::new(),
+                    pending_delete: None,
+                    cancel_batch: None,
+                    verify: Some(verify),
+                });
+                drop(desk);
+                self.shared.tell(side);
+                self.runtime.spawn(self.shared.clone().run_single_deed(
+                    side, deed_id, kind, profile, attempt, root, dir, None, new_name,
+                ));
+                ok("")
+            }
+            "rename" => {
+                let Some(old_name) = unhex(key) else {
+                    return err("Неверный ключ записи для переименования");
+                };
+                let Some(entry) = desk
+                    .panes
+                    .pane(SIDES[side])
+                    .entry_by_name(&old_name)
+                    .cloned()
+                else {
+                    return err("Запись не найдена в текущей папке");
+                };
+                let new_name = match validate_new_name(text, platform) {
+                    Ok(name) => name,
+                    Err(reject) => return err(&reject.message_ru()),
+                };
+                if new_name == old_name {
+                    return err("Новое имя совпадает с прежним");
+                }
+                if let Some(reason) = desk.copy_conflict(profile, &root, &dir, &old_name, false) {
+                    return err(reason);
+                }
+                if let Some(reason) = desk.copy_conflict(profile, &root, &dir, &new_name, true) {
+                    return err(reason);
+                }
+                let deed_id = desk.number();
+                let from_disp = old_name.display_text();
+                let to_disp = new_name.display_text();
+                let verify = VerifyPending::Rename {
+                    from: old_name.clone(),
+                    to: new_name.clone(),
+                    from_kind: entry.kind.clone(),
+                    from_version: entry.file_version(),
+                };
+                desk.deeds[side] = Some(Deed {
+                    id: deed_id,
+                    what: DeedKind::Rename,
+                    state: DeedState::Working,
+                    profile,
+                    attempt,
+                    open_dir_id,
+                    asked_seq,
+                    root: root.clone(),
+                    dir: dir.clone(),
+                    host,
+                    user,
+                    is_root,
+                    path,
+                    place,
+                    name: to_disp.clone(),
+                    from_name: from_disp.clone(),
+                    target_raw: Some(new_name.clone()),
+                    names: vec![to_disp.clone()],
+                    count: 1,
+                    done: 0,
+                    failed: 0,
+                    files: usize::from(entry.kind.is_regular_file()),
+                    dirs: usize::from(entry.kind.is_dir()),
+                    links: usize::from(entry.kind.is_symlink()),
+                    other: usize::from(matches!(entry.kind, EntryKind::Unknown)),
+                    hidden_by: DeedHiddenBy::None,
+                    base_done_note: String::new(),
+                    note: format!("Переименовываем «{from_disp}» в «{to_disp}»…"),
+                    details: Vec::new(),
+                    pending_delete: None,
+                    cancel_batch: None,
+                    verify: Some(verify),
+                });
+                drop(desk);
+                self.shared.tell(side);
+                self.runtime.spawn(self.shared.clone().run_single_deed(
+                    side,
+                    deed_id,
+                    DeedKind::Rename,
+                    profile,
+                    attempt,
+                    root,
+                    dir,
+                    Some(old_name),
+                    new_name,
+                ));
+                ok("")
+            }
+            "remove" => {
+                let raw_targets: Vec<RawName> = if !key.is_empty() {
+                    let Some(name) = unhex(key) else {
+                        return err("Неверный ключ записи для удаления");
+                    };
+                    vec![name]
+                } else {
+                    let pane = desk.panes.pane(SIDES[side]);
+                    if !pane.selected_names().is_empty() {
+                        pane.ordered_selected_names()
+                    } else if let Some(cur) = pane.cursor().cloned() {
+                        vec![cur]
+                    } else {
+                        return err("Выберите файл или папку для удаления");
+                    }
+                };
+                if raw_targets.is_empty() {
+                    return err("Выберите файл или папку для удаления");
+                }
+                if raw_targets.len() > MAX_DEED_DELETE_BATCH {
+                    return err(&format!(
+                        "За один раз можно удалить не больше {MAX_DEED_DELETE_BATCH} объектов (выбрано {})",
+                        raw_targets.len()
+                    ));
+                }
+
+                let name_refs: Vec<&RawName> = raw_targets.iter().collect();
+                let ambig_flags = mark_visually_ambiguous(&name_refs);
+
+                let mut targets = Vec::with_capacity(raw_targets.len());
+                let (mut files, mut dirs, mut links, mut other) = (0usize, 0usize, 0usize, 0usize);
+                for (i, raw_name) in raw_targets.into_iter().enumerate() {
+                    if let Some(reason) = desk.copy_conflict(profile, &root, &dir, &raw_name, false)
+                    {
+                        return err(reason);
+                    }
+                    let Some(entry) = desk
+                        .panes
+                        .pane(SIDES[side])
+                        .entry_by_name(&raw_name)
+                        .cloned()
+                    else {
+                        return err("Запись не найдена в текущей папке");
+                    };
+                    match entry.kind {
+                        EntryKind::RegularFile => files += 1,
+                        EntryKind::Directory => dirs += 1,
+                        EntryKind::Symlink { .. } => links += 1,
+                        EntryKind::Unknown => other += 1,
+                    }
+                    let ambiguous = ambig_flags.get(i).copied().unwrap_or(false);
+                    let tag =
+                        if ambiguous || !raw_name.is_valid_utf8() || raw_name.has_control_chars() {
+                            raw_name.raw_byte_tag()
+                        } else {
+                            String::new()
+                        };
+                    targets.push(DeleteTarget {
+                        display_name: raw_name.display_text(),
+                        full_name: raw_name.display_text_full().chars().take(512).collect(),
+                        version: entry.file_version(),
+                        kind: entry.kind,
+                        name: raw_name,
+                        tag,
+                        ambiguous,
+                    });
+                }
+
+                let deed_id = desk.number();
+                let count = targets.len();
+                let first_name = targets[0].display_name.clone();
+                let names: Vec<String> = targets
+                    .iter()
+                    .take(SHOWN)
+                    .map(|t| t.display_name.clone())
+                    .collect();
+                let details: Vec<DeedDetail> = targets
+                    .iter()
+                    .take(SHOWN)
+                    .map(|t| DeedDetail {
+                        name: t.display_name.clone(),
+                        full_name: t.full_name.clone(),
+                        kind: kind_label(&t.kind),
+                        ok: true,
+                        note: String::new(),
+                        tag: t.tag.clone(),
+                        ambiguous: t.ambiguous,
+                    })
+                    .collect();
+
+                desk.deeds[side] = Some(Deed {
+                    id: deed_id,
+                    what: DeedKind::Remove,
+                    state: DeedState::Asking,
+                    profile,
+                    attempt,
+                    open_dir_id,
+                    asked_seq,
+                    root,
+                    dir,
+                    host,
+                    user,
+                    is_root,
+                    path,
+                    place,
+                    name: first_name,
+                    from_name: String::new(),
+                    target_raw: None,
+                    names,
+                    count,
+                    done: 0,
+                    failed: 0,
+                    files,
+                    dirs,
+                    links,
+                    other,
+                    hidden_by: DeedHiddenBy::None,
+                    base_done_note: String::new(),
+                    note: "Вернуть удалённое нельзя: корзины нет.".into(),
+                    details,
+                    pending_delete: Some(targets),
+                    cancel_batch: None,
+                    verify: None,
+                });
+                drop(desk);
+                self.shared.tell(side);
+                ok("")
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -3322,5 +4966,503 @@ mod tests {
             AdapterCommand::CommitTempToFinal { .. }
         ));
         let _ = name;
+    }
+
+    #[test]
+    fn files_do_mkdir_touch_rename_remove_cursor_hidden_and_filter() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"alpha").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"beta").unwrap();
+        std::fs::write(dir.path().join("c.txt"), b"gamma").unwrap();
+
+        open_local(&engine, 0, dir.path(), "ready");
+
+        // 1. Validation rejects bad names BEFORE sending.
+        for bad in ["", ".", "..", "a/b", "a\0b", "a\nb", "a\u{202E}txt"] {
+            let res = engine.files_do(0, "mkdir", "", bad);
+            assert_eq!(res["ok"], false, "should reject {bad:?}: {res}");
+            assert!(!res["note"].as_str().unwrap().is_empty());
+        }
+        if cfg!(windows) {
+            for bad in ["CON", "nul.txt", "a:b", "dot.", "sp ", "a\\b"] {
+                let res = engine.files_do(0, "touch", "", bad);
+                assert_eq!(res["ok"], false, "should reject Windows {bad:?}: {res}");
+            }
+        }
+
+        // 2. mkdir creates directory, refreshes list, and places cursor on created dir.
+        let r = engine.files_do(0, "mkdir", "", "новая папка");
+        assert_eq!(r["ok"], true, "{r}");
+        wait_until(5_000, || {
+            let v = engine.files_view(0, 0, 50);
+            v["deed"]["state"] == "done" && v["status"] == "ready" && v["total"] == 4
+        });
+        assert!(dir.path().join("новая папка").is_dir());
+        let v = engine.files_view(0, 0, 50);
+        let cur = v["cursor"].as_u64().unwrap() as usize;
+        assert_eq!(v["rows"][cur]["display_name"], "новая папка");
+
+        // 3. Duplicate mkdir fails with clear note and never overwrites.
+        assert_eq!(engine.files_do(0, "mkdir", "", "новая папка")["ok"], true);
+        wait_until(5_000, || {
+            engine.files_view(0, 0, 50)["deed"]["state"] == "failed"
+        });
+        assert!(
+            !engine.files_view(0, 0, 50)["deed"]["note"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 4. touch creates hidden dotfile -> NOT silently hidden: hidden_by == "hidden",
+        //    and toggling hidden immediately puts cursor on `.env` and clears hidden_by!
+        assert_eq!(engine.files_do(0, "touch", "", ".env")["ok"], true);
+        wait_until(5_000, || {
+            let v = engine.files_view(0, 0, 50);
+            v["deed"]["state"] == "done" && v["total_entries"] == 5
+        });
+        let v_hid = engine.files_view(0, 0, 50);
+        assert_eq!(v_hid["deed"]["hidden_by"], "hidden");
+        assert!(v_hid["deed"]["note"].as_str().unwrap().contains("скрыт"));
+        engine.files_set(0, "hidden", "true");
+        let v_shown = engine.files_view(0, 0, 50);
+        assert_eq!(v_shown["deed"]["hidden_by"], "");
+        let cur = v_shown["cursor"].as_u64().unwrap() as usize;
+        assert_eq!(v_shown["rows"][cur]["display_name"], ".env");
+
+        // 5. Rename with active filter that hides the new name reports hidden_by == "filter".
+        engine.files_filter(0, "a.");
+        let v_filt = engine.files_view(0, 0, 50);
+        let key_a = v_filt["rows"][0]["key"].as_str().unwrap().to_owned();
+        assert_eq!(
+            engine.files_do(0, "rename", &key_a, "renamed_z.txt")["ok"],
+            true
+        );
+        wait_until(5_000, || {
+            let v = engine.files_view(0, 0, 50);
+            v["deed"]["state"] == "done" && v["deed"]["what"] == "rename" && v["status"] == "ready"
+        });
+        let v_after_ren = engine.files_view(0, 0, 50);
+        assert_eq!(v_after_ren["deed"]["hidden_by"], "filter");
+        assert!(dir.path().join("renamed_z.txt").is_file());
+        engine.files_filter(0, "");
+        let v_unfilt = engine.files_view(0, 0, 50);
+        assert_eq!(v_unfilt["deed"]["hidden_by"], "");
+        let cur = v_unfilt["cursor"].as_u64().unwrap() as usize;
+        assert_eq!(v_unfilt["rows"][cur]["display_name"], "renamed_z.txt");
+
+        // 6. Remove requires confirmation: remove -> asking (nothing deleted!) -> confirm -> neighbor cursor.
+        let idx_b = row_index_by_display(&v_unfilt, "b.txt");
+        let key_b = v_unfilt["rows"][idx_b]["key"].as_str().unwrap().to_owned();
+        assert_eq!(engine.files_do(0, "remove", &key_b, "")["ok"], true);
+        let ask = engine.files_view(0, 0, 50);
+        assert_eq!(ask["deed"]["state"], "asking");
+        assert_eq!(ask["deed"]["files"], 1);
+        assert_eq!(ask["deed"]["count"], 1);
+        assert!(
+            dir.path().join("b.txt").exists(),
+            "asking must not delete yet"
+        );
+
+        // Cancel clears asking without deleting.
+        assert_eq!(engine.files_do(0, "cancel", "", "")["ok"], true);
+        assert!(
+            engine.files_view(0, 0, 50)["deed"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(dir.path().join("b.txt").exists());
+
+        // Ask again and confirm -> b.txt removed, cursor moves to neighbor c.txt!
+        assert_eq!(engine.files_do(0, "remove", &key_b, "")["ok"], true);
+        assert_eq!(engine.files_do(0, "confirm", "", "")["ok"], true);
+        wait_until(5_000, || {
+            let v = engine.files_view(0, 0, 50);
+            v["deed"]["state"] == "done" && v["status"] == "ready" && v["total_entries"] == 4
+        });
+        assert!(!dir.path().join("b.txt").exists());
+        let after_del = engine.files_view(0, 0, 50);
+        let cur = after_del["cursor"].as_u64().unwrap() as usize;
+        assert_eq!(after_del["rows"][cur]["display_name"], "c.txt");
+    }
+
+    #[test]
+    fn files_do_remove_batch_partial_errors_version_guard_and_dir_switch() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ok1.txt"), b"1").unwrap();
+        std::fs::write(dir.path().join("changed.txt"), b"orig").unwrap();
+        std::fs::create_dir(dir.path().join("nonempty")).unwrap();
+        std::fs::write(dir.path().join("nonempty").join("keep.txt"), b"k").unwrap();
+        std::fs::write(dir.path().join("ok2.txt"), b"2").unwrap();
+
+        open_local(&engine, 0, dir.path(), "ready");
+
+        // 1. Folder switch after asking invalidates confirmation (nothing deleted).
+        let view = engine.files_view(0, 0, 50);
+        let key_ok1 = view["rows"][row_index_by_display(&view, "ok1.txt")]["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(engine.files_do(0, "remove", &key_ok1, "")["ok"], true);
+        open_local(&engine, 0, other_dir.path(), "empty");
+        assert_eq!(engine.files_do(0, "confirm", "", "")["ok"], false);
+        assert!(dir.path().join("ok1.txt").exists());
+
+        // 2. Select all 4 entries in dir, modify `changed.txt` between ask & confirm ->
+        //    non-empty dir fails, changed file fails, ok1 and ok2 STILL get deleted (first failure doesn't hide rest)!
+        open_local(&engine, 0, dir.path(), "ready");
+        engine.files_pick(0, 0, "all");
+        assert_eq!(engine.files_do(0, "remove", "", "")["ok"], true);
+        let ask = engine.files_view(0, 0, 50);
+        assert_eq!(ask["deed"]["state"], "asking");
+        assert_eq!(ask["deed"]["count"], 4);
+        assert_eq!(ask["deed"]["files"], 3);
+        assert_eq!(ask["deed"]["dirs"], 1);
+
+        std::fs::write(dir.path().join("changed.txt"), b"modified-size-longer").unwrap();
+
+        assert_eq!(engine.files_do(0, "confirm", "", "")["ok"], true);
+        wait_until(5_000, || {
+            engine.files_view(0, 0, 50)["deed"]["state"] == "failed"
+        });
+        let res = engine.files_view(0, 0, 50);
+        assert_eq!(res["deed"]["done"], 2);
+        assert_eq!(res["deed"]["failed"], 2);
+        assert!(!dir.path().join("ok1.txt").exists());
+        assert!(!dir.path().join("ok2.txt").exists());
+        assert!(dir.path().join("changed.txt").exists());
+        assert!(dir.path().join("nonempty").exists());
+        let details = res["deed"]["details"].as_array().unwrap();
+        assert!(details.iter().any(|d| d["name"] == "nonempty"
+            && d["ok"] == false
+            && d["note"].as_str().unwrap().contains("терминал")));
+        assert!(details.iter().any(|d| d["name"] == "changed.txt"
+            && d["ok"] == false
+            && d["note"].as_str().unwrap().contains("изменился")));
+    }
+
+    #[test]
+    fn files_do_blocks_active_copy_and_temp_file_and_enforces_1000_limit() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("busy.bin"), b"source-bytes").unwrap();
+        std::fs::write(dst.path().join(".rootrunner-part-t88-j1.tmp"), b"part").unwrap();
+
+        open_local(&engine, 0, src.path(), "ready");
+        open_local(&engine, 1, dst.path(), "ready");
+        engine.files_set(1, "hidden", "true");
+
+        let src_att = AttemptId::new(ProfileId(HERE), 1);
+        let src_root = held(&engine.shared.desk)
+            .panes
+            .pane(PaneSide::Left)
+            .location()
+            .unwrap()
+            .root
+            .id
+            .clone();
+        let src_dir = held(&engine.shared.desk)
+            .panes
+            .pane(PaneSide::Left)
+            .location()
+            .unwrap()
+            .path
+            .clone();
+        let dst_root = held(&engine.shared.desk)
+            .panes
+            .pane(PaneSide::Right)
+            .location()
+            .unwrap()
+            .root
+            .id
+            .clone();
+        let dst_dir = held(&engine.shared.desk)
+            .panes
+            .pane(PaneSide::Right)
+            .location()
+            .unwrap()
+            .path
+            .clone();
+
+        let mut carrier = VirtualCarrier::new(CarrierId(1), CarrierLimits::default()).unwrap();
+        carrier
+            .load_explicit(
+                CarrierSource {
+                    profile: ProfileId(HERE),
+                    attempt: src_att,
+                    project: project(),
+                    root: src_root,
+                    labels: EndpointLabels::new(LOCAL_HOST, LOCAL_USER, "", ""),
+                },
+                vec![
+                    rootrunner_files::CarrierItem::new(
+                        src_dir
+                            .join(RawName::from_str_checked("busy.bin").unwrap())
+                            .unwrap(),
+                        FileVersion::new(12, Some(100)),
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+        let dest_ctx = rootrunner_files::DestinationContext::new(
+            src_att,
+            project(),
+            dst_root,
+            dst_dir,
+            EndpointLabels::new(LOCAL_HOST, LOCAL_USER, "", ""),
+            Some(1024 * 1024),
+            Default::default(),
+        );
+        let plan = TransferPlan::build(&carrier, dest_ctx).unwrap();
+        let mut queue = TransferQueue::from_plan(
+            TransferId(88),
+            CarrierId(1),
+            &plan,
+            TransferLimits::default(),
+        )
+        .unwrap();
+        queue.start();
+        let dummy = Store::local(src_att);
+        held(&engine.shared.desk).copies.push(Copy {
+            id: 88,
+            queue,
+            courier: Arc::new(Courier::new(dummy.clone(), dummy)),
+            wake: Arc::new(Notify::new()),
+            source: HERE,
+            dest: HERE,
+            gone: false,
+            busy: true,
+        });
+
+        // Deleting or renaming source file of active copy is refused!
+        let v0 = engine.files_view(0, 0, 10);
+        let key_busy = v0["rows"][0]["key"].as_str().unwrap().to_owned();
+        let del_src = engine.files_do(0, "remove", &key_busy, "");
+        assert_eq!(del_src["ok"], false);
+        assert!(del_src["note"].as_str().unwrap().contains("копируется"));
+        let ren_src = engine.files_do(0, "rename", &key_busy, "other.bin");
+        assert_eq!(ren_src["ok"], false);
+
+        // Deleting or renaming temp file of active copy is refused!
+        let v1 = engine.files_view(1, 0, 10);
+        let key_tmp = v1["rows"][0]["key"].as_str().unwrap().to_owned();
+        let del_tmp = engine.files_do(1, "remove", &key_tmp, "");
+        assert_eq!(del_tmp["ok"], false);
+        assert!(del_tmp["note"].as_str().unwrap().contains("временный"));
+        let ren_tmp = engine.files_do(1, "rename", &key_tmp, "stolen.tmp");
+        assert_eq!(ren_tmp["ok"], false);
+
+        // 1001 selected entries rejected before asking!
+        let entries: Vec<_> = (0..1001)
+            .map(|i| {
+                rootrunner_files::DirEntry::regular_file(
+                    RawName::from_str_checked(&format!("f{i:04}.txt")).unwrap(),
+                    Some(1),
+                    Some(10),
+                )
+            })
+            .collect();
+        {
+            let mut desk = held(&engine.shared.desk);
+            desk.copies.clear();
+            let pane = desk.panes.pane_mut(PaneSide::Left);
+            pane.load_synthetic_entries(entries).unwrap();
+            pane.select_all_visible();
+        }
+        let over = engine.files_do(0, "remove", "", "");
+        assert_eq!(over["ok"], false);
+        assert!(over["note"].as_str().unwrap().contains("1000"));
+    }
+
+    #[test]
+    fn leaving_the_folder_waits_for_the_deletion() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for k in 0..300 {
+            std::fs::write(dir.path().join(format!("{k:03}")), b"x").unwrap();
+        }
+        open_local(&engine, 0, dir.path(), "ready");
+        engine.files_pick(0, 0, "all");
+        assert_eq!(engine.files_do(0, "remove", "", "")["ok"], true);
+        // Рабочее состояние держим сами, чтобы проверка не зависела от скорости диска.
+        held(&engine.shared.desk).deeds[0].as_mut().unwrap().state = DeedState::Working;
+        assert!(!engine.files_go(0, "up", ""));
+        assert!(!engine.files_go(0, "back", ""));
+        engine.files_open(0, HERE, String::new());
+        let desk = held(&engine.shared.desk);
+        assert!(desk.opening[0].is_none());
+        assert_eq!(desk.deeds[0].as_ref().unwrap().count, 300);
+    }
+
+    #[test]
+    fn files_do_verify_after_disconnect_reports_done_failed_and_unknown_accurately() {
+        let engine = Engine::new(env!("CARGO_PKG_VERSION")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("created_before_drop")).unwrap();
+        std::fs::write(dir.path().join("nonempty_touch.txt"), b"someone-wrote").unwrap();
+        std::fs::write(dir.path().join("still_old.txt"), b"v1").unwrap();
+        open_local(&engine, 0, dir.path(), "ready");
+
+        let (attempt, root, rel_dir, open_dir_id, asked_seq) = {
+            let desk = held(&engine.shared.desk);
+            let pane = desk.panes.pane(PaneSide::Left);
+            let loc = pane.location().unwrap();
+            (
+                loc.attempt,
+                loc.root.id.clone(),
+                loc.path.clone(),
+                pane.open_dir_id(),
+                desk.asked[0],
+            )
+        };
+        let store = engine.runtime.block_on(engine.shared.store(HERE)).unwrap();
+
+        // Case 1: mkdir already landed on disk before disconnect -> verify_deed reports Done!
+        let make_unknown = |id: u64, what: DeedKind, verify: VerifyPending| {
+            let mut desk = held(&engine.shared.desk);
+            desk.deeds[0] = Some(Deed {
+                id,
+                what,
+                state: DeedState::Unknown,
+                profile: HERE,
+                attempt,
+                open_dir_id,
+                asked_seq,
+                root: root.clone(),
+                dir: rel_dir.clone(),
+                host: LOCAL_HOST.into(),
+                user: LOCAL_USER.into(),
+                is_root: false,
+                path: dir.path().to_string_lossy().into_owned(),
+                place: LOCAL_HOST.into(),
+                name: "x".into(),
+                from_name: String::new(),
+                target_raw: None,
+                names: vec!["x".into()],
+                count: 1,
+                done: 0,
+                failed: 0,
+                files: 0,
+                dirs: 1,
+                links: 0,
+                other: 0,
+                hidden_by: DeedHiddenBy::None,
+                base_done_note: String::new(),
+                note: "unknown".into(),
+                details: Vec::new(),
+                pending_delete: None,
+                cancel_batch: None,
+                verify: Some(verify),
+            });
+        };
+
+        let mk = |s: &str| RawName::from_str_checked(s).unwrap();
+        make_unknown(
+            501,
+            DeedKind::Mkdir,
+            VerifyPending::Mkdir {
+                name: mk("created_before_drop"),
+            },
+        );
+        engine.runtime.block_on(engine.shared.clone().verify_deed(
+            0,
+            501,
+            store.clone(),
+            root.clone(),
+            rel_dir.clone(),
+            VerifyPending::Mkdir {
+                name: mk("created_before_drop"),
+            },
+        ));
+        assert_eq!(engine.files_view(0, 0, 10)["deed"]["state"], "done");
+
+        // Case 2: mkdir never happened -> verify_deed reports Failed!
+        make_unknown(
+            502,
+            DeedKind::Mkdir,
+            VerifyPending::Mkdir {
+                name: mk("never_created"),
+            },
+        );
+        engine.runtime.block_on(engine.shared.clone().verify_deed(
+            0,
+            502,
+            store.clone(),
+            root.clone(),
+            rel_dir.clone(),
+            VerifyPending::Mkdir {
+                name: mk("never_created"),
+            },
+        ));
+        assert_eq!(engine.files_view(0, 0, 10)["deed"]["state"], "failed");
+
+        // Case 3: touch where a non-empty file exists on disk -> stays Unknown!
+        make_unknown(
+            503,
+            DeedKind::Touch,
+            VerifyPending::Touch {
+                name: mk("nonempty_touch.txt"),
+            },
+        );
+        engine.runtime.block_on(engine.shared.clone().verify_deed(
+            0,
+            503,
+            store.clone(),
+            root.clone(),
+            rel_dir.clone(),
+            VerifyPending::Touch {
+                name: mk("nonempty_touch.txt"),
+            },
+        ));
+        assert_eq!(engine.files_view(0, 0, 10)["deed"]["state"], "unknown");
+
+        // Case 4: rename did not happen (`still_old.txt` untouched, target absent) -> Failed!
+        let old_info = engine
+            .runtime
+            .block_on(store.stat_entry(&root, &rel_dir, &mk("still_old.txt")))
+            .unwrap()
+            .unwrap();
+        let v_ren = VerifyPending::Rename {
+            from: mk("still_old.txt"),
+            to: mk("never_renamed.txt"),
+            from_kind: EntryKind::RegularFile,
+            from_version: old_info.version,
+        };
+        make_unknown(504, DeedKind::Rename, v_ren.clone());
+        engine.runtime.block_on(engine.shared.clone().verify_deed(
+            0,
+            504,
+            store.clone(),
+            root.clone(),
+            rel_dir.clone(),
+            v_ren,
+        ));
+        assert_eq!(engine.files_view(0, 0, 10)["deed"]["state"], "failed");
+
+        // Case 5: late verification for an old deed_id after pane moved away does NOT touch new pane!
+        let other = tempfile::tempdir().unwrap();
+        open_local(&engine, 0, other.path(), "empty");
+        engine.runtime.block_on(engine.shared.clone().verify_deed(
+            0,
+            501,
+            store,
+            root,
+            rel_dir,
+            VerifyPending::Mkdir {
+                name: mk("created_before_drop"),
+            },
+        ));
+        assert!(
+            engine.files_view(0, 0, 10)["deed"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
     }
 }

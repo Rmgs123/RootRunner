@@ -128,6 +128,10 @@ pub enum Event {
         data: Value,
     },
     /// Кто-то пришёл, ушёл или сдвинулся.
+    /// Изменилось то, что другие показывают в этой комнате.
+    Shows {
+        id: u64,
+    },
     People {
         id: u64,
     },
@@ -178,6 +182,8 @@ pub struct Term {
     input: mpsc::UnboundedSender<Input>,
     /// Событие об изменении уже отправлено и ещё не прочитано.
     told: AtomicBool,
+    /// Для показа другим: он читает экран сам, сколько бы ни ждал клиент.
+    stirred: watch::Sender<()>,
     reason: Mutex<&'static str>,
     /// При совместном доступе первым всегда берём screen.
     paste: Mutex<Option<Vec<u8>>>,
@@ -185,6 +191,19 @@ pub struct Term {
 }
 
 impl Term {
+    fn new(profile: u64, screen: Screen, input: mpsc::UnboundedSender<Input>) -> Self {
+        Self {
+            profile,
+            screen: Mutex::new(screen),
+            input,
+            told: AtomicBool::new(false),
+            stirred: watch::Sender::new(()),
+            reason: Mutex::new(""),
+            paste: Mutex::default(),
+            task: Mutex::default(),
+        }
+    }
+
     pub fn screen(&self) -> MutexGuard<'_, Screen> {
         held(&self.screen)
     }
@@ -195,9 +214,27 @@ impl Term {
 
     /// Сообщает об изменении один раз, пока клиент его не прочитал.
     fn tell(&self, name: &str, out: &Out) {
+        self.stirred.send_replace(());
         if !self.told.swap(true, Ordering::AcqRel) {
             out.say(Event::Terminal { term: name.into() });
         }
+    }
+
+    pub fn stir(&self) -> watch::Receiver<()> {
+        self.stirred.subscribe()
+    }
+
+    /// Оболочка без сервера для проверок.
+    #[cfg(test)]
+    pub fn blank(profile: u64) -> Arc<Self> {
+        let screen = Screen::new(Size::new(80, 24), Limits::default()).unwrap();
+        Arc::new(Self::new(profile, screen, mpsc::unbounded_channel().0))
+    }
+
+    #[cfg(test)]
+    pub fn end(&self) {
+        self.screen().disconnect();
+        self.stirred.send_replace(());
     }
 
     fn enqueue(&self, screen: &mut Screen, bytes: Vec<u8>, name: &str, out: &Out) -> bool {
@@ -300,6 +337,7 @@ struct Seen {
 
 /// Общее состояние движка и его задач.
 pub(crate) struct Shared {
+    handle: tokio::runtime::Handle,
     pub version: Version,
     out: Out,
     pub store: Mutex<Option<Store>>,
@@ -313,7 +351,17 @@ pub(crate) struct Shared {
     mark: u64,
 }
 
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // russh отправляет Close через tokio::spawn даже из деструктора потока.
+        let _scope = self.handle.enter();
+        held(&self.slots).clear();
+        *held(&self.desk) = Desk::new();
+    }
+}
+
 pub struct Engine {
+    pub(crate) access: Mutex<crate::access::Access>,
     pub(crate) shared: Arc<Shared>,
     events: std_mpsc::Receiver<Event>,
     terms: HashMap<String, Arc<Term>>,
@@ -332,6 +380,7 @@ impl Engine {
             .map_err(|_| "не удалось запустить потоки библиотеки".to_string())?;
         let (tx, events) = std_mpsc::channel();
         let shared = Shared {
+            handle: runtime.handle().clone(),
             version: Version::parse(version).map_err(|_| "неверный номер версии".to_string())?,
             out: Out(tx),
             store: Mutex::default(),
@@ -343,6 +392,7 @@ impl Engine {
             mark: mark(),
         };
         Ok(Self {
+            access: Mutex::default(),
             shared: Arc::new(shared),
             events,
             terms: HashMap::new(),
@@ -351,9 +401,39 @@ impl Engine {
         })
     }
 
-    pub fn open(&self, dir: &Path) -> Result<(), String> {
-        *held(&self.shared.store) = Some(Store::open(dir)?);
+    pub fn open(&self, dir: &Path, with_gate: bool) -> Result<(), String> {
+        let store = Store::open(dir)?;
+        if with_gate {
+            held(&self.access).start(dir, self.shared.version.clone(), &store);
+        }
+        *held(&self.shared.store) = Some(store);
         Ok(())
+    }
+
+    /// Закрываем вместе с личным runtime даже задачи, которые ещё не получили слот.
+    /// Старые очередь событий, SFTP, подтверждения и подсистемы не перейдут в новый интерфейс.
+    pub fn leave(&mut self) -> Result<(), String> {
+        let mut next = Self::new(env!("CARGO_PKG_VERSION"))?;
+        held(&self.access).leave();
+        std::mem::swap(&mut self.access, &mut next.access);
+        *held(&next.shared.store) = held(&self.shared.store).take();
+        let old = std::mem::replace(self, next);
+        drop(old.shared);
+        old.runtime.shutdown_timeout(Duration::from_secs(2));
+        Ok(())
+    }
+
+    pub fn personal(&self) -> (usize, usize) {
+        let mut ids = std::collections::HashSet::new();
+        let active = self
+            .terms
+            .values()
+            .filter(|term| held(&term.task).is_some())
+            .inspect(|t| {
+                ids.insert(t.profile);
+            })
+            .count();
+        (active, ids.len())
     }
 
     /// Не больше limit событий за раз, чтобы поток вывода не занял весь кадр.
@@ -361,6 +441,21 @@ impl Engine {
         let out: Vec<_> = self.events.try_iter().take(limit).collect();
         for event in &out {
             match event {
+                Event::Link {
+                    id,
+                    serial,
+                    event: "basic" | "shared",
+                    ..
+                } => {
+                    let slots = held(&self.shared.slots);
+                    if let Some(open) = slots.get(id).and_then(|s| s.open.as_ref())
+                        && open.hops.is_empty()
+                        && let Some(server) =
+                            held(&self.shared.store).as_ref().and_then(|s| s.find(*id))
+                    {
+                        held(&self.access).verified(server, *serial, &open.secrets);
+                    }
+                }
                 Event::Terminal { term } => {
                     if let Some(term) = self.terms.get(term) {
                         term.told.store(false, Ordering::Release);
@@ -384,6 +479,11 @@ impl Engine {
                         open.crowd.told.store(false, Ordering::Release);
                     }
                 }
+                Event::Shows { id } => {
+                    if let Some(crowd) = self.crowd(*id) {
+                        crowd.painted.store(false, Ordering::Release);
+                    }
+                }
                 _ => {}
             }
         }
@@ -401,10 +501,20 @@ impl Engine {
 
     /// Второй запущенный RootRunner мог поменять список.
     pub fn refresh_servers(&self) {
-        let changed = held(&self.shared.store)
-            .as_mut()
-            .is_some_and(Store::refresh);
-        if changed {
+        let mut locked = held(&self.shared.store);
+        let Some(store) = locked.as_mut() else { return };
+        let old = store.all().to_vec();
+        if store.refresh() {
+            for s in old {
+                if !store.find(s.id).is_some_and(|n| {
+                    n.name == s.name
+                        && n.ai == s.ai
+                        && n.about == s.about
+                        && n.profile() == s.profile()
+                }) {
+                    held(&self.access).revoke(s.id);
+                }
+            }
             self.shared.out.say(Event::Profiles);
         }
     }
@@ -424,6 +534,7 @@ impl Engine {
     }
 
     pub fn save(&self, server: Server) -> Result<u64, Refusal> {
+        held(&self.access).revoke(server.id);
         self.edit(|s| s.save(server)).unwrap_or(Err(Refusal {
             field: "id",
             hop: 0,
@@ -432,6 +543,7 @@ impl Engine {
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
+        held(&self.access).revoke(id);
         self.disconnect(id);
         self.edit(|s| s.remove(id)).unwrap_or(false)
     }
@@ -506,6 +618,7 @@ impl Engine {
             _ => return false,
         };
         let ((id, hop), host, port) = owner;
+        held(&self.access).revoke(id);
         self.edit(|s| {
             // Запись могли поправить, пока пользователь сверял ключ: к новому адресу он не относится.
             s.find(id)
@@ -531,6 +644,10 @@ impl Engine {
     }
 
     pub fn connect(&self, id: u64, hops: &[u64], serial: i64, secrets: Secrets) {
+        self.connect_inner(id, hops, serial, secrets, true);
+    }
+
+    fn connect_inner(&self, id: u64, hops: &[u64], serial: i64, secrets: Secrets, personal: bool) {
         let Route { server, hops, .. } = match self.route(id, hops) {
             Ok(route) => route,
             Err(event) => {
@@ -543,7 +660,9 @@ impl Engine {
             }
         };
         let shared = self.shared.clone();
+        held(&self.access).login(&server, personal && hops.is_empty(), serial, &secrets);
         // Прежнее соединение этой записи закрывается: второго входа под тем же номером нет.
+        let _scope = self.runtime.enter();
         held(&shared.slots).remove(&id);
         let task = self.runtime.spawn(async move {
             match enter(&shared, &server, serial, secrets.clone()).await {
@@ -610,12 +729,13 @@ impl Engine {
                 });
             }
         }
-        self.disconnect(id);
-        self.connect(id, &hops, serial, secrets);
+        self.close_link(id);
+        self.connect_inner(id, &hops, serial, secrets, false);
     }
 
     /// Отменяет вход или запрос ключа. О соединении, которое успело открыться, клиент ещё не знает: оно закрывается.
     pub fn cancel(&self, id: u64) {
+        let _scope = self.runtime.enter();
         let mut slots = held(&self.shared.slots);
         let Some(slot) = slots.get_mut(&id) else {
             return;
@@ -627,7 +747,14 @@ impl Engine {
         }
     }
 
+    /// Личное отключение. Пароль остаётся в памяти, только если сервер открыт для ИИ.
     pub fn disconnect(&mut self, id: u64) {
+        held(&self.access).left(id);
+        self.close_link(id);
+    }
+
+    fn close_link(&mut self, id: u64) {
+        let _scope = self.runtime.enter();
         let slot = held(&self.shared.slots).remove(&id);
         self.terms.retain(|_, term| {
             if term.profile == id
@@ -681,15 +808,7 @@ impl Engine {
         self.count += 1;
         let name = format!("term-{}", self.count);
         let (input, inbox) = mpsc::unbounded_channel();
-        let term = Arc::new(Term {
-            profile: id,
-            screen: Mutex::new(screen),
-            input,
-            told: AtomicBool::new(false),
-            reason: Mutex::new(""),
-            paste: Mutex::default(),
-            task: Mutex::default(),
-        });
+        let term = Arc::new(Term::new(id, screen, input));
         let task = self.runtime.spawn(shell(
             lines,
             size,
@@ -785,6 +904,33 @@ impl Engine {
             }
         }
         term.tell(name, &self.shared.out);
+    }
+
+    /// Показывает терминал на мониторе комнаты всем, кто в ней. Печатать в него они не могут.
+    pub fn show(&self, id: u64, monitor: &str, place: &str, term: &str) -> bool {
+        let Some(term) = self.term(term).filter(|term| term.profile == id) else {
+            return false;
+        };
+        let slots = held(&self.shared.slots);
+        let Some(open) = slots.get(&id).and_then(|slot| slot.open.as_ref()) else {
+            return false;
+        };
+        let (monitor, place) = (monitor.to_owned(), place.to_owned());
+        open.crowd.show(&self.runtime, term, monitor, place)
+    }
+
+    pub fn hide(&self, id: u64, monitor: &str) {
+        if let Some(open) = held(&self.shared.slots)
+            .get(&id)
+            .and_then(|slot| slot.open.as_ref())
+        {
+            open.crowd.hide(monitor);
+        }
+    }
+
+    pub(crate) fn crowd(&self, id: u64) -> Option<Arc<Crowd>> {
+        let slots = held(&self.shared.slots);
+        Some(slots.get(&id)?.open.as_ref()?.crowd.clone())
     }
 
     pub fn changes(&self, name: &str, since: Option<u64>) -> Option<ScreenUpdate> {
@@ -1097,6 +1243,7 @@ async fn shell(
     *held(&term.paste) = None;
     *held(&term.reason) = reason;
     *held(&term.task) = None;
+    term.stirred.send_replace(());
     out.say(Event::TerminalEnd { term: name, reason });
 }
 
@@ -1150,18 +1297,9 @@ mod input_tests {
         )
         .unwrap();
         let (input, inbox) = mpsc::unbounded_channel();
-        engine.terms.insert(
-            "one".into(),
-            Arc::new(Term {
-                profile: 1,
-                screen: Mutex::new(screen),
-                input,
-                told: AtomicBool::new(false),
-                reason: Mutex::new(""),
-                paste: Mutex::default(),
-                task: Mutex::default(),
-            }),
-        );
+        engine
+            .terms
+            .insert("one".into(), Arc::new(Term::new(1, screen, input)));
         (engine, inbox)
     }
 

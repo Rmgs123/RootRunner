@@ -6,6 +6,7 @@ const Feeds := preload("res://scripts/feeds.gd")
 const Keys := preload("res://scripts/keys.gd")
 const Terminal := preload("res://scripts/terminal.gd")
 const LiveTerminal := preload("res://scripts/live_terminal.gd")
+const Shown := preload("res://scripts/shown.gd")
 const Overview := preload("res://scripts/overview.gd")
 const Widget := preload("res://scripts/widgets/widget.gd")
 const Fit := preload("res://scripts/world/fit.gd")
@@ -67,7 +68,7 @@ func _draw() -> void:
 	var kind := feed.get_slice(":", 0)
 	var project := feeds.project(feed)
 	var terminal := feeds.terminal(feed)
-	if terminal is LiveTerminal:
+	if terminal is LiveTerminal or terminal is Shown:
 		_live(terminal)
 	elif terminal:
 		_terminal(terminal)
@@ -331,8 +332,8 @@ func cell_at(point: Vector2) -> Vector2i:
 
 
 ## Экран настоящей оболочки. Сетка у неё одна для всех мониторов, поэтому здесь меняется только масштаб.
-func _live(terminal: LiveTerminal) -> void:
-	var state := terminal.state
+func _live(terminal: RefCounted) -> void:
+	var state: Dictionary = terminal.state
 	if state.is_empty():
 		return
 	var count := Vector2(state.columns, state.rows)
@@ -355,14 +356,16 @@ func _live(terminal: LiveTerminal) -> void:
 	if selection.size() == 2:
 		_mark(selection[0], selection[1], int(count.x), step)
 	var at: Vector2i = state.cursor
-	var live := terminal.accepts()
+	# Закрашенный курсор обещает ввод, а на чужом экране его нет.
+	var own := close and terminal is LiveTerminal
+	var live: bool = terminal.lit()
 	if live and state.cursor_on and state.offset == 0 and cursor:
-		draw_rect(Rect2(at.x * step.x, at.y * step.y, step.x, step.y), GREEN if close else GREEN.darkened(0.25), close, -1.0 if close else 2.0)
+		draw_rect(Rect2(at.x * step.x, at.y * step.y, step.x, step.y), GREEN if own else GREEN.darkened(0.25), own, -1.0 if own else 2.0)
 	for y in terminal.rows.size():
 		var line := ""
 		for run: Array in terminal.rows[y]:
 			var ink: Color = run[3] if live else run[3] * Color(1, 1, 1, 0.62)
-			if close and live and cursor and state.cursor_on and state.offset == 0 and at == Vector2i(run[0], y) and run[1] == 1:
+			if own and live and cursor and state.cursor_on and state.offset == 0 and at == Vector2i(run[0], y) and run[1] == 1:
 				ink = BACK
 			draw_string(mono(), Vector2(run[0] * step.x, y * step.y + px * 1.03), run[2], HORIZONTAL_ALIGNMENT_LEFT, -1, px, ink)
 			if run[5] & 1:
@@ -372,7 +375,9 @@ func _live(terminal: LiveTerminal) -> void:
 			line = line.rpad(run[0]) + run[2]
 		said.append(line)
 	draw_set_transform(Vector2.ZERO)
-	var words := terminal.ending()
+	if feeds.is_shared(feed):
+		_on_air(exact)
+	var words: String = terminal.ending()
 	var tone := AMBER
 	if words.is_empty() and state.offset > 0:
 		words = "отлистано на %d · Shift + PageDown — вниз" % state.offset
@@ -383,6 +388,17 @@ func _live(terminal: LiveTerminal) -> void:
 		var wide := minf(Fit.measure(words, int(tall)) + tall * 1.6, size.x)
 		draw_rect(Rect2(size.x - wide, size.y - tall * 1.9, wide, tall * 1.9), HEAD)
 		_say(words, Vector2(size.x - tall * 0.8, size.y - tall * 1.75), tall, tone, wide - tall * 1.4, HORIZONTAL_ALIGNMENT_RIGHT)
+
+
+## Этот экран видят другие. Рамка и слова, а не один цвет.
+func _on_air(px: float) -> void:
+	var edge := maxf(px * 0.16, 2.0)
+	draw_rect(Rect2(Vector2.ONE * edge * 0.5, size - Vector2.ONE * edge), AMBER, false, edge)
+	var words := "Экран видят все в комнате"
+	var tall := maxf(px, size.y / 34.0)
+	var wide := Fit.measure(words, int(tall)) + tall * 1.6
+	draw_rect(Rect2(0, size.y - tall * 1.9, wide, tall * 1.9), AMBER)
+	_say(words, Vector2(tall * 0.8, size.y - tall * 1.75), tall, BACK)
 
 
 ## Подсветка выделения построчно, как его копирует терминал.

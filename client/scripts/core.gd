@@ -34,6 +34,8 @@ signal journal_changed(id: String)
 signal files_changed(data: Dictionary)
 ## Кто-то пришёл на сервер, ушёл или сдвинулся.
 signal people_changed(id: String)
+## Изменилось то, что другие показывают в комнате, где вы стоите.
+signal shows_changed(id: String)
 ## Учётные записи сервера с доступом: {id, uid, error, list}.
 signal accounts_changed(data: Dictionary)
 
@@ -43,6 +45,8 @@ const LIBRARY := "res://bin/rootrunner.gdextension"
 const Demo := preload("res://scripts/core_demo.gd")
 
 ## Объект библиотеки или его учебная замена.
+var native: RefCounted
+var duplicate_instance := false
 var api: RefCounted
 ## Настоящие соединения. Ложь — всё вымышлено.
 var live := false
@@ -50,12 +54,22 @@ var live := false
 var problem := ""
 
 
-func open(demo := false, dir := "user://") -> void:
-	if not demo and not ClassDB.class_exists(NATIVE) and FileAccess.file_exists(LIBRARY):
+func open(demo := false, dir := "user://", desktop := false) -> void:
+	if (not demo or desktop) and not ClassDB.class_exists(NATIVE) and FileAccess.file_exists(LIBRARY):
 		GDExtensionManager.load_extension(LIBRARY)
 	live = not demo and ClassDB.class_exists(NATIVE)
-	api = ClassDB.instantiate(NATIVE) if live else Demo.new()
-	if not demo and not live:
+	if (live or desktop) and ClassDB.class_exists(NATIVE):
+		native = ClassDB.instantiate(NATIVE)
+		if desktop:
+			var first: int = native.first_instance(ProjectSettings.globalize_path(dir), demo)
+			if first == 0:
+				duplicate_instance = true
+				return
+			if first < 0:
+				problem = "не удалось занять каталог данных. Проверьте права на него"
+				live = false
+	api = native if live else Demo.new()
+	if not demo and not live and not problem:
 		problem = "библиотека RootRunner не собрана или не загрузилась"
 	var reason: String = api.open(ProjectSettings.globalize_path(dir))
 	if reason:
@@ -63,6 +77,12 @@ func open(demo := false, dir := "user://") -> void:
 
 
 ## Раздаёт события. Вызывается раз в кадр.
+func detach_scene() -> void:
+	for sig: Dictionary in get_signal_list():
+		for conn: Dictionary in get_signal_connection_list(sig.name):
+			disconnect(sig.name, conn.callable)
+
+
 func tick() -> void:
 	for event: Dictionary in api.poll():
 		match event.kind:
@@ -102,5 +122,7 @@ func tick() -> void:
 				files_changed.emit(event)
 			"people":
 				people_changed.emit(event.id)
+			"shows":
+				shows_changed.emit(event.id)
 			"accounts":
 				accounts_changed.emit(event)

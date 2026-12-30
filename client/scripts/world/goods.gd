@@ -104,6 +104,7 @@ func _make(good: Dictionary) -> void:
 		node.add_child(screen)
 		screen.setup("item:%s" % good.id if k == 0 else "item:%s/%d" % [good.id, k], places[k].size, places[k].across, 54 if places[k].across < 1900 else 100)
 		screen.bind(_feeds)
+		screen.add_keys(true)
 		room.screens.append(screen)
 	var sights: StaticBody3D = room.skin_of(node)
 	node.add_child(sights)

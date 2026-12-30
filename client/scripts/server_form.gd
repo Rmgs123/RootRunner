@@ -3,6 +3,8 @@ extends "res://scripts/sheet.gd"
 ## Пароля здесь нет: его спрашивают при входе.
 
 signal saved(id: String)
+signal access_wanted(id: String)
+var access: Button
 
 const Sheet := preload("res://scripts/sheet.gd")
 const MOST := 4
@@ -252,6 +254,8 @@ func setup(who: Node, source: RefCounted) -> void:
 	var last := row(column)
 	button(last, "Сохранить", _save)
 	button(last, "Отмена", _back)
+	access = button(last, "Доступ ИИ…", func() -> void: access_wanted.emit(_id))
+	access.visible = false
 	_hint = _text("", 15, SOFT)
 	_hint.size_flags_horizontal = SIZE_EXPAND_FILL
 	_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
@@ -270,6 +274,7 @@ func setup(who: Node, source: RefCounted) -> void:
 ## record — запись библиотеки. Пустая — новый сервер.
 func edit_record(record := {}) -> void:
 	_id = record.get("id", "")
+	access.visible = not _id.is_empty() and access_wanted.has_connections()
 	_title.text = "Изменить сервер" if _id else "Новый сервер"
 	_name.text = plain(record.get("name", ""))
 	_hop.put(record)

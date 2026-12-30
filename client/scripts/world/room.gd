@@ -55,6 +55,9 @@ var screens: Array[Display] = []
 const LEVEL := 2.0
 const LEAFY := ["Leaves", "Greens", "Vines"]
 
+## Экран, у которого кнопку питания нажали один раз. Второе нажатие закрывает оболочку.
+var armed := ""
+
 var _body: StaticBody3D
 
 
@@ -154,6 +157,10 @@ func _pouf(kit: Kit, at: Vector3, yaw: float, radius: float, cloth: Color, wood 
 
 ## Экран, на который смотрит игрок с доступного расстояния. body — где стоит игрок, на уровне глаз.
 func screen_aimed(eye: Transform3D, body: Vector3) -> Dictionary:
+	for screen in screens:
+		var key := screen.key_aimed(eye.origin, -eye.basis.z, body)
+		if key:
+			return _key_spot(screen, key)
 	var best: Display = null
 	var least := INF
 	for screen in screens:
@@ -164,6 +171,36 @@ func screen_aimed(eye: Transform3D, body: Vector3) -> Dictionary:
 	if best == null:
 		return {}
 	return _screen_spot(best)
+
+
+## Источники, которые видны на этом экране, или null. Дома у каждого экрана свой сервер.
+func feeds_at(_screen: String) -> Feeds:
+	return feeds
+
+
+## Кнопка питания или показа. Подсказка заранее говорит, что произойдёт.
+func _key_spot(screen: Display, key: String) -> Dictionary:
+	var from := feeds_at(screen.id)
+	var spot := {"kind": key, "screen": screen.id, "id": "%s:%s:%s:%s" % [key, screen.id, screen.feed(), armed]}
+	if key == "power":
+		if from == null:
+			spot.merge({"title": "Включить", "note": "Подключить сервер к этому экрану"})
+		elif from.running(screen.id):
+			spot.merge({"title": "Выключить? Нажмите ещё раз", "note": "Программы в этой оболочке остановятся"} if armed == screen.id else {"title": "Выключить", "note": "Закроет оболочку: " + from.title(screen.feed())})
+		elif from.lit(screen.id):
+			spot.merge({"title": "Выключить экран", "note": "Только у вас, у других картинка останется"})
+		else:
+			spot.merge({"title": "Включить", "note": "Откроет оболочку на сервере" if from.live() else "Откроет учебный терминал"})
+		spot.id += str(from != null and from.lit(screen.id))
+	elif from.shared.has(screen.id):
+		spot.merge({"title": "Перестать показывать", "note": "Экран видят все в комнате, печатаете только вы"})
+		spot.id += "on"
+	elif from.shown.has(screen.feed()):
+		spot.merge({"title": from.title(screen.feed()), "note": "Печатать может только владелец"})
+		spot.kind = "info"
+	else:
+		spot.merge({"title": "Показать экран всем в комнате", "note": "Увидят всё, что на нём есть и появится. Печатать сможете только вы"})
+	return spot
 
 
 func _screen_spot(screen: Display) -> Dictionary:
@@ -273,6 +310,9 @@ func _veil(center: Vector3, size: Vector3) -> void:
 ## Листья не входят: их много, и камера проходит между ними. Вызывает main.gd, когда комната стоит на месте.
 func sights() -> void:
 	add_child(skin_of(self))
+	for screen in screens:
+		screen.add_keys(feeds != null)
+		light_up(screen)
 
 
 ## Тот же слой для одной ветки сцены. У расставленных предметов он свой и движется вместе с ними.

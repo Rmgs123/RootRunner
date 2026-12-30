@@ -23,11 +23,21 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn fault(error: io::Error) -> Fault {
+    #[cfg(windows)]
+    match error.raw_os_error() {
+        // ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        Some(32 | 33) => return Fault::Busy,
+        // ERROR_DIR_NOT_EMPTY (145)
+        Some(145) => return Fault::NotEmpty,
+        _ => {}
+    }
     match error.kind() {
         ErrorKind::NotFound => Fault::Missing,
         ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Fault::Denied,
         ErrorKind::AlreadyExists => Fault::Exists,
         ErrorKind::NotADirectory => Fault::NotDirectory,
+        ErrorKind::DirectoryNotEmpty => Fault::NotEmpty,
+        ErrorKind::ResourceBusy => Fault::Busy,
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::FileTooLarge => {
             Fault::NoSpace
         }
@@ -237,6 +247,169 @@ impl Tree {
         blocking(move || match fs::remove_file(path) {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(fault(error)),
             _ => Ok(()),
+        })
+        .await
+    }
+
+    pub(super) async fn mkdir(&self, path: &RelPath) -> Result<(), Fault> {
+        if path.is_root() {
+            return Err(Fault::BadName);
+        }
+        let full = self.path(path)?;
+        blocking(move || fs::create_dir(full).map_err(fault)).await
+    }
+
+    pub(super) async fn touch(&self, path: &RelPath) -> Result<(), Fault> {
+        if path.is_root() {
+            return Err(Fault::BadName);
+        }
+        let full = self.path(path)?;
+        blocking(move || {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(full)
+                .map(|_| ())
+                .map_err(fault)
+        })
+        .await
+    }
+
+    pub(super) async fn rename_entry(&self, from: &RelPath, to: &RelPath) -> Result<(), Fault> {
+        if from.is_root() || to.is_root() {
+            return Err(Fault::BadName);
+        }
+        let (from_p, to_p) = (self.path(from)?, self.path(to)?);
+        let same_parent = from.parent() == to.parent();
+        let from_name = from.file_name().cloned();
+        let to_name = to.file_name().cloned();
+        blocking(move || {
+            let src_md = fs::symlink_metadata(&from_p).map_err(fault)?;
+            if fs::symlink_metadata(&to_p).is_ok() {
+                #[cfg(windows)]
+                if same_parent
+                    && let (Some(f_raw), Some(t_raw)) = (from_name.as_ref(), to_name.as_ref())
+                    && let (Ok(f_str), Ok(t_str)) = (
+                        std::str::from_utf8(f_raw.as_bytes()),
+                        std::str::from_utf8(t_raw.as_bytes()),
+                    )
+                    && f_str != t_str
+                    && f_str.to_uppercase() == t_str.to_uppercase()
+                    && let Some(parent) = to_p.parent()
+                {
+                    // On case-insensitive NTFS `foo.txt -> FOO.txt` refers to the same entry
+                    // unless a case-sensitive directory already contains exact `FOO.txt`.
+                    let has_exact_to = fs::read_dir(parent).ok().is_some_and(|rd| {
+                        rd.flatten().any(|e| e.file_name().to_str() == Some(t_str))
+                    });
+                    if !has_exact_to {
+                        return fs::rename(&from_p, &to_p).map_err(fault);
+                    }
+                }
+                let _ = (same_parent, from_name, to_name);
+                return Err(Fault::Exists);
+            }
+            let src_kind = meta(&src_md).kind;
+            if src_kind == Kind::Regular {
+                let readonly = src_md.permissions().readonly();
+                if !readonly {
+                    #[cfg(windows)]
+                    {
+                        // Refuse before hard-linking if another program holds the file without
+                        // FILE_SHARE_DELETE, so we never leave a duplicate link behind.
+                        use std::os::windows::fs::OpenOptionsExt;
+                        const DELETE: u32 = 0x0001_0000;
+                        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                        OpenOptions::new()
+                            .access_mode(DELETE)
+                            .share_mode(7)
+                            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                            .open(&from_p)
+                            .map_err(fault)?;
+                    }
+                    match fs::hard_link(&from_p, &to_p) {
+                        Ok(()) => {
+                            if let Err(err) = fs::remove_file(&from_p) {
+                                let _ = fs::remove_file(&to_p);
+                                return Err(fault(err));
+                            }
+                            return Ok(());
+                        }
+                        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                            return Err(Fault::Exists);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                // Read-only regular file on Windows or filesystem without hard links:
+                // atomically reserve target with create_new, then replace our placeholder.
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&to_p)
+                    .map_err(fault)?;
+                return fs::rename(&from_p, &to_p).map_err(|err| {
+                    let _ = fs::remove_file(&to_p);
+                    fault(err)
+                });
+            }
+            // Directory, symlink/junction, or special entry: verify target still absent, then rename.
+            if fs::symlink_metadata(&to_p).is_ok() {
+                return Err(Fault::Exists);
+            }
+            fs::rename(&from_p, &to_p).map_err(fault)
+        })
+        .await
+    }
+
+    pub(super) async fn remove_empty_dir(&self, path: &RelPath) -> Result<(), Fault> {
+        if path.is_root() {
+            return Err(Fault::BadName);
+        }
+        let full = self.path(path)?;
+        blocking(move || fs::remove_dir(full).map_err(fault)).await
+    }
+
+    pub(super) async fn remove_symlink(&self, path: &RelPath) -> Result<(), Fault> {
+        if path.is_root() {
+            return Err(Fault::BadName);
+        }
+        let full = self.path(path)?;
+        blocking(move || {
+            let md = fs::symlink_metadata(&full).map_err(fault)?;
+            if !md.file_type().is_symlink() {
+                return Err(Fault::Changed);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+                if md.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    return fs::remove_dir(&full).map_err(fault);
+                }
+            }
+            fs::remove_file(&full).map_err(fault)
+        })
+        .await
+    }
+
+    pub(super) async fn remove_file_strict(&self, path: &RelPath) -> Result<(), Fault> {
+        if path.is_root() {
+            return Err(Fault::BadName);
+        }
+        let full = self.path(path)?;
+        blocking(move || {
+            let md = fs::symlink_metadata(&full).map_err(fault)?;
+            if md.file_type().is_dir() || md.file_type().is_symlink() {
+                return Err(Fault::Changed);
+            }
+            #[cfg(windows)]
+            if md.permissions().readonly() {
+                // Rust's std::fs::remove_file sets FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE
+                // on Windows 10+; respect explicit read-only protection instead of force-deleting.
+                return Err(Fault::ReadOnly);
+            }
+            fs::remove_file(&full).map_err(fault)
         })
         .await
     }

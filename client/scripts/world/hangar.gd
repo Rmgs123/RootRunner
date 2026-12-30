@@ -223,6 +223,11 @@ func shows(screen: String) -> bool:
 	return not hub.find(id).is_empty() and (link.sessions.has(id) or (sources.has(id) and sources[id].terminal(sources[id].on(screen)) != null))
 
 
+func feeds_at(screen: String) -> Feeds:
+	var id := plan.at(Plan.SCREEN, screen)
+	return sources[id] if shows(screen) and sources.has(id) else null
+
+
 func _screen_spot(screen: Display) -> Dictionary:
 	var id := plan.at(Plan.SCREEN, screen.id)
 	var record: Dictionary = hub.find(id)

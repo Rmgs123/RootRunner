@@ -40,6 +40,10 @@ const RELEASES: &[(&str, &str)] = &[
         "0.4.0",
         "a2092df263ba180d52b66cd28cb8f373970646d5c84e6e2055d2c8e0415fd9ad",
     ),
+    (
+        "0.5.0",
+        "c9119f3f31365bc02517d87e18b1643d2c55a233bc57b62bde9e8b6c92cd9de1",
+    ),
 ];
 
 const SCRIPT: &str = include_str!("install.sh");

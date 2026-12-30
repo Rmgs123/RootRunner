@@ -214,7 +214,7 @@ static func warm(parent: Node) -> void:
 	parent.add_child(skeleton)
 	node.skeleton = NodePath("..")
 	node.skin = skeleton.create_skin_from_rest_transforms()
-	parent.get_tree().create_timer(1.0).timeout.connect(skeleton.queue_free)
+	skeleton.create_tween().tween_interval(1.0).finished.connect(skeleton.queue_free)
 
 
 func _lay_cloth() -> void:

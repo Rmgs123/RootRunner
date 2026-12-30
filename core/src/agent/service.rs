@@ -216,7 +216,10 @@ impl Service {
                 Request::Attend { mark } => {
                     return self.people.attend(stream, &grant, mark).await;
                 }
-                Request::Hello { .. } | Request::Here { .. } => {
+                Request::Hello { .. }
+                | Request::Here { .. }
+                | Request::Show { .. }
+                | Request::Hide { .. } => {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 Request::Sync { wait } => {

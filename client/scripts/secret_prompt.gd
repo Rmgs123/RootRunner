@@ -35,7 +35,7 @@ func ask(name: String, node: String, what: String, hop := 0, wrong := false) -> 
 	var phrase := what == "passphrase"
 	_title.text = "Фраза ключа" if phrase else "Пароль"
 	_who.text = plain(node)
-	_why.text = ("%s%s Не сохраняется, действует до отключения." % [
+	_why.text = ("%s%s На диск не записывается, действует до отключения. Если сервер открыт для ИИ — до закрытия доступа или выхода из программы." % [
 		"Файл ключа для этого входа защищён фразой. Она остаётся на вашем компьютере." if phrase else "Сервер «%s» просит пароль этого пользователя." % plain(name),
 		" Это промежуточный сервер, переход %d." % hop if hop else ""])
 	_wrong.text = "Фраза не подошла. Проверьте раскладку и Caps Lock." if phrase else "Сервер не принял пароль. Проверьте раскладку и Caps Lock."

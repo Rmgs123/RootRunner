@@ -176,6 +176,48 @@ impl Terminal {
 }
 
 impl Remote {
+    /// Start a fixed receiver, never the caller's command, on the authenticated
+    /// link. Both transports use the very same channel for the payload and EOF.
+    #[cfg(feature = "gate")]
+    pub(crate) async fn exec_channel(
+        &self,
+        attempt: Attempt,
+    ) -> Result<(SessionChannel, bool), Error> {
+        let link = self.ready(attempt, Operation::Terminal)?;
+        // A short write or a broken jump can look like EOF at the destination.
+        // Verify the exact byte count before running anything. The dot protects
+        // trailing newlines, and stdin for the command itself is always empty.
+        macro_rules! receive {
+            ($run:literal) => {
+                concat!(
+                    r#"IFS= read -r n && cmd=$(cat && printf .) && (LC_ALL=C; test "$(( ${#cmd} - 1 ))" = "$n") || exit 255; "#,
+                    $run
+                )
+            };
+        }
+        const DIRECT: &str = receive!(r#"exec /bin/sh -c "${cmd%.}" </dev/null"#);
+        // OpenSSH may itself exit 255 on transport failure. Return the target's
+        // status separately and require a clean exit from the SSH client.
+        const JUMP: &str = receive!(r#"/bin/sh -c "${cmd%.}" </dev/null; printf '%03d' "$?" >&2"#);
+        bounded(async {
+            let mut channel = link
+                .channel_open_session()
+                .await
+                .map_err(|_| Error::Channel)?;
+            let script = match &link.master {
+                Some(master) => master.command(Job::Script(JUMP)),
+                None => DIRECT.to_owned(),
+            };
+            channel
+                .exec(true, script)
+                .await
+                .map_err(|_| Error::Channel)?;
+            accepted(&mut channel).await?;
+            Ok((channel, link.master.is_some()))
+        })
+        .await
+    }
+
     pub async fn terminal(
         &self,
         attempt: Attempt,

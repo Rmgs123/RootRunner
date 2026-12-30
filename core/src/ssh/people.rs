@@ -1,6 +1,10 @@
 //! The user's own channel to other people on the server. It never delays
 //! terminals, files or edits.
-use std::{sync::Arc, sync::Weak, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::Duration,
+};
 
 use russh::{ChannelStream, client};
 use tokio::{
@@ -15,7 +19,7 @@ use super::{
 use crate::{
     Attempt, Operation,
     agent::{
-        Person, Presence,
+        Boards, MAX_SHOWS, Person, Presence, Show,
         wire::{self, Request, Response},
     },
 };
@@ -25,6 +29,71 @@ const PACE: Duration = Duration::from_millis(100);
 const PULSE: Duration = Duration::from_secs(2);
 /// The server speaks every three seconds even when nothing happens.
 const SILENCE: Duration = Duration::from_secs(12);
+
+/// What others on the server are heard to say.
+pub enum News {
+    /// Who changed and who left.
+    People(Vec<Person>, Vec<u64>),
+    /// Somebody in the same room shows a terminal. Rows as in `Show`.
+    Shown(u64, Show),
+    Hidden(u64, String),
+}
+
+/// Own terminals others may look at. Outlives a lost channel: the next one
+/// tells the pictures again as a whole.
+pub struct Stage {
+    boards: Mutex<Boards<String>>,
+    changed: watch::Sender<()>,
+}
+
+impl Default for Stage {
+    fn default() -> Self {
+        Self {
+            boards: Mutex::default(),
+            changed: watch::Sender::new(()),
+        }
+    }
+}
+
+impl Stage {
+    fn boards(&self) -> MutexGuard<'_, Boards<String>> {
+        self.boards.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// False when it is refused: nonsense, or too many are shown already.
+    pub fn show(&self, mut show: Show) -> bool {
+        show.clean();
+        if !show.valid() {
+            return false;
+        }
+        let mut boards = self.boards();
+        if boards.len() >= MAX_SHOWS && !boards.contains(&show.screen) {
+            return false;
+        }
+        if boards.put(show.screen.clone(), show) {
+            self.changed.send_replace(());
+        }
+        true
+    }
+
+    pub fn hide(&self, screen: &str) {
+        if self.boards().remove(&screen.to_owned()) {
+            self.changed.send_replace(());
+        }
+    }
+
+    pub fn screens(&self) -> Vec<String> {
+        self.boards().keys().cloned().collect()
+    }
+
+    fn words(&self, seen: &mut BTreeMap<String, u64>) -> Vec<Request> {
+        let (shows, gone) = self.boards().news(seen, |_, _| true);
+        let hide = gone.into_iter().map(|screen| Request::Hide { screen });
+        let shows = shows.into_iter().flat_map(|(_, show)| show.portions());
+        hide.chain(shows.map(|show| Request::Show { show }))
+            .collect()
+    }
+}
 
 /// Dropping it takes the user off the server's list.
 pub struct Attendance {
@@ -57,29 +126,51 @@ impl Remote {
 }
 
 impl Attendance {
-    /// Tells the latest of `mine` and passes on who changed and who left. Ends
-    /// with the reason, or with None after the sender of `mine` is dropped.
+    /// Tells the latest of `mine` and of `stage` and passes on what others say.
+    /// Ends with the reason, or with None after the sender of `mine` is dropped.
     pub async fn run(
         self,
         mut mine: watch::Receiver<Presence>,
-        mut heard: impl FnMut(Vec<Person>, Vec<u64>) + Send,
+        stage: Arc<Stage>,
+        mut heard: impl FnMut(News) + Send,
     ) -> Option<Error> {
         let (mut input, mut output) = tokio::io::split(self.stream);
         let tell = async {
+            let mut shown = stage.changed.subscribe();
+            let mut seen = BTreeMap::new();
+            let mut spoke: Option<Instant> = None;
             loop {
-                let about = mine.borrow_and_update().clone();
-                if !about.valid() {
-                    return Some(Error::World(crate::agent::Error::Invalid));
-                }
-                let word = Request::Here { about };
-                let sent = timeout(SILENCE, wire::say(&mut output, &word));
-                if !matches!(sent.await, Ok(Ok(()))) {
-                    return Some(Error::Transport);
-                }
-                let next = Instant::now() + PULSE;
-                sleep(PACE).await;
-                if let Ok(Err(_)) = timeout_at(next, mine.changed()).await {
+                let mut words = Vec::new();
+                let Ok(moved) = mine.has_changed() else {
                     return None;
+                };
+                if moved || spoke.is_none_or(|at| at.elapsed() >= PULSE) {
+                    let about = mine.borrow_and_update().clone();
+                    if !about.valid() {
+                        return Some(Error::World(crate::agent::Error::Invalid));
+                    }
+                    words.push(Request::Here { about });
+                    spoke = Some(Instant::now());
+                }
+                shown.borrow_and_update();
+                words.extend(stage.words(&mut seen));
+                for word in words {
+                    let sent = timeout(SILENCE, wire::say(&mut output, &word));
+                    if !matches!(sent.await, Ok(Ok(()))) {
+                        return Some(Error::Transport);
+                    }
+                }
+                sleep(PACE).await;
+                let next = spoke.map_or_else(Instant::now, |at| at + PULSE);
+                tokio::select! {
+                    told = timeout_at(next, mine.changed()) => {
+                        if let Ok(Err(_)) = told {
+                            return None;
+                        }
+                        // The loop asks again whether there is something new.
+                        mine.mark_changed();
+                    }
+                    _ = shown.changed() => {}
                 }
             }
         };
@@ -90,9 +181,13 @@ impl Attendance {
                         if people.iter().all(Person::valid) =>
                     {
                         if !people.is_empty() || !gone.is_empty() {
-                            heard(people, gone);
+                            heard(News::People(people, gone));
                         }
                     }
+                    Ok(Ok(Response::Shown { by, show })) if show.valid() => {
+                        heard(News::Shown(by, show));
+                    }
+                    Ok(Ok(Response::Hidden { by, screen })) => heard(News::Hidden(by, screen)),
                     Ok(Ok(Response::Denied)) => return Error::AgentDenied,
                     Ok(Ok(Response::Refused { reason })) => return Error::World(reason.into()),
                     Ok(Ok(_)) => return Error::AgentUnavailable,

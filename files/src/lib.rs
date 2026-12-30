@@ -111,6 +111,7 @@
 
 pub mod browser;
 pub mod carrier;
+pub mod deed;
 pub mod error;
 pub mod ids;
 pub mod memory;
@@ -129,6 +130,12 @@ pub use browser::{
 pub use carrier::{
     CarrierIndicator, CarrierItem, CarrierLimits, CarrierLoadReport, CarrierSource,
     CarrierVisualState, HARD_MAX_CARRIER_ITEMS, PublicCarrierView, VirtualCarrier,
+};
+pub use deed::{
+    DeedHiddenBy, DeedKind, DeedState, MAX_DEED_DELETE_BATCH, NamePlatform, NameReject,
+    POSIX_NAME_MAX_BYTES, WINDOWS_NAME_MAX_UTF16, entry_hidden_by, is_bidi_char,
+    is_forbidden_control_char, is_transfer_temp_name, is_windows_reserved_name, validate_new_name,
+    validate_raw_name_on_platform,
 };
 pub use error::{FilesError, PathError};
 pub use ids::{

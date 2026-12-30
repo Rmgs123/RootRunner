@@ -6,6 +6,7 @@ const Kit := preload("res://scripts/world/mesh_kit.gd")
 const Page := preload("res://scripts/page.gd")
 const Feeds := preload("res://scripts/feeds.gd")
 const Graphics := preload("res://scripts/graphics.gd")
+const Keypad := preload("res://scripts/world/keypad.gd")
 const SCREEN := preload("res://shaders/screen.gdshader")
 const SHRINK := preload("res://shaders/shrink.gdshader")
 
@@ -20,6 +21,8 @@ var _view := SubViewport.new()
 var _tiny := SubViewport.new()
 var _panel := MeshInstance3D.new()
 var _dirty := true
+var _rim := 0.02
+var _keypad: Keypad
 ## Сколько секунд до следующего кадра этого экрана.
 var _rest := 0.0
 
@@ -35,6 +38,7 @@ static var _count := 0
 func setup(name_id: String, area: Vector2, across: int, columns: int, rim := 0.02) -> void:
 	id = name_id
 	size = area
+	_rim = rim
 	var pixels := Vector2i(across, roundi(across * area.y / area.x / 8.0) * 8)
 	_tiny.size = pixels / 8
 	_view.size = pixels
@@ -78,6 +82,34 @@ func setup(name_id: String, area: Vector2, across: int, columns: int, rim := 0.0
 	add_child(_panel)
 
 
+## Кнопки под правым углом рамки. shared — есть ли кому показывать: дома другие не бывают.
+func add_keys(shared: bool) -> void:
+	if _keypad:
+		return
+	_keypad = Keypad.new()
+	_keypad.scale = Vector3.ONE * clampf(maxf(size.x, size.y) / 0.7, 0.7, 3.0)
+	_keypad.position = Vector3(size.x * 0.5 - Keypad.STEP * _keypad.scale.x, -size.y * 0.5 - _rim - 0.017 * _keypad.scale.x, 0)
+	_keypad.setup(shared)
+	add_child(_keypad)
+	_show_keys()
+
+
+func _show_keys() -> void:
+	if _keypad:
+		_keypad.show_state(Keypad.POWER, _feeds != null and _feeds.lit(id))
+		_keypad.show_state(Keypad.SHARE, _feeds != null and (_feeds.shared.has(id) or _feeds.shown.has(_page.feed)))
+
+
+## На какую кнопку смотрит игрок. Пусто — ни на какую.
+func key_aimed(from: Vector3, direction: Vector3, body: Vector3) -> String:
+	var a := to_local(from)
+	var d := global_basis.inverse() * direction
+	if _keypad == null or a.z <= 0.0 or d.z > -0.05 or _nearest(to_local(body)) > reach():
+		return ""
+	var hit := a - d * (a.z / d.z)
+	return _keypad.at(Vector2(hit.x, hit.y))
+
+
 ## На лёгком уровне картинка экрана занимает меньше видеопамяти, раскладка на ней прежняя.
 func apply_graphics(settings: Dictionary) -> void:
 	var pixels := Vector2i(Vector2(_view.size_2d_override) * settings.screens)
@@ -111,12 +143,14 @@ func _leave() -> void:
 func _on_feed(feed: String) -> void:
 	if feed == _page.feed:
 		_dirty = true
+		_show_keys()
 
 
 ## Сведения или раскладка изменились.
 func refresh() -> void:
 	_page.feed = _feeds.on(id)
 	_dirty = true
+	_show_keys()
 
 
 func feed() -> String:
@@ -128,6 +162,7 @@ func write(title: String, rows: Array) -> void:
 	_leave()
 	_page.note = {"title": title, "rows": rows}
 	_dirty = true
+	_show_keys()
 
 
 func _process(dt: float) -> void:

@@ -34,7 +34,7 @@ pub use journal::{
     Journal, JournalCursor, JournalEdge, JournalLine, JournalReader, JournalStatus, ReadingError,
 };
 pub use login::Secrets;
-pub use people::Attendance;
+pub use people::{Attendance, News, Stage};
 pub use profile::Profile;
 pub use racks::{RackReader, RackReport};
 use route::Link;

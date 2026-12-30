@@ -7,6 +7,7 @@ mod machine;
 mod people;
 mod projects;
 mod service;
+mod shows;
 pub(crate) mod wire;
 
 use std::{path::Path, sync::Arc};
@@ -20,6 +21,7 @@ pub use machine::Machine;
 pub use people::{Person, Presence, Stance};
 pub use projects::{Project, ProjectEdit, Report, Stage};
 pub use service::{Grant, Service};
+pub use shows::{Boards, MAX_SHOWS, Run, Show, monitor};
 pub use wire::SUBSYSTEM;
 
 const MAX_PLACEMENTS: usize = 2048;

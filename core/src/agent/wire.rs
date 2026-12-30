@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{
     Error, Item, ItemEdit, Layout, Machine, Move, Person, Presence, Project, ProjectEdit, Receipt,
-    Report,
+    Report, Show,
 };
 #[cfg(any(feature = "ssh", test))]
 use super::{MAX_PLACEMENTS, identifier};
@@ -17,6 +17,8 @@ use super::{MAX_PLACEMENTS, identifier};
 pub const SUBSYSTEM: &str = "rootrunner-v1";
 const REQUEST_LIMIT: usize = 2048;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
+/// Only on a channel for people, where terminals are shown.
+const SHOW_LIMIT: usize = 64 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -60,6 +62,13 @@ pub(crate) enum Request {
     },
     Here {
         about: Presence,
+    },
+    /// A picture of the own terminal for others in the room, or its news.
+    Show {
+        show: Show,
+    },
+    Hide {
+        screen: String,
     },
 }
 
@@ -134,6 +143,15 @@ pub(crate) enum Response {
     People {
         people: Vec<Person>,
         gone: Vec<u64>,
+    },
+    /// Somebody in the same room shows a terminal. `by` is a number from `People`.
+    Shown {
+        by: u64,
+        show: Show,
+    },
+    Hidden {
+        by: u64,
+        screen: String,
     },
     Done,
     Refused {
@@ -227,7 +245,11 @@ pub(crate) async fn say(
     stream: &mut (impl AsyncWrite + Unpin),
     request: &Request,
 ) -> io::Result<()> {
-    send(stream, request, REQUEST_LIMIT).await
+    let limit = match request {
+        Request::Show { .. } => SHOW_LIMIT,
+        _ => REQUEST_LIMIT,
+    };
+    send(stream, request, limit).await
 }
 
 pub(crate) async fn hear(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Response> {
@@ -240,12 +262,23 @@ pub(super) fn fits(request: &Request) -> bool {
 }
 
 #[cfg(test)]
+pub(super) fn fits_show(show: &Show) -> bool {
+    let request = Request::Show { show: show.clone() };
+    serde_json::to_vec(&request).unwrap().len() <= SHOW_LIMIT
+}
+
+#[cfg(test)]
 pub(super) fn fits_reply(response: &Response) -> bool {
     serde_json::to_vec(response).unwrap().len() <= RESPONSE_LIMIT
 }
 
 pub(super) async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Request> {
     receive(stream, REQUEST_LIMIT).await
+}
+
+/// The same on a channel for people: pictures are longer than other words.
+pub(super) async fn read_word(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Request> {
+    receive(stream, SHOW_LIMIT).await
 }
 
 pub(super) async fn reply(

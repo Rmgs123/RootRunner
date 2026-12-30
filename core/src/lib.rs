@@ -9,6 +9,8 @@ pub mod agent;
 mod connection;
 #[cfg(feature = "files")]
 pub mod files;
+#[cfg(feature = "gate")]
+pub mod gate;
 #[cfg(feature = "ssh")]
 pub mod ssh;
 

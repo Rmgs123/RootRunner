@@ -1,6 +1,7 @@
 //! Класс Godot поверх движка. Здесь только перевод значений, правила живут в engine и store.
 //! Методы и события описаны в README.md рядом.
 
+mod access;
 mod breaker;
 mod desk;
 mod engine;
@@ -11,25 +12,29 @@ mod readings;
 mod room;
 mod screen;
 mod store;
+#[cfg(windows)]
+mod window;
 mod world;
 
 use std::path::Path;
 
 use godot::prelude::*;
 use rootrunner_core::{
-    agent::{Access, ItemEdit, Person, Pose, Presence, ProjectEdit, Source, SourceKind, Stance},
+    agent::{
+        Access, ItemEdit, Person, Pose, Presence, ProjectEdit, Run, Source, SourceKind, Stance,
+    },
     ssh::Secrets,
 };
 use rootrunner_guide::{Catalog, Handbook, TRAINING_EXAMPLE_LABEL};
 use rootrunner_terminal::{CellPos, Key, Modifiers, ScreenUpdate, SessionState, Size, Snapshot};
 
-use engine::{Engine, Event};
+use engine::{Engine, Event, held};
 use serde_json::Value;
 use store::{Auth, Node, Refusal, Server};
 
 struct RootRunner;
 
-// SAFETY: точка входа расширения, требования описаны в godot-rust. Другого unsafe в библиотеке нет.
+// SAFETY: точка входа расширения, требования описаны в godot-rust. Вызовы Windows изолированы в window.rs.
 #[gdextension]
 unsafe impl ExtensionLibrary for RootRunner {}
 
@@ -50,6 +55,9 @@ const TOPICS: [(&str, &str); 8] = [
 #[class(init, base=RefCounted)]
 struct RootRunnerCore {
     engine: Option<Engine>,
+    desktop: bool,
+    #[cfg(windows)]
+    instance: Option<window::Instance>,
     guide: Option<(Catalog, Handbook)>,
     base: Base<RefCounted>,
 }
@@ -325,6 +333,7 @@ fn event_out(event: Event) -> VarDictionary {
             vdict! { "kind" => "project", "id" => &name(id), "name" => project.as_str(), "error" => error }
         }
         Event::People { id } => vdict! { "kind" => "people", "id" => &name(id) },
+        Event::Shows { id } => vdict! { "kind" => "shows", "id" => &name(id) },
         Event::Accounts {
             id,
             uid,
@@ -407,20 +416,31 @@ fn key(code: &str) -> Option<Key> {
     })
 }
 
+fn run_out(at: i64, width: i64, text: &str, ink: u32, back: u32, marks: i64) -> Variant {
+    let (ink, back) = (Color::from_rgba8_int(ink), Color::from_rgba8_int(back));
+    let item: VarArray = varray![at, width, text, ink, back, marks];
+    item.to_variant()
+}
+
 fn row_out(row: &rootrunner_terminal::Row) -> VarArray {
-    let mut out = VarArray::new();
-    for run in screen::runs(row) {
-        let item: VarArray = varray![
-            run.column,
-            run.width,
-            run.text.as_str(),
-            Color::from_rgba8_int(run.ink),
-            Color::from_rgba8_int(run.back),
-            run.marks
-        ];
-        out.push(&item.to_variant());
-    }
-    out
+    let runs = screen::runs(row).into_iter();
+    runs.map(|r| run_out(r.column, r.width, &r.text, r.ink, r.back, r.marks))
+        .collect()
+}
+
+/// Чужая строка в том же виде.
+fn shown_out(runs: &[Run]) -> VarArray {
+    let part = |Run(at, width, text, ink, back, marks): &Run| {
+        run_out(
+            i64::from(*at),
+            i64::from(*width),
+            text,
+            *ink,
+            *back,
+            i64::from(*marks),
+        )
+    };
+    runs.iter().map(part).collect()
 }
 
 trait FromInt {
@@ -437,9 +457,58 @@ impl FromInt for Color {
 #[godot_api]
 impl RootRunnerCore {
     #[func]
+    fn first_instance(&mut self, dir: GString, demo: bool) -> i64 {
+        self.desktop = !demo;
+        #[cfg(windows)]
+        match window::Instance::first(Path::new(&dir.to_string()), demo) {
+            Ok(Some(owner)) => {
+                self.instance = Some(owner);
+                1
+            }
+            Ok(None) => 0,
+            Err(_) => -1,
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (dir, demo);
+            1
+        }
+    }
+
+    #[func]
+    fn wake_requested(&self) -> bool {
+        #[cfg(windows)]
+        return self.instance.as_ref().is_some_and(window::Instance::wake);
+        #[cfg(not(windows))]
+        false
+    }
+
+    #[func]
+    fn native_hide(&self, hwnd: i64) -> bool {
+        #[cfg(windows)]
+        return window::visible(hwnd, false, false);
+        #[cfg(not(windows))]
+        {
+            let _ = hwnd;
+            false
+        }
+    }
+
+    #[func]
+    fn native_show(&self, hwnd: i64, maximized: bool) -> bool {
+        #[cfg(windows)]
+        return window::visible(hwnd, true, maximized);
+        #[cfg(not(windows))]
+        {
+            let _ = (hwnd, maximized);
+            false
+        }
+    }
+
+    #[func]
     fn open(&mut self, dir: GString) -> GString {
         let opened = Engine::new(env!("CARGO_PKG_VERSION")).and_then(|engine| {
-            let answer = engine.open(Path::new(&dir.to_string()));
+            let answer = engine.open(Path::new(&dir.to_string()), self.desktop);
             // С повреждённым списком клиент всё равно запускается и показывает причину.
             self.engine = Some(engine);
             answer
@@ -463,6 +532,39 @@ impl RootRunnerCore {
             .into_iter()
             .map(|e| event_out(e).to_variant())
             .collect()
+    }
+
+    #[func]
+    fn ai_state(&self, details: bool) -> Variant {
+        self.ask(|e| e.access_state(details))
+    }
+
+    #[func]
+    fn ai_change(&self, id: GString, action: GString, about: GString) -> GString {
+        let Some(engine) = &self.engine else {
+            return "Библиотека не запущена".into();
+        };
+        GString::from(&engine.change_access(number(&id), &action.to_string(), about.to_string()))
+    }
+
+    #[func]
+    fn personal(&self) -> VarDictionary {
+        let (terms, servers) = self
+            .engine
+            .as_ref()
+            .map(Engine::personal)
+            .unwrap_or_default();
+        vdict! {"terminals"=> terms as i64,"servers"=>servers as i64}
+    }
+
+    #[func]
+    fn close_personal(&mut self) -> bool {
+        self.engine.as_mut().is_some_and(|e| e.leave().is_ok())
+    }
+
+    #[func]
+    fn shutdown(&mut self) {
+        self.engine = None;
     }
 
     // --- Серверы
@@ -507,6 +609,8 @@ impl RootRunnerCore {
             node: node(&data),
             via,
             checked_at: 0,
+            ai: false,
+            about: String::new(),
         };
         let Some(engine) = &self.engine else {
             return vdict! { "field" => "id", "hop" => 0, "error" => "Библиотека не запущена" };
@@ -918,6 +1022,60 @@ impl RootRunnerCore {
         vdict! { "state" => state, "people" => &people }
     }
 
+    /// Показывает свой терминал на мониторе комнаты. Ложь — нет связи с общим миром, оболочка завершена или показов уже много.
+    #[func]
+    fn show_start(&self, id: GString, screen: GString, place: GString, term: GString) -> bool {
+        self.engine.as_ref().is_some_and(|e| {
+            let (screen, place) = (screen.to_string(), place.to_string());
+            e.show(number(&id), &screen, &place, &term.to_string())
+        })
+    }
+
+    #[func]
+    fn show_stop(&self, id: GString, screen: GString) {
+        if let Some(engine) = &self.engine {
+            engine.hide(number(&id), &screen.to_string());
+        }
+    }
+
+    /// Что другие показывают в этой комнате, без строк.
+    #[func]
+    fn shows(&self, id: GString) -> VarArray {
+        let Some(crowd) = self.engine.as_ref().and_then(|e| e.crowd(number(&id))) else {
+            return VarArray::new();
+        };
+        let screens = held(&crowd.screens);
+        let one = |key: &(u64, String)| {
+            let (revision, show) = screens.about(key)?;
+            let [x, y] = show.cursor.unwrap_or_default();
+            let out = vdict! {
+                "by" => key.0 as i64, "screen" => key.1.as_str(), "place" => show.place.as_str(), "title" => show.title.as_str(),
+                "columns" => i64::from(show.size[0]), "rows" => i64::from(show.size[1]), "revision" => revision as i64,
+                "cursor" => Vector2i::new(x.into(), y.into()), "cursor_on" => show.cursor.is_some()
+            };
+            Some(out.to_variant())
+        };
+        screens.keys().filter_map(one).collect()
+    }
+
+    /// Строки чужого экрана, изменившиеся после since. Пусто — нового нет.
+    #[func]
+    fn show_rows(&self, id: GString, by: i64, screen: GString, since: i64) -> VarDictionary {
+        let mut out = VarDictionary::new();
+        if let Some(crowd) = self.engine.as_ref().and_then(|e| e.crowd(number(&id)))
+            && let key = (by as u64, screen.to_string())
+            && let Some((revision, show)) =
+                held(&crowd.screens).since(&key, u64::try_from(since).ok())
+        {
+            let mut rows = VarDictionary::new();
+            for (row, runs) in &show.rows {
+                rows.set(i64::from(*row), &shown_out(runs));
+            }
+            out = vdict! { "revision" => revision as i64, "full" => show.whole, "rows" => &rows };
+        }
+        out
+    }
+
     #[func]
     fn accounts(&self, id: GString) {
         if let Some(engine) = &self.engine {
@@ -1002,6 +1160,19 @@ impl RootRunnerCore {
         if let Some(engine) = &self.engine {
             engine.files_preview(pane(side), &key.to_string());
         }
+    }
+
+    /// Изменить сами файлы: создать, переименовать, удалить.
+    #[func]
+    fn files_do(&self, side: i64, what: GString, key: GString, text: GString) -> Variant {
+        self.ask(|e| {
+            e.files_do(
+                pane(side),
+                &what.to_string(),
+                &key.to_string(),
+                &text.to_string(),
+            )
+        })
     }
 
     #[func]

@@ -15,7 +15,8 @@ use tokio::{
 };
 
 use super::{
-    Grant, projects,
+    Boards, Grant, MAX_SHOWS, Show, monitor, projects,
+    shows::MAX_SHOWS_TOTAL,
     wire::{self, Refusal, Request, Response},
 };
 
@@ -23,6 +24,8 @@ use super::{
 pub(crate) const MAX_PEOPLE: usize = 128;
 /// At most this often one channel hears about movement.
 const PACE: Duration = Duration::from_millis(80);
+/// The same for shown terminals. A lone change goes out at once.
+const SHOW_PACE: Duration = Duration::from_millis(150);
 /// Something is sent at least this often, so that the client notices a dead line.
 const PULSE: Duration = Duration::from_secs(3);
 /// Without news a person is shown as faded and then disappears.
@@ -81,7 +84,7 @@ pub struct Person {
 }
 
 /// Direction marks and invisible characters could disguise one name as another.
-fn invisible(c: char) -> bool {
+pub(super) fn invisible(c: char) -> bool {
     matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
@@ -150,6 +153,23 @@ struct Guest {
 struct Table {
     last: u64,
     guests: BTreeMap<u64, Guest>,
+    /// By guest and monitor.
+    shows: Boards<(u64, String)>,
+}
+
+impl Table {
+    fn leave(&mut self, id: u64) {
+        self.guests.remove(&id);
+        let own: Vec<_> = self
+            .shows
+            .keys()
+            .filter(|key| key.0 == id)
+            .cloned()
+            .collect();
+        for key in own {
+            self.shows.remove(&key);
+        }
+    }
 }
 
 type Accounts = Arc<dyn Fn(u32) -> Option<String> + Send + Sync>;
@@ -158,6 +178,8 @@ type Accounts = Arc<dyn Fn(u32) -> Option<String> + Send + Sync>;
 pub(super) struct People {
     table: Arc<Mutex<Table>>,
     changed: watch::Sender<()>,
+    /// Shown terminals change often and concern only those who look at them.
+    shown: watch::Sender<()>,
     accounts: Accounts,
 }
 
@@ -166,6 +188,7 @@ impl People {
         Self {
             table: Arc::default(),
             changed: watch::channel(()).0,
+            shown: watch::channel(()).0,
             accounts,
         }
     }
@@ -180,9 +203,11 @@ impl People {
             .unwrap_or_else(|| format!("uid {uid}"));
         let mut table = self.table();
         // The same program came back before its old line was given up.
-        table
-            .guests
-            .retain(|_, guest| guest.uid != uid || guest.mark != mark);
+        let old =
+            |(id, guest): (&u64, &Guest)| (guest.uid == uid && guest.mark == mark).then_some(*id);
+        if let Some(id) = table.guests.iter().find_map(old) {
+            table.leave(id);
+        }
         if table.guests.len() >= MAX_PEOPLE {
             return None;
         }
@@ -218,11 +243,13 @@ impl People {
         };
         let listen = async {
             loop {
-                let request = timeout(GONE, wire::read_request(&mut input))
+                let request = timeout(GONE, wire::read_word(&mut input))
                     .await
                     .map_err(|_| io::ErrorKind::TimedOut)??;
                 match request {
                     Request::Here { about } if about.valid() => seat.say(about),
+                    Request::Show { show } if show.valid() => seat.show(show),
+                    Request::Hide { screen } if monitor(&screen) => seat.hide(screen),
                     _ => return Err(io::ErrorKind::InvalidData.into()),
                 }
             }
@@ -232,6 +259,9 @@ impl People {
             let mut revoked = grant.revoked.subscribe();
             let mut told = BTreeMap::new();
             let mut sent: Option<Instant> = None;
+            let mut shown = self.shown.subscribe();
+            let mut seen = BTreeMap::new();
+            let mut painted: Option<Instant> = None;
             loop {
                 if !grant.active() {
                     return wire::reply(&mut output, &Response::Denied).await;
@@ -248,10 +278,34 @@ impl People {
                     sent = Some(Instant::now());
                     sleep(PACE).await;
                 }
-                // Silence of others is not an event, so look once a second.
-                let next = Instant::now() + Duration::from_secs(1);
+                // A look after every wake: whoever changed rooms sees other pictures.
+                let rest =
+                    painted.map_or(Duration::ZERO, |at| SHOW_PACE.saturating_sub(at.elapsed()));
+                if rest.is_zero() {
+                    shown.borrow_and_update();
+                    let (shows, gone) = seat.pictures(&mut seen);
+                    if !shows.is_empty() || !gone.is_empty() {
+                        for (by, screen) in gone {
+                            wire::reply(&mut output, &Response::Hidden { by, screen }).await?;
+                        }
+                        for ((by, _), show) in shows {
+                            wire::reply(&mut output, &Response::Shown { by, show }).await?;
+                        }
+                        painted = Some(Instant::now());
+                    }
+                }
+                // Silence of others is not an event, so look once a second, or
+                // as soon as the next picture may go out.
+                let pause =
+                    painted.map_or(Duration::ZERO, |at| SHOW_PACE.saturating_sub(at.elapsed()));
+                let (next, open) = match pause {
+                    Duration::ZERO => (Duration::from_secs(1), true),
+                    pause => (pause, false),
+                };
+                let next = Instant::now() + next;
                 tokio::select! {
                     _ = timeout_at(next, changed.changed()) => {}
+                    _ = shown.changed(), if open => {}
                     _ = revoked.changed() => {}
                 }
             }
@@ -262,6 +316,8 @@ impl People {
         }
     }
 }
+
+type Pictures = (Vec<((u64, String), Show)>, Vec<(u64, String)>);
 
 /// Leaves the table together with its channel.
 struct Seat {
@@ -283,6 +339,39 @@ impl Seat {
             drop(table);
             self.people.changed.send_replace(());
         }
+    }
+
+    fn show(&self, show: Show) {
+        let mut table = self.people.table();
+        let key = (self.id, show.screen.clone());
+        let own = table.shows.keys().filter(|key| key.0 == self.id).count();
+        // The owner's program knows both limits, so this is only a guard.
+        let room = own < MAX_SHOWS && table.shows.len() < MAX_SHOWS_TOTAL;
+        if table.guests.contains_key(&self.id)
+            && (room || table.shows.contains(&key))
+            && table.shows.put(key, show)
+        {
+            drop(table);
+            self.people.shown.send_replace(());
+        }
+    }
+
+    fn hide(&self, screen: String) {
+        if self.people.table().shows.remove(&(self.id, screen)) {
+            self.people.shown.send_replace(());
+        }
+    }
+
+    /// Pictures from the same room this channel has not painted yet.
+    fn pictures(&self, seen: &mut BTreeMap<(u64, String), u64>) -> Pictures {
+        let table = self.people.table();
+        let own = table.guests.get(&self.id);
+        let here = own
+            .and_then(|guest| guest.about.as_ref())
+            .map_or("", |about| &about.place);
+        table.shows.news(seen, |(by, _), show| {
+            *by != self.id && !here.is_empty() && show.place == here
+        })
     }
 
     /// What this channel has not heard yet. None when it was replaced.
@@ -323,8 +412,9 @@ impl Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        self.people.table().guests.remove(&self.id);
+        self.people.table().leave(self.id);
         self.people.changed.send_replace(());
+        self.people.shown.send_replace(());
     }
 }
 
@@ -333,7 +423,7 @@ mod tests {
     use super::*;
     use crate::{
         Version,
-        agent::{Access, Agent, Service},
+        agent::{Access, Agent, Run, Service},
     };
     use tokio::io::DuplexStream;
 
@@ -523,6 +613,120 @@ mod tests {
         second.say(at("vault", 1)).await;
         while wire::hear(&mut second.0).await.is_ok() {}
         assert_eq!(service.people().table().guests.len(), 0);
+    }
+
+    fn picture(place: &str, rows: &[(u16, &str)]) -> Request {
+        Request::Show {
+            show: Show {
+                screen: "desk-1".into(),
+                place: place.into(),
+                size: [80, 24],
+                rows: rows
+                    .iter()
+                    .map(|(row, text)| (*row, vec![Run(0, 40, (*text).into(), 1, 0, 0)]))
+                    .collect(),
+                ..Show::default()
+            },
+        }
+    }
+
+    /// The next word about a shown terminal: the picture, or None when it is gone.
+    async fn glance(line: &mut Line) -> Option<Show> {
+        loop {
+            match wire::hear(&mut line.0).await.unwrap() {
+                Response::People { .. } => {}
+                Response::Shown { show, .. } => return Some(show),
+                Response::Hidden { screen, .. } => {
+                    assert_eq!(screen, "desk-1");
+                    return None;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shown_terminal_reaches_only_the_same_room_until_it_is_hidden() {
+        let (_dir, service) = building();
+        let (anna, ivan) = (
+            Grant::new(1001, Access::View),
+            Grant::new(1002, Access::View),
+        );
+        let mut owner = come(&service, &anna, 1).await;
+        let mut friend = come(&service, &ivan, 1).await;
+        let mut stranger = come(&service, &ivan, 2).await;
+        owner.say(at("lobby", 1)).await;
+        friend.say(at("lobby", 2)).await;
+        stranger.say(at("server", 2)).await;
+        let say = async |line: &mut Line, word: Request| wire::say(&mut line.0, &word).await;
+        say(&mut owner, picture("lobby", &[(0, "ls"), (1, "a")]))
+            .await
+            .unwrap();
+        let first = glance(&mut friend).await.unwrap();
+        assert!(first.whole && first.rows.len() == 2);
+
+        // A stream of output is told in few words and ends with the latest one.
+        for k in 0..200 {
+            let text = format!("line {k}");
+            say(&mut owner, picture("lobby", &[(1, &text)]))
+                .await
+                .unwrap();
+        }
+        let mut words = 0;
+        loop {
+            let next = glance(&mut friend).await.unwrap();
+            words += 1;
+            assert!(!next.whole && next.rows.len() == 1);
+            if next.rows[0].1[0].2 == "line 199" {
+                break;
+            }
+        }
+        assert!(words <= 3, "{words}");
+
+        // The owner may walk away, the picture stays on its monitor.
+        owner.say(at("server", 1)).await;
+        friend.say(at("server", 2)).await;
+        assert!(glance(&mut friend).await.is_none());
+        stranger.say(at("lobby", 2)).await;
+        // Nothing before that moment has reached another room.
+        assert!(glance(&mut stranger).await.unwrap().whole);
+        let hide = Request::Hide {
+            screen: "desk-1".into(),
+        };
+        say(&mut owner, hide).await.unwrap();
+        assert!(glance(&mut stranger).await.is_none());
+
+        // Together with the owner the picture leaves as well.
+        say(&mut owner, picture("lobby", &[(0, "x")]))
+            .await
+            .unwrap();
+        assert!(glance(&mut stranger).await.is_some());
+        drop(owner);
+        assert!(glance(&mut stranger).await.is_none());
+        assert!(service.people().table().shows.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_person_cannot_fill_the_server_with_pictures() {
+        let (_dir, service) = building();
+        let anna = Grant::new(1001, Access::View);
+        let mut owner = come(&service, &anna, 1).await;
+        owner.say(at("lobby", 1)).await;
+        for k in 0..MAX_SHOWS + 3 {
+            let Request::Show { mut show } = picture("lobby", &[(0, "x")]) else {
+                unreachable!()
+            };
+            show.screen = format!("desk-{k}");
+            wire::say(&mut owner.0, &Request::Show { show })
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(service.people().table().shows.len(), MAX_SHOWS);
+        // A place that is no room ends the channel and takes everything along.
+        wire::say(&mut owner.0, &picture("", &[])).await.unwrap();
+        while wire::hear(&mut owner.0).await.is_ok() {}
+        assert!(service.people().table().shows.is_empty());
     }
 
     #[test]

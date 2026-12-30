@@ -4,6 +4,7 @@ extends "res://scripts/sheet.gd"
 ## Предмет взяли: tablet, handbook, flash. Настройки открываются здесь же.
 signal opened(item: String)
 signal graphics(level: String)
+signal close_mode
 signal hints(on: bool)
 ## Имя и цвет куртки, которые видят другие участники.
 signal looks(name: String, tint: int)
@@ -31,6 +32,8 @@ var _keys := KeyPage.new()
 var _to_keys: Button
 var _marks := {}
 var _levels := {}
+var access: Button
+var cross: Button
 var _hint_switch: Button
 var _name: LineEdit
 var _jackets: Array[Button] = []
@@ -96,7 +99,11 @@ func setup(who: Node, source: RefCounted) -> void:
 	core = source
 	_frame(who, TILE.x * THINGS.size() + 36)
 	_title = _text("", 26, INK)
-	column.add_child(_title)
+	var head := row(column)
+	_title.size_flags_horizontal = SIZE_EXPAND_FILL
+	head.add_child(_title)
+	access = button(head, "Доступ ИИ…", func() -> void: opened.emit("access"))
+	access.visible = false
 	_grid.add_theme_constant_override("separation", 12)
 	column.add_child(_grid)
 	for thing: Array in THINGS.duplicate(true):
@@ -151,6 +158,8 @@ func _build_settings() -> void:
 		_refresh())
 	_marks.toggle_hints = _text("", 15, DIM)
 	strip.add_child(_marks.toggle_hints)
+	cross = button(_setting("Окно"), "Крестик: в трей", func() -> void: close_mode.emit())
+	cross.get_parent().hide()
 	_build_looks()
 	_folder = line(_setting("Персонаж"), 16, SOFT)
 	_folder.size_flags_horizontal = SIZE_EXPAND_FILL

@@ -1,5 +1,6 @@
 //! Строки терминала в виде готовых к рисованию кусков одного стиля.
 
+use rootrunner_core::agent;
 use rootrunner_terminal::{Cell, CellStyle, Color, Row};
 
 pub const INK: u32 = 0xd1dee8ff;
@@ -120,6 +121,33 @@ pub fn runs(row: &Row) -> Vec<Run> {
     out
 }
 
+/// Больше кусков в строке бывает только у радужного вывода. Другим она уходит одним цветом.
+const PATCHWORK: usize = 160;
+
+/// Строка для показа другим участникам.
+pub fn shown(row: &Row) -> Vec<agent::Run> {
+    let mut parts = runs(row);
+    if parts.len() > PATCHWORK {
+        let mut plain = row.clone();
+        for cell in &mut plain.cells {
+            cell.style = CellStyle::default();
+        }
+        parts = runs(&plain);
+    }
+    let part = |run: Run| {
+        let marks = run.marks as u8;
+        agent::Run(
+            run.column as u16,
+            run.width as u16,
+            run.text,
+            run.ink,
+            run.back,
+            marks,
+        )
+    };
+    parts.into_iter().map(part).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +194,21 @@ mod tests {
                 (5, 1, "c")
             ]
         );
+    }
+
+    #[test]
+    fn a_rainbow_is_shown_in_one_colour() {
+        let mut term = Terminal::new(Size::new(200, 2), Limits::default()).unwrap();
+        for k in 0..200 {
+            term.feed(format!("\x1b[38;5;{}mx", 16 + k).as_bytes());
+        }
+        let row = &term.snapshot().rows[0];
+        assert_eq!(runs(row).len(), 200);
+        let seen = shown(row);
+        assert_eq!((seen.len(), seen[0].1, seen[0].3), (1, 200, INK));
+        term.feed(b"\r\n\x1b[31mab\x1b[0m c");
+        let seen = shown(&term.snapshot().rows[1]);
+        assert_eq!(seen[0], agent::Run(0, 2, "ab".into(), BASE[1], 0, 0));
     }
 
     #[test]

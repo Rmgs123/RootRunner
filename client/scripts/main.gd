@@ -49,6 +49,7 @@ var demo := "--demo" in OS.get_cmdline_user_args()
 var data := _folder()
 ## С какого места начать.
 var first := _argument("--place", HANGAR)
+var managed := false
 var core := Core.new()
 var hub := Hub.new()
 var link := Link.new()
@@ -81,6 +82,10 @@ var _broken := {}
 ## Сколько секунд подряд кадров меньше нужного.
 var _late := 0.0
 var _spot := ""
+## Когда снова посчитать, кто видит ваши экраны.
+var _air := 0.0
+## До какого времени ждём второго нажатия на питание.
+var _armed := 0
 ## Чего персонаж касался в прошлом кадре: касание считается один раз.
 var _touch := ""
 ## Запись → её экраны и терминалы. Смена комнаты их не закрывает.
@@ -108,9 +113,10 @@ var _from: Control
 func _ready() -> void:
 	Keys.restore()
 	Graphics.apply(Graphics.first_level(), get_viewport(), _environment)
-	get_window().size_changed.connect(func() -> void: Graphics.fit(get_viewport()))
+	get_window().size_changed.connect(_resize)
 	var args := OS.get_cmdline_user_args()
-	core.open(demo, data)
+	if not managed:
+		core.open(demo, data)
 	for part: Object in [hub, link, hud]:
 		if "core" in part:
 			part.set("core", core)
@@ -184,8 +190,9 @@ func _ready() -> void:
 	hud.journal.more_wanted.connect(journal.older)
 	hud.journal.closed.connect(journal.close)
 	# Крестик окна сначала спрашивает, не идёт ли копирование.
-	get_tree().auto_accept_quit = false
-	hud.farewell.leave.connect(func() -> void: get_tree().quit())
+	if not managed:
+		get_tree().auto_accept_quit = false
+		hud.farewell.leave.connect(func() -> void: get_tree().quit())
 	for layer: Control in [hud.screen, hud.list]:
 		layer.visibility_changed.connect(func() -> void:
 			if not hud.screen.visible and not hud.list.visible:
@@ -218,6 +225,7 @@ func feeds_of(id: String) -> Feeds:
 				feeds.set(item[0], item[1])
 		feeds.open(record, hub.freshness(record) if record else "")
 		feeds.rebuilt.connect(_rebuild.bind(id))
+		feeds.said.connect(func(text: String) -> void: hud.say(text, 3.0))
 		_feeds[id] = feeds
 	return _feeds[id]
 
@@ -285,6 +293,8 @@ func open(where: String, id := "", spawn := "start", project_name := "") -> void
 	player.footing = room.get("footing")
 	player.place(entry[0], entry[1])
 	crowd.enter(room, target, Crowd.word(where, project))
+	for one: String in _feeds:
+		_feeds[one].place = Crowd.word(where, project) if one == target and link.sessions.get(one) == Link.SHARED else ""
 	_spot = ""
 	_touch = ""
 	hud.prompt({})
@@ -565,7 +575,7 @@ func tablet() -> void:
 		if feeds.on(Tablet.ID) == Feeds.OFF:
 			feeds.show(Tablet.ID, feeds.start("shell"))
 	_tablet.take(feeds, [] if feeds else room.server_rows())
-	await get_tree().create_timer(0.34).timeout
+	await create_tween().tween_interval(0.34).finished
 	player.hold = false
 	_moving = false
 	if feeds:
@@ -633,7 +643,7 @@ func _light_up() -> void:
 	player.hold = true
 	hud.install.open(false)
 	room.wake(_environment)
-	await get_tree().create_timer(DarkRoom.RISE - 0.1).timeout
+	await create_tween().tween_interval(DarkRoom.RISE - 0.1).finished
 	await hud.cover(true, true)
 	open(LOBBY, target)
 	for k in 3:
@@ -718,6 +728,10 @@ func act(spot: Dictionary) -> void:
 			hud.places.show_items("Куда ехать", places())
 		"screen":
 			hud.screen.show_screen(room.feeds, spot.screen)
+		"power":
+			_power(spot.screen)
+		"share":
+			_share(spot.screen)
 		"breaker":
 			breaker.ask(spot.good)
 		"journal":
@@ -799,6 +813,33 @@ func _picked(kind: String, name: String) -> void:
 		hud.say("Сначала остановитесь и встаньте")
 
 
+## Кнопка питания. Работающую оболочку закрывает только второе нажатие подряд.
+func _power(screen: String) -> void:
+	var feeds: Feeds = room.feeds_at(screen)
+	if feeds == null or (place == HANGAR and not link.sessions.has(feeds.record.id)):
+		_at_screen(screen)
+		return
+	if feeds.running(screen) and room.armed != screen:
+		room.armed = screen
+		_armed = Time.get_ticks_msec() + 4000
+		return
+	room.armed = ""
+	var error := feeds.power(screen)
+	if error:
+		hud.say(error, 3.0)
+
+
+func _share(screen: String) -> void:
+	var feeds: Feeds = room.feeds_at(screen)
+	var error := feeds.share(screen)
+	if error:
+		hud.say(error, 3.5)
+	elif feeds.shared.has(screen):
+		hud.say("Экран видят все в комнате. Печатаете только вы", 3.0)
+	else:
+		hud.say("Экран снова видите только вы", 2.0)
+
+
 ## Действия персонажа. Сидя и в приседе доступны только подходящие.
 func gestures() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
@@ -814,6 +855,13 @@ func _process(dt: float) -> void:
 	core.tick()
 	for feeds: Feeds in _feeds.values():
 		feeds.tick(dt)
+	if room.armed and Time.get_ticks_msec() > _armed:
+		room.armed = ""
+	_air -= dt
+	if _air <= 0.0:
+		_air = 0.5
+		var watched: Feeds = _feeds.get(target)
+		hud.on_air(watched.shared.size() if watched else 0, watched.watchers() if watched else 0)
 	_keep_up(dt)
 	link.tick(dt)
 	route.tick(dt)
@@ -933,7 +981,23 @@ func _unhandled_input(event: InputEvent) -> void:
 			hud.say("Сначала остановитесь и встаньте")
 
 
+func _resize() -> void:
+	Graphics.fit(get_viewport())
+
+
+func detach() -> void:
+	process_mode = Node.PROCESS_MODE_DISABLED
+	get_window().size_changed.disconnect(_resize)
+	journal.close()
+	for feeds: Feeds in _feeds.values():
+		feeds.place = ""
+	link.cancel()
+	core.detach_scene()
+
+
 func _notification(what: int) -> void:
+	if managed:
+		return
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		hud.farewell.ask()
 	elif what == NOTIFICATION_APPLICATION_FOCUS_OUT:
