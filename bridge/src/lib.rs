@@ -494,6 +494,15 @@ impl RootRunnerCore {
         }
     }
 
+    /// Возвращает Windows память, ненужную скрытому окну. Ответ — просмотренные мегабайты.
+    #[func]
+    fn native_rest(&self) -> i64 {
+        #[cfg(windows)]
+        return (window::rest() >> 20) as i64;
+        #[cfg(not(windows))]
+        0
+    }
+
     #[func]
     fn native_show(&self, hwnd: i64, maximized: bool) -> bool {
         #[cfg(windows)]

@@ -149,6 +149,6 @@ func _on_changed(feed: String) -> void:
 func _tell(id: String) -> void:
 	var node: Node3D = _shown[id].node
 	var look: Dictionary = _feeds.reading(id)
-	node.show_name(_feeds.name_of(_shown[id].good.source))
+	node.show_name(_feeds.label(_shown[id].good.source))
 	node.show_state(look.state, look.fresh)
 	node.show_level(look.level)

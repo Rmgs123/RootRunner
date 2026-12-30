@@ -74,9 +74,11 @@ func _shell() -> void:
 		door.setup(feeds.overview.projects.find(next))
 		door.bind(next, feeds.status())
 		_way(Vector3(HALF - 0.65, 1.1, NEXT_DOOR_Z), Vector3(1.3, 2.2, 1.5))
+		# Табличка справа от двери.
+		_way(Vector3(HALF - 0.2, ProjectDoor.PLATE.y, NEXT_DOOR_Z + ProjectDoor.PLATE.x), Vector3(0.40, ProjectDoor.PLATE_SIZE.y, ProjectDoor.PLATE_SIZE.x))
 	# Название над дверью и под потолком: стены остаются свободными для экранов.
 	var name_label := _sign(Vector3(0, 3.22, BACK + 0.004), 0.0, "", 130, Color(0.92, 0.95, 0.98), 0.0026)
-	Fit.line(name_label, "%s   ·   %s" % [project, item.get("room", "—")], 8.0)
+	Fit.line(name_label, project if item.get("room", project) == project else "%s   ·   %s" % [project, item.room], 8.0)
 	_empty = _sign(Vector3(0, 1.7, BACK + 0.004), 0.0, "", 84, Color(0.62, 0.80, 0.90), 0.0026)
 	_empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	var plane := PlaneMesh.new()

@@ -145,6 +145,7 @@ class JournalView extends Control:
 	var total_lines := 0
 	var hidden_lines := 0
 	var has_replicas := false
+	var of_file := false
 	var replica_col_w := 0.0
 
 	var cursor_seq := -1
@@ -540,12 +541,12 @@ class JournalView extends Control:
 			icon_mode = "warn"
 			tone = AMBER
 			head = "Источник не найден на сервере"
-			sub = "Служба или контейнер сейчас отсутствуют — возможно, объект удалён или переименован."
+			sub = "Программа с этим именем сейчас не запущена." if of_file else "Служба или контейнер сейчас отсутствуют — возможно, объект удалён или переименован."
 		elif status == "absent":
 			icon_mode = "warn"
 			tone = AMBER
-			head = "Нет инструмента чтения на сервере"
-			sub = "На сервере отсутствует journalctl или Docker для чтения этого журнала."
+			head = "Программа не пишет в файл журнала" if of_file else "Нет инструмента чтения на сервере"
+			sub = "Подходит файл её вывода или файл .log в её папке." if of_file else "На сервере отсутствует journalctl или Docker для чтения этого журнала."
 		elif status == "unavailable":
 			icon_mode = "warn"
 			tone = AMBER
@@ -1032,9 +1033,15 @@ func _ready() -> void:
 	_fit()
 
 
+## Журнал обычной программы — файл, у него свои причины отсутствовать.
+func _of_file() -> bool:
+	return _about.get("kind") == "process"
+
+
 ## Открывает окно журнала для указанного источника: about = {title, kind, server, user}.
 func show_journal(about: Dictionary) -> void:
 	_about = about.duplicate()
+	_view.of_file = _of_file()
 	_tz_bias_sec = int(Time.get_time_zone_from_system().bias) * 60
 	_day_cache.clear()
 	_last_sec_cached = -1
@@ -2046,7 +2053,7 @@ func _refresh_chrome() -> void:
 				st_tone = AMBER
 				st_mode = "warn"
 			"absent":
-				st_text = "Нет инструмента"
+				st_text = "Нет файла" if _of_file() else "Нет инструмента"
 				st_tone = AMBER
 				st_mode = "warn"
 			"unavailable":
@@ -2082,7 +2089,7 @@ func _refresh_chrome() -> void:
 				sb_text = "Источник не найден на сервере — показаны прежние строки."
 			elif _status == "absent":
 				show_sbanner = true
-				sb_text = "На сервере отсутствует инструмент чтения — показаны прежние строки."
+				sb_text = "Файл журнала не найден — показаны прежние строки." if _of_file() else "На сервере отсутствует инструмент чтения — показаны прежние строки."
 			elif _status == "unavailable":
 				show_sbanner = true
 				sb_text = "Чтение журнала временно недоступно — показаны прежние строки."

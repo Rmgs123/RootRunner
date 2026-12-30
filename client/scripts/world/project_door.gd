@@ -61,7 +61,8 @@ func bind(item: Dictionary, state: String) -> void:
 	if not filled:
 		return
 	for label: Label3D in [_room] + _flags:
-		Fit.line(label, item.room, 0.62 if label == _room else 0.76)
+		# Комнату называют и словом: оно мельче номера, но целиком.
+		Fit.line(label, item.room, HALF * 2.0 if label == _room else 0.76, 0.4)
 	var wide := PLATE_SIZE.x - 0.12
 	var stale := state != "fresh"
 	Fit.line(_name, item.name, wide)

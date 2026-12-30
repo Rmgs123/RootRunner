@@ -25,11 +25,11 @@ static func sharp(label: Label3D) -> void:
 
 
 ## Одна строка в пределах ширины в метрах.
-static func line(label: Label3D, text: String, width: float) -> void:
+static func line(label: Label3D, text: String, width: float, smallest := SMALLEST) -> void:
 	var room := width / label.pixel_size
 	var size := int(label.get_meta("size", label.font_size))
 	label.set_meta("size", size)
-	var least := int(size * SMALLEST)
+	var least := int(size * smallest)
 	var need := measure(text, size)
 	label.font_size = clampi(int(size * room / maxf(need, 1.0)), least, size)
 	label.text = middle(text, label.font_size, room)

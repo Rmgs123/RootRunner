@@ -157,7 +157,8 @@ func _on_reading(id: String, key: String) -> void:
 	if id != record.get("id", "") or not _fresh:
 		return
 	var data: Dictionary = core.api.reading(id, key)
-	if key.begins_with("process:"):
+	if key.begins_with("load:"):
+		key = key.trim_prefix("load:")
 		var past: Dictionary = _loads.get(key, {})
 		# После перезапуска программы прежний график к ней не относится.
 		if past.is_empty() or data.get("changed"):
@@ -261,7 +262,7 @@ func items() -> Array[Dictionary]:
 		out.append({"id": one, "title": shown[one].title()})
 	for item in goods:
 		if item.source:
-			out.append({"id": "widget:" + item.id, "title": name_of(item.source)})
+			out.append({"id": "widget:" + item.id, "title": label(item.source)})
 	out.append({"id": OFF, "title": "Выключить экран"})
 	return out
 
@@ -669,6 +670,12 @@ static func name_of(source: Dictionary) -> String:
 	return Hub.clean(source, "name").get_slice("/", 1) if source.kind == "compose" else Hub.clean(source, "name")
 
 
+## Имя для человека. Программа на Python или Node зовётся по своему файлу, когда сервер его сообщил.
+func label(source: Dictionary) -> String:
+	var own: String = Hub.clean(found(source), "name") if source and source.kind == "process" else ""
+	return own if own else name_of(source)
+
+
 func _apps() -> Array:
 	return room.get("catalog", {}).get("apps", [])
 
@@ -812,7 +819,7 @@ func widget(id: String) -> Array:
 	if item.is_empty() or not item.source:
 		return [{}, {}]
 	var view := view_of(item)
-	var title := name_of(item.source)
+	var title := label(item.source)
 	var entry := found(item.source)
 	var out := {"view": view, "title": title, "freshness": "waiting"}
 	if view == "tank":
@@ -829,7 +836,7 @@ func widget(id: String) -> Array:
 	if view == "log" and live():
 		var log: Dictionary = _logs.get(key_of(item.source), {})
 		if log:
-			out.merge({"lines": log_lines(log), "measured_at": log.measured_at if log.measured_at else null})
+			out.merge({"lines": log_lines(log.merged({"kind": item.source.kind})), "measured_at": log.measured_at if log.measured_at else null})
 			out.freshness = "denied" if log.status == "denied" else ("fresh" if _fresh and log.status == "ok" else "stale")
 		return [out, {}]
 	if view in ["load", "log"]:
@@ -872,10 +879,11 @@ static func log_lines(log: Dictionary) -> Array:
 			continue
 		var at := int(line.at) + bias
 		var day := Time.get_date_string_from_unix_time(at)
-		var words: String = Time.get_time_string_from_unix_time(at) if day == today else "%s.%s %s" % [day.substr(8, 2), day.substr(5, 2), Time.get_time_string_from_unix_time(at).left(5)]
-		out.append(words + ("  " + str(line.from) if names.size() > 1 else "") + "  " + str(line.text) + (" …" if line.cut else ""))
+		# У строк обычного файла своего времени нет, его может назвать только сам текст.
+		var words: String = "" if not line.at else Time.get_time_string_from_unix_time(at) if day == today else "%s.%s %s" % [day.substr(8, 2), day.substr(5, 2), Time.get_time_string_from_unix_time(at).left(5)]
+		out.append(words + ("  " + str(line.from) if names.size() > 1 else "") + ("  " if line.at else "") + str(line.text) + (" …" if line.cut else ""))
 	if log.status in ["missing", "absent", "unavailable"]:
-		out.append({"missing": "— на сервере не найден —", "absent": "— журнала на сервере нет —", "unavailable": "— сервер не отдал журнал, повторим —"}[log.status])
+		out.append({"missing": "— на сервере не найден —", "absent": "— программа не пишет в файл журнала —" if log.get("kind") == "process" else "— журнала на сервере нет —", "unavailable": "— сервер не отдал журнал, повторим —"}[log.status])
 	return out
 
 

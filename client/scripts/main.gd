@@ -692,7 +692,7 @@ func _read(id: String) -> void:
 	if room.feeds.status() == "unknown" or (core.live and room.feeds.status() != "fresh"):
 		hud.say("Журнал откроется, когда восстановится связь", 3.0)
 		return
-	_reading = {"title": good.source.name, "kind": good.source.kind, "server": "%s · %s" % [room.target.name, room.target.address]}
+	_reading = {"title": room.feeds.label(good.source) if good.source.kind == "process" else good.source.name, "kind": good.source.kind, "server": "%s · %s" % [room.target.name, room.target.address]}
 	hud.journal.show_journal(_reading)
 	if not journal.open(room.feeds, good.source):
 		hud.journal.open(false)

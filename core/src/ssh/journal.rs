@@ -160,6 +160,7 @@ pub struct Journal {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JournalLine {
+    /// Zero for a line of a plain file: only its own text may tell the time.
     pub time_us: u64,
     /// Docker stdout/stderr or the decimal syslog priority (0..7).
     pub stream: String,
@@ -231,7 +232,9 @@ fn valid(source: &Source) -> bool {
             SourceKind::Compose => name
                 .split_once('/')
                 .is_some_and(|(p, s)| token(p) && token(s)),
-            _ => false,
+            // The folder is never the root: too many unrelated programs share it.
+            SourceKind::Process => source.path.is_some(),
+            SourceKind::App | SourceKind::Folder => false,
         }
 }
 
@@ -299,6 +302,7 @@ fn parse(data: &[u8], source: &Source, count: usize, ask: Ask) -> Option<Journal
     let body = frame(data, b"rr-journal-v1\n")?;
     let mut r: Reply = serde_json::from_str(&String::from_utf8_lossy(body)).ok()?;
     let unit = source.kind == SourceKind::Unit;
+    let file = source.kind == SourceKind::Process;
     if r.measured_at == 0
         || r.measured_at > i64::MAX as u64
         || r.lines.len() > count
@@ -317,9 +321,11 @@ fn parse(data: &[u8], source: &Source, count: usize, ask: Ask) -> Option<Journal
         return None;
     }
     for line in &mut r.lines {
-        if line.time_us == 0
+        if (line.time_us == 0) != file
             || line.time_us > i64::MAX as u64
-            || if unit {
+            || if file {
+                line.replica.is_some() || line.stream != "stdout"
+            } else if unit {
                 line.replica.is_some() || !matches!(line.stream.as_bytes(), [b'0'..=b'7'])
             } else {
                 !matches!(line.stream.as_str(), "stdout" | "stderr")

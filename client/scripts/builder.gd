@@ -128,7 +128,7 @@ func tick() -> Dictionary:
 
 func title_of(item: Dictionary) -> String:
 	var name: String = Stock.find(item.kind, item.look).get("title", "Неизвестный предмет")
-	return "%s · %s" % [name, _main.room.feeds.name_of(item.source)] if item.source else name + " · не подключён" if Stock.find(item.kind, item.look).get("binds") else name
+	return "%s · %s" % [name, _main.room.feeds.label(item.source)] if item.source else name + " · не подключён" if Stock.find(item.kind, item.look).get("binds") else name
 
 
 func _follow() -> void:
@@ -226,7 +226,7 @@ func _menu(here: Dictionary) -> void:
 	var entry := Stock.find(here.kind, here.look)
 	var out: Array[Dictionary] = []
 	if entry.get("binds"):
-		out.append({"do": "sources", "sign": "⇄", "title": "Подключить к другому" if here.source else "Подключить", "note": "Сейчас: " + _main.room.feeds.name_of(here.source) if here.source else "Приложение, контейнер, служба или папка"})
+		out.append({"do": "sources", "sign": "⇄", "title": "Подключить к другому" if here.source else "Подключить", "note": "Сейчас: " + _main.room.feeds.label(here.source) if here.source else "Приложение, контейнер, служба или папка"})
 	if here.source and here.kind == "screen" and here.source.kind == "folder":
 		var tank: bool = _main.room.feeds.view_of(here) == "tank"
 		out.append({"do": "view", "view": "space" if tank else "tank", "sign": "▤", "title": "Показать полосами" if tank else "Показать ёмкостью", "note": "Сейчас: ёмкость" if tank else "Сейчас: полосы"})

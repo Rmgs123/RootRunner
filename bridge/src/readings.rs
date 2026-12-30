@@ -187,6 +187,11 @@ pub(crate) fn key(source: &Source) -> String {
     format!("{}:{path}:{}", source.kind.as_str(), source.name)
 }
 
+/// У программы бывают и журнал, и нагрузка: это два разных показания одного источника.
+fn load_key(source: &Source) -> String {
+    format!("load:{}", key(source))
+}
+
 fn row(line: JournalLine) -> Value {
     json!({ "at": line.time_us / 1_000_000, "stream": line.stream, "from": line.replica, "text": line.text, "cut": line.truncated })
 }
@@ -363,7 +368,7 @@ impl Site {
             let project = held(&self.room).project().to_owned();
             let (logs, loads) = held(&self.world).readings(&project);
             let keys = logs.iter().map(key).collect::<Vec<_>>();
-            held(&self.readings).keep(&keys, &loads.iter().map(key).collect::<Vec<_>>());
+            held(&self.readings).keep(&keys, &loads.iter().map(load_key).collect::<Vec<_>>());
             due.retain(|key, _| keys.contains(key));
 
             let step = held(&self.readings).step(&project);
@@ -431,8 +436,8 @@ impl Site {
             let mut targets = Vec::new();
             let mut fresh = Vec::new();
             for source in loads.into_iter().take(PROCESSES) {
-                let key = key(&source);
-                match owners(&catalog, &key).as_slice() {
+                let key = load_key(&source);
+                match owners(&catalog, &self::key(&source)).as_slice() {
                     [user] => targets.push(ProcessTarget {
                         source,
                         user: user.clone(),
@@ -447,7 +452,7 @@ impl Site {
                 targets
                     .iter()
                     .zip(&found)
-                    .map(|(target, now)| (key(&target.source), load(now, &before))),
+                    .map(|(target, now)| (load_key(&target.source), load(now, &before))),
             );
             before = found;
             for (key, value) in fresh {
@@ -610,6 +615,24 @@ mod tests {
                 .to_owned()
         };
         view["lines"].as_array().unwrap().iter().map(line).collect()
+    }
+
+    #[test]
+    fn a_program_keeps_its_journal_apart_from_its_load() {
+        let source = Source {
+            kind: rootrunner_core::agent::SourceKind::Process,
+            name: "python3".into(),
+            path: Some("/srv/bot".into()),
+        };
+        let (log, load) = (key(&source), load_key(&source));
+        let mut all = Readings::default();
+        all.loads.insert(load.clone(), json!({ "status": "ok" }));
+        all.log(&log, false, None);
+        assert_eq!(all.view(&log)["status"], "unavailable");
+        assert_eq!(all.view(&load), json!({ "status": "ok" }));
+        all.keep(std::slice::from_ref(&log), &[]);
+        assert_eq!(all.view(&load), json!({}));
+        assert_eq!(all.view(&log)["status"], "unavailable");
     }
 
     #[test]

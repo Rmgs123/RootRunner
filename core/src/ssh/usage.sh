@@ -69,7 +69,9 @@ def main():
             if re.search(rb'/(docker/|docker-|cri-containerd-)[0-9a-f]{64}([./]|$)',group,re.M):
                 continue
             units = re.findall(rb'/([^/\n]+\.service)(?:/|$)',group,re.M)
-            if units and units[-1] in services:
+            # Cron keeps the programs it started in its own group.
+            if units and units[-1] in services and units[-1] not in (
+                    b'cron.service',b'crond.service',b'cronie.service',b'atd.service'):
                 continue
             uid = os.lstat(base+'cwd').st_uid
             if uid not in users:

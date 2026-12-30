@@ -15,10 +15,8 @@ static func views(kind: String) -> PackedStringArray:
 	match Kit.clean(kind):
 		"folder":
 			return PackedStringArray(["space"])
-		"compose", "container", "unit":
+		"compose", "container", "unit", "process":
 			return PackedStringArray(["state", "load", "log"])
-		"process":
-			return PackedStringArray(["state", "load"])
 		"app":
 			return PackedStringArray(["app"])
 		_:

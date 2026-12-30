@@ -91,6 +91,7 @@ var _no_conn_card: PanelContainer
 var _no_conn_lbl: Label
 var _code_edit: TextEdit
 var _copy_btn: Button
+var _command_btn: Button
 var _copy_status: Label
 var _doc_lbl: Label
 var _foot_lbl: Label
@@ -226,6 +227,8 @@ func setup(who: Node) -> void:
 	var copy_row := row(side, 10)
 	_copy_btn = button(copy_row, "Скопировать", _copy_config)
 	_copy_btn.add_theme_font_size_override("font_size", 15)
+	_command_btn = button(copy_row, "Команда для терминала", func() -> void: _copy(command_for(_selected_app, _connector, _dir)))
+	_command_btn.add_theme_font_size_override("font_size", 15)
 	_copy_status = _text("", 13, DONE)
 	_copy_status.size_flags_horizontal = SIZE_EXPAND_FILL
 	_copy_status.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
@@ -771,19 +774,24 @@ func _refresh_connect_section() -> void:
 	var has_conn := not _connector.is_empty()
 	_no_conn_card.visible = not has_conn
 	_copy_btn.disabled = not has_conn
+	_command_btn.visible = has_conn and not command_for(_selected_app, _connector, _dir).is_empty()
+	_command_btn.tooltip_text = command_for(_selected_app, _connector, _dir)
 	_doc_lbl.text = "Формат сверен с официальной документацией: %s" % APP_DOCS[_selected_app]
 	if not has_conn:
-		_app_where.text = _where_hint(_selected_app, "")
+		_app_where.text = _where_hint(_selected_app, false)
 		_code_edit.text = "# Коннектор не найден — скопировать настройку нельзя."
 		return
-	_app_where.text = _where_hint(_selected_app, "" if _dir else _connector)
+	_app_where.text = _where_hint(_selected_app, true)
 	_code_edit.text = config_for(_selected_app, _connector, _dir)
 
 
 func _copy_config() -> void:
-	if _connector.is_empty():
+	_copy(config_for(_selected_app, _connector, _dir))
+
+
+func _copy(text: String) -> void:
+	if text.is_empty():
 		return
-	var text := config_for(_selected_app, _connector, _dir)
 	last_copied_text = text
 	if DisplayServer.get_name() != "headless":
 		DisplayServer.clipboard_set(text)
@@ -827,19 +835,26 @@ static func config_for(app_id: String, connector_path: String, dir := "") -> Str
 	return ""
 
 
-static func _where_hint(app_id: String, connector_path: String) -> String:
-	var cli_path := connector_path.replace('"', '\\"')
+## Та же настройка одной командой. Пусто — приложение такой команды не даёт.
+static func command_for(app_id: String, connector_path: String, dir := "") -> String:
+	if connector_path.is_empty() or '"' in connector_path + dir:
+		return ""
+	var tail := "\"%s\"" % connector_path + (" \"%s\"" % dir if dir else "")
 	match app_id:
 		"claude":
-			var base := "Добавьте в .mcp.json проекта или в блок mcpServers файла ~/.claude.json."
-			if not cli_path.is_empty():
-				base += "\nИли одной командой: claude mcp add --transport stdio --scope user rootrunner -- \"%s\"" % cli_path
-			return base
+			return "claude mcp add --transport stdio --scope user rootrunner -- " + tail
 		"codex":
-			var base := "Добавьте в ~/.codex/config.toml (или .codex/config.toml в папке проекта)."
-			if not cli_path.is_empty():
-				base += "\nИли одной командой: codex mcp add rootrunner -- \"%s\"" % cli_path
-			return base
+			return "codex mcp add rootrunner -- " + tail
+	return ""
+
+
+static func _where_hint(app_id: String, ready: bool) -> String:
+	var command := "\nИли одной командой в терминале: её копирует вторая кнопка." if ready else ""
+	match app_id:
+		"claude":
+			return "Добавьте в .mcp.json проекта или в блок mcpServers файла ~/.claude.json." + command
+		"codex":
+			return "Добавьте в ~/.codex/config.toml (или .codex/config.toml в папке проекта)." + command
 		"antigravity":
 			return "Панель агента → «…» → MCP Servers → Manage MCP Servers → View raw config (~/.gemini/config/mcp_config.json)."
 	return ""

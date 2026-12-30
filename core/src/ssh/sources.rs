@@ -1,5 +1,6 @@
-//! Room sources are private to the SSH login. No executable arguments,
-//! environment, file contents or unfiltered diagnostics in the wire format.
+//! Room sources are private to the SSH login. No environment, file contents or
+//! unfiltered diagnostics in the wire format. Of the executable arguments only
+//! the script's file name, and only for interpreters.
 use super::{Attempt, Error, Link, Operation, Remote, install, racks::ended};
 use serde::Serialize;
 use std::{
@@ -136,6 +137,9 @@ pub struct Source {
     pub detail: String,
     pub user: Option<String>,
     pub id: Option<String>,
+    /// A service set up on this machine, not by a package.
+    #[serde(skip)]
+    pub own: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -277,11 +281,12 @@ fn container(line: &str) -> Option<Source> {
         detail,
         user: None,
         id: Some(id),
+        own: true,
     })
 }
 
 fn unit(line: &str) -> Option<(u32, Source)> {
-    let [name, active, sub, result, user, dir, pid]: [&str; 7] = fields(line)?;
+    let [name, active, sub, result, user, dir, pid, own]: [&str; 8] = fields(line)?;
     if !token(name)
         || !name.ends_with(".service")
         || name == ".service"
@@ -325,6 +330,7 @@ fn unit(line: &str) -> Option<(u32, Source)> {
             detail,
             user: (!user.is_empty()).then(|| user.into()),
             id: None,
+            own: own == "1",
         },
     ))
 }
@@ -335,6 +341,7 @@ fn fields<const N: usize>(line: &str) -> Option<[&str; N]> {
 
 struct Process {
     name: String,
+    script: String,
     user: String,
     path: String,
     service: String,
@@ -342,12 +349,14 @@ struct Process {
 }
 
 fn process(line: &str) -> Option<Process> {
-    let [name, user, dir, service, pid] = fields(line)?;
-    if !plain(name, 255) || !plain(user, 255) || !token(service) || !absolute(dir) {
+    let [name, user, dir, service, pid, script] = fields(line)?;
+    if !plain(name, 255) || !plain(user, 255) || !token(service) || !absolute(dir) || !token(script)
+    {
         return None;
     }
     Some(Process {
         name: name.into(),
+        script: script.into(),
         user: user.into(),
         path: dir.into(),
         service: service.into(),
@@ -452,10 +461,19 @@ fn catalog<'a>(lines: impl Iterator<Item = &'a str>) -> Catalog {
     }
 }
 
+// What they start is somebody's program, although it stays in their group.
+const LAUNCHERS: [&str; 4] = [
+    "cron.service",
+    "crond.service",
+    "cronie.service",
+    "atd.service",
+];
+
 fn free_processes(tasks: Vec<Process>, services: &[(u32, Source)]) -> Vec<Source> {
-    let mut counts = BTreeMap::new();
+    let mut counts = BTreeMap::<_, (u32, BTreeSet<String>)>::new();
     for Process {
         name,
+        script,
         user,
         path,
         service,
@@ -475,34 +493,46 @@ fn free_processes(tasks: Vec<Process>, services: &[(u32, Source)]) -> Vec<Source
                     | "sshd"
                     | "sshd-session"
                     | "login"
+                    | "cron"
+                    | "crond"
+                    | "CRON"
+                    | "atd"
             )
-            || services
-                .iter()
-                .any(|(main, s)| *main == pid || s.name == service)
+            || services.iter().any(|(main, s)| {
+                *main == pid || (s.name == service && !LAUNCHERS.contains(&&*service))
+            })
         {
             continue;
         }
-        *counts.entry((path, name, user)).or_insert(0_u32) += 1;
+        let (count, scripts) = counts.entry((path, name, user)).or_default();
+        *count += 1;
+        scripts.insert(script);
     }
     counts
         .into_iter()
-        .map(|((path, name, user), n)| {
+        .map(|((path, name, user), (n, scripts))| {
             let word = match (n % 100, n % 10) {
                 (11..=14, _) => "процессов",
                 (_, 1) => "процесс",
                 (_, 2..=4) => "процесса",
                 _ => "процессов",
             };
+            // The reference stays the program: one interpreter in one folder.
+            let title = match scripts.first().filter(|s| scripts.len() == 1 && *s != "-") {
+                Some(script) => script.clone(),
+                None => name.clone(),
+            };
             Source {
                 key: format!("process:{path}:{name}"),
                 kind: "process",
-                r#ref: name.clone(),
-                name,
+                r#ref: name,
+                name: title,
                 path: Some(path),
                 user: Some(user),
                 state: "running",
                 detail: format!("{n} {word}"),
                 id: None,
+                own: true,
             }
         })
         .collect()
@@ -520,7 +550,7 @@ fn group(rows: Vec<Source>) -> (Vec<Application>, Vec<Source>) {
         let name = match row.kind {
             "compose" => row.r#ref.split('/').next().unwrap_or(&row.name),
             "unit" => row.name.strip_suffix(".service").unwrap_or(&row.name),
-            _ => &row.name,
+            _ => &row.r#ref,
         };
         groups
             .entry((path.clone(), name.to_owned()))
@@ -642,8 +672,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const UNIT: &str = "unit api.service\tactive\trunning\tsuccess\twww-data\t/srv/app\t123";
-    const PROC: &str = "proc python3\toperator1\t/srv/app/bot\t-\t111";
+    const UNIT: &str = "unit api.service\tactive\trunning\tsuccess\twww-data\t/srv/app\t123\t1";
+    const PROC: &str = "proc python3\toperator1\t/srv/app/bot\t-\t111\t-";
     const DISK: &str = "disk 4096 256 0\t/srv/app\t.";
 
     #[test]
@@ -721,7 +751,7 @@ mod tests {
 
     #[test]
     fn rescue_shells_of_systemd_are_not_applications() {
-        let row = |name| format!("unit {name}\tinactive\tdead\tsuccess\t\t-/root\t0");
+        let row = |name| format!("unit {name}\tinactive\tdead\tsuccess\t\t-/root\t0\t0");
         let rows = ["emergency.service", "rescue.service", "mine.service"].map(row);
         let one = catalog(rows.iter().map(String::as_str).chain(["units ok"]));
         assert_eq!(one.apps.len(), 1);
@@ -781,7 +811,7 @@ mod tests {
             ("inactive", "dead", "stopped"),
             ("future", "other", "unknown"),
         ] {
-            let raw = format!("worker.service\t{active}\t{sub}\tsuccess\t\t!/srv/a b=c\t0");
+            let raw = format!("worker.service\t{active}\t{sub}\tsuccess\t\t!/srv/a b=c\t0\t1");
             let (_, source) = unit(&raw).unwrap();
             assert_eq!(source.state, expected);
             assert_eq!(source.path.as_deref(), Some("/srv/a b=c"));
@@ -800,12 +830,12 @@ mod tests {
                 &docker_row("fff", "legacy", "web", ""),
                 "docker ok",
                 UNIT,
-                "unit sys.service\tactive\trunning\tsuccess\t\t\t0",
+                "unit sys.service\tactive\trunning\tsuccess\t\t\t0\t0",
                 "units ok",
                 PROC,
-                "proc mail\tu\t/srv/app/bot\t-\t112",
-                "proc go\tu\t/srv/app/bot/bin/sub\t-\t113",
-                "proc mail\tu\t/srv/application\t-\t114",
+                "proc mail\tu\t/srv/app/bot\t-\t112\t-",
+                "proc go\tu\t/srv/app/bot/bin/sub\t-\t113\t-",
+                "proc mail\tu\t/srv/application\t-\t114\t-",
                 "processes ok",
             ]
             .into_iter(),
@@ -849,12 +879,12 @@ mod tests {
                 UNIT,
                 "units ok",
                 PROC,
-                "proc python3\toperator1\t/srv/app/bot\t-\t115",
-                "proc python3\toperator2\t/srv/app/bot\t-\t116",
-                "proc task\tu\t/srv/app\t-\t123",
-                "proc child\tu\t/srv/app\tapi.service\t124",
-                "proc -bash\tu\t/home/user\t-\t125",
-                "proc sleep\tu\t/\t-\t126",
+                "proc python3\toperator1\t/srv/app/bot\t-\t115\t-",
+                "proc python3\toperator2\t/srv/app/bot\t-\t116\t-",
+                "proc task\tu\t/srv/app\t-\t123\t-",
+                "proc child\tu\t/srv/app\tapi.service\t124\t-",
+                "proc -bash\tu\t/home/user\t-\t125\t-",
+                "proc sleep\tu\t/\t-\t126\t-",
                 "processes ok",
             ]
             .into_iter(),
@@ -866,6 +896,34 @@ mod tests {
         assert_eq!(workers[0].detail, "2 процесса");
         assert_eq!(workers[1].detail, "1 процесс");
         assert_ne!(workers[0].user, workers[1].user);
+    }
+
+    #[test]
+    fn scripts_name_interpreters_and_cron_jobs_stay_visible() {
+        let c = catalog(
+            [
+                "unit cron.service\tactive\trunning\tsuccess\t\t\t50\t0",
+                "unit own.service\tactive\trunning\tsuccess\t\t\t51\t1",
+                "units ok",
+                "proc cron\troot\t/var/spool/cron\tcron.service\t50\t-",
+                "proc cron\troot\t/var/spool/cron\tcron.service\t70\t-",
+                "proc python3\tbot\t/srv/bot\tcron.service\t60\tbot.py",
+                "proc python3\tbot\t/srv/bot\t-\t61\tbot.py",
+                "proc node\tu\t/srv/two\t-\t62\ta.js",
+                "proc node\tu\t/srv/two\t-\t63\tb.js",
+                "processes ok",
+            ]
+            .into_iter(),
+        );
+        assert_eq!(c.apps.len(), 2);
+        let (bot, two) = (&c.apps[0], &c.apps[1]);
+        assert_eq!((bot.name.as_str(), bot.sources.len()), ("python3", 1));
+        let (name, r#ref) = (&bot.sources[0].name, &bot.sources[0].r#ref);
+        assert_eq!((name.as_str(), r#ref.as_str()), ("bot.py", "python3"));
+        assert_eq!(bot.sources[0].detail, "2 процесса");
+        assert_eq!(two.sources[0].name, "node");
+        let own: Vec<_> = c.loose.iter().map(|s| s.own).collect();
+        assert_eq!(own, [false, true]);
     }
 
     #[test]
@@ -923,13 +981,13 @@ mod tests {
     fn byte_and_row_budgets_are_independent() {
         let mut input = String::new();
         for n in 1..=270 {
-            writeln!(input, "proc worker{n}\tu\t/srv\t-\t{n}").unwrap();
+            writeln!(input, "proc worker{n}\tu\t/srv\t-\t{n}\t-").unwrap();
         }
         let long = format!("/{}", "x".repeat(200));
         for n in 1..=120 {
             writeln!(
                 input,
-                "unit x{n}.service\tactive\trunning\tsuccess\t\t{long}\t0"
+                "unit x{n}.service\tactive\trunning\tsuccess\t\t{long}\t0\t1"
             )
             .unwrap();
         }

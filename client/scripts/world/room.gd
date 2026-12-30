@@ -206,7 +206,7 @@ func _key_spot(screen: Display, key: String) -> Dictionary:
 func _screen_spot(screen: Display) -> Dictionary:
 	var good: Dictionary = feeds.good(screen.feed().trim_prefix("widget:"))
 	if good and good.source and feeds.view_of(good) == "log":
-		return {"id": "journal:%s:%d" % [good.id, good.get("revision", 0)], "kind": "journal", "good": good.id, "title": "Журнал · " + feeds.name_of(good.source), "note": "Экран · прочитать вблизи"}
+		return {"id": "journal:%s:%d" % [good.id, good.get("revision", 0)], "kind": "journal", "good": good.id, "title": "Журнал · " + feeds.label(good.source), "note": "Экран · прочитать вблизи"}
 	return {"id": "screen:%s:%s" % [screen.id, screen.feed()], "kind": "screen", "screen": screen.id, "title": feeds.title(screen.feed()), "note": "Экран · открыть или сменить"}
 
 

@@ -3,10 +3,10 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
 macro_rules! arguments {
-    ($name:ident { $($key:ident: $ty:ty),* $(,)? }) => {
+    ($name:ident { $($(#[$about:meta])* $key:ident: $ty:ty),* $(,)? }) => {
         #[derive(Serialize, Deserialize, JsonSchema)]
         #[serde(deny_unknown_fields)]
-        pub struct $name { $(pub $key: $ty),* }
+        pub struct $name { $($(#[$about])* pub $key: $ty),* }
     };
 }
 
@@ -23,6 +23,7 @@ arguments!(Rooms {
 });
 arguments!(Sources {
     server: u64,
+    /// Words that must all occur in kind, name, path or state.
     query: Option<String>,
     offset: Option<usize>,
 });
@@ -34,21 +35,33 @@ arguments!(Create {
     path: Option<String>,
 });
 arguments!(Binding {
+    /// app, folder, unit, container, compose or process
     kind: String,
     name: String,
+    /// Needed only when the name is not unique.
     path: Option<String>,
+});
+arguments!(Piece {
+    /// [A-Za-z0-9_-], up to 64
+    id: String,
+    /// Revision to edit. Omit for a new item.
+    base: Option<u64>,
+    kind: String,
+    look: String,
+    /// x, y, z
+    mm: [i32; 3],
+    /// Step 15, default 0
+    yaw: Option<u16>,
+    /// Screen: log, load, state (unit, container, compose, process), space, tank (folder), app (app).
+    /// Log of a process is its output file or the freshest .log in its folder.
+    view: Option<String>,
+    source: Option<Binding>,
 });
 arguments!(Put {
     server: u64,
     project: String,
-    id: String,
-    base: u64,
-    kind: String,
-    look: String,
-    mm: [i32; 3],
-    yaw: u16,
-    view: Option<String>,
-    source: Option<Binding>,
+    /// Up to 40, placed in order. One failure does not stop the rest.
+    items: Vec<Piece>,
 });
 arguments!(Remove {
     server: u64,

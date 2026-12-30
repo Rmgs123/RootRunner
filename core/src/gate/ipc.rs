@@ -25,6 +25,7 @@ const ACTIVE: usize = 4;
 const REQUEST: usize = 32 * 1024;
 const RESPONSE: usize = 1024 * 1024;
 const IO: Duration = Duration::from_secs(3);
+const QUEUE: Duration = Duration::from_secs(120);
 const TICKET: &str = "connect.v1";
 const REFUSED: &str = "RootRunner отклонил подключение. Проверьте пропуск и лимит в 8 сеансов.";
 type Secret = Zeroizing<[u8; 32]>;
@@ -346,7 +347,8 @@ impl Connector {
     }
 
     pub async fn call(&self, call: Call) -> Result<String, String> {
-        let mut slot = self.stream.try_lock().map_err(|_| BUSY)?;
+        // Assistants send calls in parallel. They wait here in the order of arrival.
+        let mut slot = timeout(QUEUE, self.stream.lock()).await.map_err(|_| BUSY)?;
         let bytes = serde_json::to_vec(&call).map_err(|_| INVALID)?;
         if bytes.len() > REQUEST {
             return Err(INVALID.into());

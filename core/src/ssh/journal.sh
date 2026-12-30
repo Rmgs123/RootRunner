@@ -7,7 +7,7 @@ if ! test -x /usr/bin/python3; then
 fi
 exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C.UTF-8 HOME=/nonexistent \
     /usr/bin/timeout -k 1 9 /usr/bin/python3 -IS - <<'JOURNAL'
-import collections, datetime, json, os, re, subprocess, threading, time
+import collections, datetime, json, os, re, stat, subprocess, threading, time
 
 source, limit, cursor, edge = json.loads(bytes.fromhex('@REQUEST@'))
 kind, name = source['kind'], source['name']
@@ -45,7 +45,7 @@ def finish(status):
     raise SystemExit
 
 def border(shown):
-    if kind == 'unit':
+    if kind in ('unit','process'):
         return shown[0][2]
     # Lines of one nanosecond may be split between two answers: count them.
     at = shown[0][2][1]
@@ -235,6 +235,124 @@ def boxes():
             record(entry, ident, replica)
         trim()
 
+# An ordinary program has no journal of its own. Its log is the file behind its
+# output, a .log file it keeps open, or else the freshest .log in its folder.
+WINDOW = 512*1024
+
+def opened(path, uid=None):
+    # A path in the folder of another user must not lead to somebody else's file.
+    fd = os.open(path, os.O_RDONLY|os.O_NONBLOCK|os.O_CLOEXEC|(os.O_NOFOLLOW if uid is not None else 0))
+    info = os.fstat(fd)
+    if stat.S_ISREG(info.st_mode) and uid in (None,info.st_uid):
+        return fd, info
+    os.close(fd)
+
+def written(base, uid):
+    for fd in sorted(os.listdir(base+'fd'),key=int)[:256]:
+        link = os.readlink(base+'fd/'+fd)
+        # Cron collects the output of its jobs in a file nobody can open.
+        if link.endswith(' (deleted)'):
+            continue
+        if fd in ('1','2') and link.startswith('/') and not link.startswith('/dev/') or link.endswith('.log'):
+            yield base+'fd/'+fd, None
+
+def beside(uid):
+    for folder in ('','/log','/logs'):
+        try:
+            with os.scandir(source['path']+folder) as entries:
+                for _, entry in zip(range(2000),entries):
+                    if entry.name.endswith('.log'):
+                        yield entry.path, uid
+        except OSError:
+            continue
+
+def program():
+    global more, skipped, changed
+    found = denied = False
+    files = {}
+    for pid in filter(str.isdecimal, os.listdir('/proc')):
+        base = '/proc/'+pid+'/'
+        try:
+            with open(base+'comm','rb') as f:
+                if f.read().removesuffix(b'\n').decode('utf-8','replace') != name:
+                    continue
+            with open(base+'cgroup','rb') as f:
+                if re.search(rb'/(docker/|docker-|cri-containerd-)[0-9a-f]{64}([./]|$)',f.read(),re.M):
+                    continue
+            uid = os.lstat(base+'cwd').st_uid
+            if os.readlink(base+'cwd') != source['path']:
+                continue
+            found = True
+            for search in (lambda: written(base,uid), lambda: beside(uid)):
+                for path, owner in search():
+                    try:
+                        one = opened(path, owner)
+                    except PermissionError:
+                        denied = True
+                        continue
+                    except OSError:
+                        continue
+                    if one:
+                        ident = '%d:%d' % (one[1].st_dev,one[1].st_ino)
+                        if ident in files:
+                            os.close(one[0])
+                        else:
+                            files[ident] = one
+                # An empty output file says nothing while a log lies next to it.
+                if any(info.st_size for _, info in files.values()):
+                    break
+        except PermissionError:
+            denied = True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    if not files:
+        finish('denied' if denied else 'absent' if found else 'missing')
+    # Stay with the file that is already shown while the program still has it.
+    known = edge or previous
+    ident = known.get('file')
+    if ident not in files:
+        if edge:
+            skipped = True
+            return
+        ident = max(files, key=lambda i: (files[i][1].st_size>0,files[i][1].st_mtime_ns))
+        changed = bool(previous)
+        known = {}
+    fd, info = files[ident]
+    end = edge['at'] if edge else info.st_size
+    start = 0 if edge else known.get('at',0)
+    if end > info.st_size or start > end:
+        # Emptied in place: what was shown is no longer there.
+        if edge:
+            skipped = True
+            return
+        start, changed = 0, True
+    first = max(start,end-WINDOW)
+    data = b''
+    while len(data) < end-first:
+        part = os.pread(fd,end-first-len(data),first+len(data))
+        if not part:
+            break
+        data += part
+    if first > start:
+        # Cut inside a line: begin with the next whole one.
+        cut = data.find(b'\n')+1
+        first, data = (first+cut,data[cut:]) if cut else (end,b'')
+        skipped = bool(known) and not edge
+    # The last line may still be growing. It is shown when it is complete.
+    whole = data.rfind(b'\n')+1
+    marks.update(file=ident, at=first+whole)
+    at = first
+    lines = []
+    for raw in data[:whole].split(b'\n')[:-1]:
+        lines.append((at,raw))
+        at += len(raw)+1
+    lines = [line for line in lines if line[1].strip()]
+    more = bool(lines) and (first > 0 or len(lines) > limit)
+    if len(lines) > limit:
+        skipped = skipped or edge is None
+    for at, raw in lines[-limit:]:
+        append(0,'stdout',None,raw,dict(file=ident,at=at))
+
 def record(entry, ident, replica):
     stamp, stream, msg = entry
     sec = datetime.datetime.fromisoformat(stamp[:19]+'+00:00')
@@ -251,6 +369,8 @@ def trim():
 try:
     if kind == 'unit':
         unit()
+    elif kind == 'process':
+        program()
     else:
         boxes()
     trim()

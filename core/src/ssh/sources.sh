@@ -52,7 +52,7 @@ elif ! test -x /run/systemd/system ||
 # Named units come first: a stopped one that nothing wants is not loaded and
 # the pattern alone would lose it. Names are checked by the client.
 elif timeout -k 1 4 systemctl --system --no-pager --all show @UNITS@ '*.service' \
-    -p Id -p LoadState -p ActiveState -p SubState -p Result -p User -p WorkingDirectory -p MainPID |
+    -p Id -p LoadState -p ActiveState -p SubState -p Result -p User -p WorkingDirectory -p MainPID -p FragmentPath |
     awk 'BEGIN { RS=""; FS="\n"; OFS="\t" }
         {
             delete p
@@ -62,7 +62,9 @@ elif timeout -k 1 4 systemctl --system --no-pager --all show @UNITS@ '*.service'
                 p[substr($i,1,k-1)]=substr($i,k+1)
             }
             if (p["LoadState"]=="not-found" || seen[p["Id"]]++) next
-            print p["Id"],p["ActiveState"],p["SubState"],p["Result"],p["User"],p["WorkingDirectory"],p["MainPID"]
+            # Set up here by hand, unlike the units of packages and snaps.
+            own=p["FragmentPath"] ~ /^\/(etc|usr\/local\/lib)\/systemd\/system\// && p["FragmentPath"] !~ /\/snap[.-]/
+            print p["Id"],p["ActiveState"],p["SubState"],p["Result"],p["User"],p["WorkingDirectory"],p["MainPID"],own
         }' | limited unit 192 23000; then
     echo rr-units ok
 else
@@ -77,6 +79,22 @@ elif timeout -k 1 4 /bin/bash -s <<'PROCESSES' | limited proc 256 18000
 # One find for all PIDs. -lname only matches links the login can resolve.
 # The cwd link owner is the process user. Never print raw cgroup paths.
 test -L /proc/self/cwd && command -v find >/dev/null || exit 1
+# An interpreter says little about the program. Take the file name of its
+# script and nothing else: arguments may hold secrets.
+script_of() {
+    local arg args
+    script=-
+    mapfile -d '' -t -n 24 args < "$1/cmdline"
+    case ${args[0]##*/} in python*|node|nodejs|ruby*|perl*|php*|java|bun|deno) ;; *) return;; esac
+    for arg in "${args[@]:1}"; do
+        case $arg in -c|-e|-r|--eval) return;; -*) continue;; esac
+        arg=${arg##*/}
+        if [[ $arg =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,59}\.(py|js|mjs|cjs|ts|rb|pl|php|jar)$ ]]; then
+            script=$arg
+            return
+        fi
+    done
+}
 # Races with exiting PIDs and unreadable links are expected. Require find
 # to reach our own final link even when there are no visible applications.
 while IFS= read -r -d '' dir; do
@@ -98,7 +116,8 @@ while IFS= read -r -d '' dir; do
         if [[ $group =~ /([^/]+\.service)(/|$) ]]; then unit=${BASH_REMATCH[1]}; fi
     done < "$dir/cgroup"
     [[ $unit != *[[:cntrl:]]* ]] || continue
-    printf '%s\t%s\t%s\t%s\t%s\n' "$comm" "$user" "$cwd" "$unit" "${dir##*/}"
+    script_of "$dir"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$comm" "$user" "$cwd" "$unit" "${dir##*/}" "$script"
 done < <(find /proc/[0-9]*/cwd /proc/self/cwd -maxdepth 0 \
     -path /proc/self/cwd -printf 'done\0' -o -lname '/*' ! -lname / -printf '%h\0%u\0%l\0')
 exit 1

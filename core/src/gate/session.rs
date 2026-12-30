@@ -14,6 +14,7 @@ use tokio::{
 };
 
 const MAX_LOGINS: usize = 4;
+const QUEUE: Duration = Duration::from_secs(20);
 const BEFORE: &str = "Соединение прервано до отправки команды. Команда не выполнялась.";
 const UNLOCK: &str = "Попросите пользователя открыть RootRunner и разблокировать вход.";
 const WORLD: &str = "Нет доступа к комнате. Проверьте права и версию агента в RootRunner.";
@@ -160,8 +161,12 @@ impl Session {
         {
             return (stamp, Err(INVALID.into()));
         }
-        let Ok(_permit) = self.limit.clone().try_acquire_owned() else {
-            return (stamp, Err(BUSY.into()));
+        // Other assistants may hold every slot for a while. A revocation ends the wait.
+        let turn = timeout(QUEUE, self.limit.clone().acquire_owned());
+        let _permit = match self.guarded(stamp, turn).await {
+            Some(Ok(Ok(permit))) => permit,
+            Some(_) => return (stamp, Err(BUSY.into())),
+            None => return (stamp, Err(DENIED.into())),
         };
         let login = self.logins.remove(&id);
         if login.is_none() && self.logins.len() >= MAX_LOGINS {

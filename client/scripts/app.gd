@@ -259,6 +259,17 @@ func _finish(quit_all: bool) -> void:
 	_moving = false
 	if _return:
 		restore(_access)
+	else:
+		_rest()
+
+
+## Отдаёт Windows память движка. Второй раз — когда драйвер видеокарты закончил свои дела после скрытия.
+func _rest() -> void:
+	for pause: float in [0.3, 4.0]:
+		await get_tree().create_timer(pause).timeout
+		if not tray.in_tray or _moving or _quitting or core.native == null:
+			return
+		core.native.native_rest()
 
 
 func restore(access := false) -> void:

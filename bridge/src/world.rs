@@ -71,9 +71,13 @@ impl World {
             let Some(source) = &item.source else { continue };
             let list = match (source.kind, item.view.as_str()) {
                 (SourceKind::Process, "load") => &mut loads,
-                (SourceKind::Compose | SourceKind::Container | SourceKind::Unit, "log") => {
-                    &mut logs
-                }
+                (
+                    SourceKind::Compose
+                    | SourceKind::Container
+                    | SourceKind::Unit
+                    | SourceKind::Process,
+                    "log",
+                ) => &mut logs,
                 _ => continue,
             };
             if !list.contains(source) {
